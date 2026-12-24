@@ -73,6 +73,7 @@ public final class MainActivity extends Activity {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private Store store;
     private Discovery discovery;
+    private int savedAttempt;
     private final Map<String, Discovery.Found> found = new LinkedHashMap<>();
     // Когда начали искать (elapsedRealtime) и перерисовка по истечении SEARCH_MS.
     private long searchFrom;
@@ -180,6 +181,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onNewIntent(Intent i) {
         super.onNewIntent(i);
+        savedAttempt++;
         if (showDialog != null) showDialog.dismiss();
         setIntent(i);
         handleLink(i);
@@ -202,6 +204,8 @@ public final class MainActivity extends Activity {
         if (ask) installing = true;
         // Сразу после окна установщика снова не предлагаем: ответ «отменил» мог ещё не дойти.
         if (!back && !ask) scheduleAuto();
+        // Не доверяем результату подписанного поиска из предыдущей сети.
+        found.clear();
         discovery = new Discovery(f -> ui.post(() -> addFound(f)));
         discovery.tokens = store::tokens;
         Zhurnal.often("поиск", "поиск: ищу компьютеры в этой сети, сеть: " + Diag.net(this));
@@ -240,6 +244,7 @@ public final class MainActivity extends Activity {
     @Override protected void onPause() {
         super.onPause();
         resumed = false;
+        savedAttempt++;
         if (showDialog != null) showDialog.dismiss();
         if (Updater.onNote == updNote) Updater.onNote = null;
         ui.removeCallbacks(autoGo);
@@ -326,8 +331,7 @@ public final class MainActivity extends Activity {
             else if (!empty) {
                 // Поиск идёт и дальше: найдётся — карточка появится как обычно. В пустом списке
                 // строку не пишем: то же, только подробнее, говорит карточка прямо под ней.
-                TextView h = Ui.text(this, "В этой сети компьютер не найден. Проверь, что на нём запущен "
-                        + "«Компьютер рядом» и открыт доступ.", 14, Ui.TEXT2, false);
+                TextView h = Ui.text(this, "Автопоиск пока ничего не нашёл. Нажми «Подключиться» у сохранённого компьютера.", 14, Ui.TEXT2, false);
                 h.setLineSpacing(0, 1.15f);
                 h.setPadding(0, 0, 0, Ui.dp(this, 12));
                 list.addView(h);
@@ -402,7 +406,7 @@ public final class MainActivity extends Activity {
                 // Из интернета — постоянный адрес или свой сервер (труба на VPS).
                 boolean far = !x.home.isEmpty() || !x.relay.isEmpty();
                 String addr = shortAddr(!x.home.isEmpty() ? x.home : !x.relay.isEmpty() ? x.relay : x.lan);
-                String st = x.training ? "Только через учебный VPS" : far ? "через интернет" : "не найден в этой сети";
+                String st = x.training ? "Только через учебный VPS" : far ? "через интернет" : "по Wi-Fi";
                 card(x.name.isEmpty() ? addr : x.name, addr, st, Ui.TEXT2, () -> {
                     if (x.token.isEmpty()) enter(Target.of(x), null);
                     else connect(x, null);
@@ -615,8 +619,6 @@ public final class MainActivity extends Activity {
 
         LinearLayout txt = new LinearLayout(this);
         txt.setOrientation(LinearLayout.VERTICAL);
-        // Зазоры у значка (12) и у кнопки (8) — впритык к нужному: «не найден в этой сети»
-        // на телефоне шириной 411dp встаёт в строку целиком, а с прежними 14 и 12 рвалось.
         txt.setPadding(Ui.dp(this, 12), 0, 0, 0);
         // Имя — одной строкой: по концу имени компьютеры и различают. Не влезает в 18sp —
         // мельче, до 15sp; не влезает и так — перенос после дефиса (пробел нулевой ширины),
@@ -636,7 +638,8 @@ public final class MainActivity extends Activity {
         TextView a = Ui.text(this, addr, 13, Ui.TEXT2, false);
         a.setMaxLines(2);
         a.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        meta.addView(a);
+        // Отдаём адресу всю строку, иначе последняя цифра порта уезжает под IP.
+        txt.addView(a, new LinearLayout.LayoutParams(-1, -2));
         // Статус — своей строкой и целиком: в строку с адресом он не влезал и рвался посреди
         // фразы («8796 · не» / «найден в этой сети»). Отдельной строкой у всех карточек — так
         // у всех по три строки и одна высота. Пробелы неразрывные; не влезет и так (узкий
@@ -785,6 +788,7 @@ public final class MainActivity extends Activity {
      * открывается сама, «Дальше» неактивна, пока поле пустое, ошибка — строкой под полем.
      */
     private void askAddress() {
+        savedAttempt++;
         hidePin();
         LinearLayout v = new LinearLayout(this);
         v.setOrientation(LinearLayout.VERTICAL);
@@ -802,8 +806,8 @@ public final class MainActivity extends Activity {
         TextView h = Ui.text(this, "Адрес компьютера", 28, Ui.TEXT, true);
         h.setPadding(0, Ui.dp(this, 20), 0, Ui.dp(this, 8));
         v.addView(h);
-        TextView s = Ui.text(this, "Его показывает программа «Компьютер рядом» в окне, рядом с кодом. "
-                + "Дома это вроде 192.168.1.5:8787, из интернета — постоянный адрес https://…", 15, Ui.TEXT2, false);
+        TextView s = Ui.text(this, "Адрес показан на ПК рядом с QR-кодом. Дома введи только IP и порт, например 192.168.1.5:8787. "
+                + "Для входа через интернет вставь полный адрес с https://", 15, Ui.TEXT2, false);
         s.setLineSpacing(0, 1.15f);
         v.addView(s);
 
@@ -895,11 +899,23 @@ public final class MainActivity extends Activity {
         Url u;
         try { u = Url.parse(s); } catch (IOException ex) { addrSay("Не похоже на адрес", true); return; }
         if (u.pointsToPhone()) { addrSay(LOCAL_ADDRESS, true); return; }
+        // Не понижаем HTTPS до HTTP. Если введён старый домашний адрес,
+        // проверяем запись тем же способом, что и при нажатии на карточку.
+        if (!u.tls && u.privateV4()) {
+            Pc saved = store.find(u.toString(), "");
+            if (saved != null && !saved.training && !saved.token.isEmpty()) {
+                hidePin();
+                connect(saved, null);
+                return;
+            }
+        }
         probe(u);
     }
 
     /** Отвечает ли по адресу программа. 401 на /stat — да, это она, нужен код. */
     private void probe(Url u) {
+        final EditText field = addrEdit;
+        final String original = field.getText().toString();
         addrBusy = true;
         addrSay("Проверяю " + u.shortText() + "…", false);
         drawAddrGo();
@@ -916,14 +932,15 @@ public final class MainActivity extends Activity {
             Zhurnal.w("адрес вручную: " + u + (err == null ? " — отвечает программа" : " — " + err));
             final String fe = err;
             ui.post(() -> {
+                if (field != addrEdit) return;
                 addrBusy = false;
                 drawAddrGo();
+                if (!original.contentEquals(field.getText())) { addrSay("", false); return; }
                 if (fe != null) {
-                    // Страница адреса открыта — ошибка под полем, адрес можно сразу поправить.
-                    // Ушёл с неё, пока проверяли, — сказать всё равно надо.
-                    if (addrErr != null) addrSay(fe, true);
-                    else Ui.show(new AlertDialog.Builder(this).setTitle("Не получилось").setMessage(fe)
-                            .setPositiveButton("Понятно", null));
+                    if (u.tls && u.key.isEmpty() && u.privateV4() && u.port != 443) {
+                        addrSay("Нет ответа по HTTPS. Если на ПК адрес начинается с http://, введи только "
+                                + u.host + ":" + u.port + " и нажми «Дальше».", true);
+                    } else addrSay(fe, true);
                     return;
                 }
                 Target t = new Target();
@@ -932,6 +949,7 @@ public final class MainActivity extends Activity {
                 // Адрес введён руками — человек сам выбрал, куда идти, и по http тоже.
                 t.typed = true;
                 t.saved = store.find(t.lan, t.home, t.relay);
+                if (t.saved != null && !t.saved.matchesLink(u, found.values())) t.saved = null;
                 if (t.saved != null && !t.saved.name.isEmpty()) t.name = t.saved.name;
                 enter(t, null);
             });
@@ -1248,7 +1266,57 @@ public final class MainActivity extends Activity {
         tip("Открой вручную «Настройки» → «Для разработчиков» → «Отладка по Wi-Fi»");
     }
 
+    /** Автопоиск не обязателен. Без подписи с этого адреса пропуск не отправляем. */
+    private void checkSaved(Pc p, int attempt) {
+        final String token = p.token;
+        final String name = p.name.isEmpty() ? shortAddr(p.lan) : p.name;
+        tip("Проверяю сохранённый адрес…");
+        new Thread(() -> {
+            Discovery.Found proof = null;
+            boolean local = false;
+            try {
+                Url u = Url.parse(p.lan);
+                if (!p.training && !token.isEmpty() && !u.tls && u.privateV4()) {
+                    java.net.InetAddress peer = java.net.InetAddress.getByName(u.host);
+                    local = WifiNet.onSubnet(peer);
+                    if (local) {
+                        proof = Discovery.direct(u, token);
+                        if (!WifiNet.onSubnet(peer)) { proof = null; local = false; }
+                    }
+                }
+            } catch (IOException | RuntimeException ignored) { }
+            final Discovery.Found verified = proof;
+            final boolean sameSubnet = local;
+            ui.post(() -> {
+                if (!resumed || installing || attempt != savedAttempt || isFinishing() || isDestroyed()
+                        || pinView != null || authBusy) return;
+                Pc current = store.find(p.lan, "");
+                if (current == null || current.training || !token.equals(current.token)) return;
+                // Пока шла прямая проверка, ПК мог ответить на обычный поиск с новым IP.
+                Discovery.Found hit = verified;
+                if (hit == null) for (Discovery.Found f : found.values())
+                    if (f.signed.contains(token) && Net.now() - f.sigAt < FOUND_TTL) { hit = f; break; }
+                if (hit != null && hit.signed.contains(token) && Net.now() - hit.sigAt < FOUND_TTL) {
+                    Zhurnal.w("сохранённый ПК: подпись подтверждена, подключаюсь");
+                    current.sig = true;
+                    connect(current, hit.lan());
+                    return;
+                }
+                Zhurnal.w("сохранённый ПК: " + (sameSubnet ? "подпись не получена" : "адрес вне подключённой сети Wi-Fi"));
+                String why = sameSubnet
+                        ? "ПК не подтвердил сохранённый адрес. Проверь, что доступ открыт. Если включён VPN, проверь доступ к локальной сети. Если адрес изменился, отсканируй QR-код заново."
+                        : "Подключи телефон к домашнему Wi-Fi компьютера. Если адрес на ПК изменился, отсканируй его QR-код заново.";
+                Ui.show(new AlertDialog.Builder(this).setTitle(name).setMessage(why)
+                        .setPositiveButton("Повторить", (d, w) -> connect(current, null))
+                        .setNeutralButton("Сканировать QR", (d, w) ->
+                                startActivityForResult(new Intent(this, QrScanActivity.class), REQ_SCAN))
+                        .setNegativeButton("Закрыть", null));
+            });
+        }, "ryadom-saved").start();
+    }
+
     private void connect(Pc p, String lanNow) {
+        int attempt = ++savedAttempt;
         if (installing) {
             tip("Сейчас ставится обновление — подожди пару секунд");
             return;
@@ -1266,10 +1334,8 @@ public final class MainActivity extends Activity {
         if (cab != null) order.add(0, cab);
         if (order.isEmpty()) {
             if (p.training) { tip("Открой «Проверка VPS» на ПК и отсканируй новый QR-код"); return; }
-            // Только адрес в сети, а поиск компьютер не подтвердил: вслепую по http
-            // пропуск не шлём (КС-2). Пусть введёт адрес, если роутер глушит поиск.
-            Zhurnal.w("подключение к «" + p.name + "»: адрес в сети не подтверждён поиском, постоянного и своего сервера нет — не иду");
-            tip(notHere(p.name.isEmpty() ? shortAddr(p.lan) : p.name));
+            if (!p.lan.isEmpty() && !p.token.isEmpty()) checkSaved(p, attempt);
+            else tip(notHere(p.name.isEmpty() ? shortAddr(p.lan) : p.name));
             return;
         }
         String[] urls = new String[order.size()];
@@ -1983,37 +2049,37 @@ public final class MainActivity extends Activity {
         verAction.setTextColor(updState != null ? updColor : Ui.ACCENT_TEXT);
     }
 
-    /** «Проверить обновления» на списке: спрашиваем компьютер, к которому подключались последним. */
+    /** До первой привязки доступен публичный выпуск. После — учитываем канал своего ПК. */
     private void checkNow() {
         if (updState != null || updView != null) return;
         Pc p = null;
         for (Pc x : store.pcs()) if (!x.token.isEmpty()) { p = x; break; }      // список уже по свежести
-        if (p == null) { tip("Сначала подключись к компьютеру — обновление берётся с него"); return; }
         if (Updater.busy()) { tip("Обновление уже скачивается — подожди немного"); return; }
         String fl = null;
-        for (Discovery.Found f : found.values()) if (p.mine(f)) { fl = f.lan(); break; }
-        final List<Url> order = p.order(fl);
-        if (order.isEmpty()) { tip(notHere(p.name.isEmpty() ? shortAddr(p.lan) : p.name)); return; }
-        final String token = p.token;
-        final String name = !p.name.isEmpty() || order.isEmpty() ? p.name : order.get(0).shortText();
+        if (p != null) for (Discovery.Found f : found.values()) if (p.mine(f)) { fl = f.lan(); break; }
+        final boolean github = p == null || store.bool(Updater.PUBLIC, false);
+        final List<Url> order = github ? java.util.Collections.singletonList(null) : p.order(fl);
+        if (order.isEmpty()) { tip("Подключись к своему ПК для проверки локальной версии"); return; }
+        final String token = "";
         setUpd("Проверяю…");
         new Thread(() -> {
             Map<String, Object> info = null;
             Url hit = null;
-            boolean keyBad = false;
+            boolean keyBad = false, answered = false;
             for (Url u : order) {
                 try {
                     info = Updater.fetch(this, u, token);
                     hit = u;
+                    answered = true;
                     break;
                 } catch (IOException e) {
                     if (e instanceof KeyMismatchException) keyBad = true;      // следующий адрес
                 }
             }
-            if (hit == null) {
+            if (!answered) {
                 final boolean fkey = keyBad;
                 ui.post(() -> {
-                    setUpd(fkey ? "Ключ компьютера не совпал" : "Компьютер не отвечает", Ui.DANGER, 4000);
+                    setUpd(fkey ? "Ключ компьютера не совпал" : github ? "GitHub не отвечает" : "Не удалось проверить обновления", Ui.DANGER, 4000);
                     if (fkey) tip(KeyMismatchException.TEXT);
                 });
                 return;

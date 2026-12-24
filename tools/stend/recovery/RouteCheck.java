@@ -137,7 +137,39 @@ public final class RouteCheck extends Link implements Session.Listener {
         } finally { s.stop(); }
     }
 
+    private static void savedAndTiming() throws Exception {
+        String token = Discovery.hex(16), n = Discovery.hex(16);
+        Url u = Url.parse("192.168.1.22:8787");
+        String sig = Discovery.hmac(token, "ryadom-poisk\n"+n+"\n"+u.host+":"+u.port);
+        String body = "{\"mode\":\"pin\",\"home\":true,\"port\":8787,\"sig\":{\""
+                + Discovery.tokId(token) + "\":\"" + sig + "\"}}";
+        if (!u.toString().equals("http://192.168.1.22:8787")
+                || !Url.parse("https://192.168.1.22:8787").tls
+                || Discovery.confirmed(u,token,n,body)==null
+                || Discovery.confirmed(u,token,n,"{\"port\":8787}")!=null
+                || Discovery.confirmed(u,token,Discovery.hex(16),body)!=null
+                || Discovery.confirmed(u,Discovery.hex(16),n,body)!=null
+                || Discovery.query(n,java.util.Collections.singletonList(token)).contains(token))
+            throw new AssertionError("ошибка проверки сохранённого ПК");
+        for (String wrong : new String[]{"192.168.1.22:8788","192.168.1.23:8787",
+                "https://192.168.1.22:8787","127.0.0.1:8787","pc.example:8787","192.168.1.022:8787"})
+            if (Discovery.confirmed(Url.parse(wrong),token,n,body)!=null)
+                throw new AssertionError("принят другой адрес");
+        VideoLink.FrameTiming t=new VideoLink.FrameTiming();
+        if(!t.ack(0,1,2).equals("a"))throw new AssertionError();
+        t.enable(true);
+        if(!t.ack(0,5,10).equals("a:1") || !t.ack(2,22,25).equals("a") || t.read(25,false)!=-1
+                || !t.ack(1,54,56).equals("a") || t.read(56,true)!=44 || t.read(56,true)!=-1
+                || t.read(56,false)!=44 || !t.ack(0,1511,1512).equals("a:2")
+                || t.read(6001,false)!=-1 || !t.ack(2,6002,6002).equals("a:3") || t.read(6003,false)!=-1)
+            throw new AssertionError("замер нового кадра Android");
+        t.enable(false);
+        if(!t.ack(3,6010,6011).equals("a") || t.read(6011,false)!=-1) throw new AssertionError();
+        System.out.println("Android: адрес, свежая подпись и время кадра OK");
+    }
+
     public static void main(String[] args) throws Exception {
+        savedAndTiming();
         String[] link = Pc.parseLink("ryadom://open?u=http%3A%2F%2F127.0.0.1%3A8796");
         if (link == null || !"http://127.0.0.1:8796".equals(link[0]) || !link[1].isEmpty() || !link[2].isEmpty())
             throw new AssertionError("Не разобран адрес из браузера без кода и пропуска");

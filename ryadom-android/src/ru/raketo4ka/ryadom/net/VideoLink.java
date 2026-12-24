@@ -12,6 +12,44 @@ import java.io.IOException;
  * Если кодер на компьютере не завёлся, по тому же каналу идут плитки jpeg (0xA1).
  */
 public final class VideoLink extends Link {
+    /** Время от запроса в подтверждении до получения нового кадра на том же канале. */
+    static final class FrameTiming {
+        private boolean enabled;
+        private int id, sample = -1, pending = -1;
+        private long sent = -1, next, at;
+
+        synchronized void enable(boolean on) { enabled = on; reset(); }
+        synchronized void reset() { sent = -1; next = 0; sample = pending = -1; }
+
+        synchronized String ack(int mark, long received, long now) {
+            if (!enabled) return "a";
+            if (mark < 0) { reset(); return "a"; }
+            if (sent >= 0) {
+                long dt = received - sent;
+                if (dt > 3000) sent = -1;
+                else if (mark == id && dt >= 0) {
+                    sample = pending = (int) dt;
+                    at = received;
+                    sent = -1;
+                }
+            }
+            if (sent >= 0 || now < next) return "a";
+            id = id % 63 + 1;
+            sent = now;
+            next = now + 1500;
+            return "a:" + id;
+        }
+
+        synchronized int read(long now, boolean diag) {
+            int value = diag ? pending : sample;
+            if (diag) pending = -1;
+            return now - at <= 5000 ? value : -1;
+        }
+    }
+    private final FrameTiming timing = new FrameTiming();
+    public void measure(boolean on) { timing.enable(on); }
+    public int frameMs(boolean diag) { return timing.read(Net.now(), diag); }
+
     public interface Sink {
         /** Отдать кадр декодеру. Может подождать свободного места — это и есть наш тормоз. */
         void onFrame(Frame f);
@@ -96,6 +134,7 @@ public final class VideoLink extends Link {
     public static volatile int screenW, screenH;
 
     @Override protected void onOpen(Ws w) {
+        timing.reset();
         openAt = Net.now();
         openFrames = 0;
         gotFirst = false;
@@ -107,7 +146,8 @@ public final class VideoLink extends Link {
         // Любое двоичное сообщение — отправка картинки на ПК жива (сторож П-9).
         // Поток кодера пошёл по-настоящему — порог снова 20 с; по плиткам не
         // сбрасываем — их на неподвижном экране и так ждём до двух минут.
-        frameAt = Net.now();
+        long received = frameAt = Net.now();
+        int mark = -1;
         byte[] b = m.data;
         bytes += b.length;
         int type = b.length > 0 ? b[0] & 0xFF : -1;
@@ -121,6 +161,7 @@ public final class VideoLink extends Link {
         if (type == Frame.H264 || type == Frame.AV1) {
             Frame f = Frame.parse(b);
             if (f != null) {
+                mark = (b[1] & 255) >>> 2;
                 f.recvNs = System.nanoTime();
                 if (!gotFirst) {
                     gotFirst = true;
@@ -146,7 +187,7 @@ public final class VideoLink extends Link {
         }
         // Подтверждаем КАЖДОЕ сообщение, даже пропущенное: без «a» сервер
         // считает кадр в полёте и после окна перестаёт слать совсем.
-        w.sendText("a");
+        w.sendText(timing.ack(mark, received, Net.now()));
         acks++;
     }
 }

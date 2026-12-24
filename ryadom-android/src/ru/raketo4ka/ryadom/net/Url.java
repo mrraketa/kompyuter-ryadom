@@ -110,7 +110,12 @@ public final class Url {
 
     /** Такой QR ведёт в частную сеть. Не разрешаем DNS-имена для выбора сети. */
     public boolean localRelay() {
-        if (!tls || key.isEmpty() || !host.matches("[0-9]{1,3}(\\.[0-9]{1,3}){3}")) return false;
+        return tls && !key.isEmpty() && privateV4();
+    }
+
+    /** Только канонический локальный IPv4, без DNS и альтернативной записи чисел. */
+    public boolean privateV4() {
+        if (!host.matches("[0-9]{1,3}(\\.[0-9]{1,3}){3}")) return false;
         String[] fields = host.split("\\.");
         for (String field : fields) {
             if ((field.length() > 1 && field.startsWith("0")) || Integer.parseInt(field) > 255) return false;

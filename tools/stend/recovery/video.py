@@ -21,7 +21,7 @@ def ws(token,query='h264,av1'):
     assert b'101' in status,status
     while f.readline().strip(): pass
     return s,f
-def read(s,f,raw=False):
+def read(s,f,raw=False,reply=b"a"):
     while True:
         b=f.read(2)
         assert len(b)==2,'EOF'
@@ -30,7 +30,8 @@ def read(s,f,raw=False):
         elif n==127:n=int.from_bytes(f.read(8),'big')
         data=f.read(n)
         if b[0]&15==2:
-            s.sendall(b'\x81\x81\x01\x02\x03\x04\x60')
+            mask=b'ABCD'
+            s.sendall(bytes([129,128+len(reply)])+mask+bytes(b^mask[i%4] for i,b in enumerate(reply)))
             if data[0]==161: assert b'\xff\xd8' in data
             else: assert data[1]&1
             return data if raw else data[0]
@@ -128,6 +129,31 @@ def video_cases(tok):
         time.sleep(.4)
     return failures
 
+def frame_timing(tok):
+    import json
+    (D/'program'/'mode').write_text('good')
+    for query,typ in [('h264',0xa2), ('h264,av1',0xa6)]:
+        s,f=ws(tok,query)
+        try:
+            first=read(s,f,True,b'a:63')
+            assert first[0]==typ and first[1]==3
+            before=time.monotonic()
+            for i in range(20):
+                msg=read(s,f,True)
+                assert msg[0]==typ and msg[1]&3==3 and msg[18:]==first[18:]
+                if msg[1]>>2:
+                    assert msg[1]>>2==63
+                    break
+            else: raise AssertionError('нет ответа на запрос времени')
+            took=(time.monotonic()-before)*1000
+            for reply in [b'a:64',b'a:0',b'a:x',b'a',b'a',b'a']:
+                assert read(s,f,True,reply)[1]==3
+            stat=json.loads(get('/stat',tok)[1])
+            assert all(x in stat for x in ('lag','net','sfps','kbps','enc','codec'))
+            print('OK frame timing',hex(typ),round(took,1),'ms, payload unchanged',flush=True)
+        finally: s.close();f.close()
+        time.sleep(.45)
+
 def run():
     tok=secrets.token_hex(16)
     (D/'txt'/'pin.txt').write_text('567895\n'+tok,encoding='utf-8')
@@ -161,6 +187,7 @@ def run():
         print('loopback only, input disabled, login OK',flush=True)
         if '--web-only' not in sys.argv:
             failures = video_cases(tok)
+            frame_timing(tok)
             desktop_pause(tok)
             pause_with_viewers(tok)
         # Проверка формы в конце меняет код только этой временной копии.

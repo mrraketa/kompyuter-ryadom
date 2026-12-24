@@ -2601,6 +2601,52 @@ interface IVideoSink
 /// ещё не ломался: компьютер жмёт AV1, лишь когда его умеют все зрители.
 sealed class VideoLink : Link
 {
+    // Время до получения свежего кадра, без чтения пикселей и оценки времени вывода.
+    public sealed class FrameTiming
+    {
+        readonly object gate = new object();
+        volatile bool enabled;
+        int id, sample = -1, pending = -1;
+        long sent = -1, next, at;
+
+        public void Enable(bool on) { lock (gate) { enabled = on; Reset(); } }
+        public void Reset() { lock (gate) { sent = -1; next = 0; sample = pending = -1; } }
+
+        public string Ack(int mark, long received, long now)
+        {
+            if (!enabled) return "a";
+            lock (gate)
+            {
+                if (!enabled) return "a";
+                if (mark < 0) { Reset(); return "a"; }
+                if (sent >= 0)
+                {
+                    long dt = received - sent;
+                    if (dt > 3000) sent = -1;
+                    else if (mark == id && dt >= 0)
+                    {
+                        sample = pending = (int)dt; at = received; sent = -1;
+                    }
+                }
+                if (sent >= 0 || now < next) return "a";
+                id = id % 63 + 1;
+                sent = now; next = now + 1500;
+                return "a:" + id;
+            }
+        }
+
+        public int Read(long now, bool diag)
+        {
+            lock (gate)
+            {
+                int value = diag ? pending : sample;
+                if (diag) pending = -1;
+                return now - at <= 5000 ? value : -1;
+            }
+        }
+    }
+    public readonly FrameTiming Timing = new FrameTiming();
+
     readonly IVideoSink sink;
     public long Frames, Keys, Acks, Bytes, TileFrames;
     /// Самая долгая пауза между кадрами (мс) — для записи проверки, сбрасывает она же.
@@ -2668,10 +2714,11 @@ sealed class VideoLink : Link
     {
         openFrames = 0;
         Interlocked.Exchange(ref frameAt, Clock.Ms);
+        Timing.Reset();
         sink.OnVideoOpen();
     }
 
-    protected override void OnClosed() { Interlocked.Exchange(ref frameAt, 0); }
+    protected override void OnClosed() { Timing.Reset(); Interlocked.Exchange(ref frameAt, 0); }
 
     protected override void OnFinished() { sink.OnVideoFinished(); }
 
@@ -2700,12 +2747,14 @@ sealed class VideoLink : Link
     {
         if (text) return;
         double t0 = Clock.MsF;
+        int mark = -1;
         Bytes += b.Length;
         if (b.Length > 0 && (b[0] == 0xA2 || b[0] == 0xA6))
         {
             Frame f = Frame.Parse(b);
             if (f != null)
             {
+                mark = b[1] >> 2;
                 f.RecvAt = Clock.Ms;
                 if (f.Key) Keys++;
                 Frames++;
@@ -2722,7 +2771,7 @@ sealed class VideoLink : Link
         }
         // Подтверждаем КАЖДОЕ сообщение, даже пропущенное: без «a» сервер
         // считает кадр в полёте и после окна перестаёт слать совсем.
-        w.SendText("a");
+        w.SendText(Timing.Ack(mark, (long)t0, Clock.Ms));
         Acks++;
         double dt = Clock.MsF - t0;
         lock (slk) { ackSum += dt; ackN++; if (dt > ackMax) ackMax = dt; }
@@ -4039,6 +4088,7 @@ sealed class Store
     /// больше не ставится, иначе каждое подключение заново упиралось бы в ту же
     /// ошибку. «Проверить обновления» её не слушает.
     public bool UpdAuto = true;
+    public volatile bool UpdPublic;
     public int UpdSkip;
     /// Качество трансляции (Q): 0 — Экономно, 1 — Обычно, 2 — Максимум.
     public int Quality = 1;
@@ -4161,6 +4211,7 @@ sealed class Store
         Sound = Js.Num(m, "sound", 1) != 0;
         AllKeys = Js.Num(m, "allkeys", 1) != 0;
         UpdAuto = Js.Num(m, "updauto", 1) != 0;
+        UpdPublic = Js.Num(m, "updpublic", 0) != 0;
         UpdSkip = (int)Js.Num(m, "updskip", 0);
         Quality = Q.Clamp((int)Js.Num(m, "quality", 1));
         MicVk = (int)Js.Num(m, "mickey", 0xA3);
@@ -4202,6 +4253,7 @@ sealed class Store
                 Dictionary<string, object> m = new Dictionary<string, object>();
                 m["pcs"] = l; m["sound"] = Sound; m["allkeys"] = AllKeys;
                 m["updauto"] = UpdAuto; m["updskip"] = UpdSkip; m["quality"] = Quality;
+                m["updpublic"] = UpdPublic ? 1 : 0;
                 m["mickey"] = MicVk; m["michold"] = MicHold; m["micecho"] = MicEcho;
                 m["barside"] = BarSide;
                 m["autocap"] = AutoCapture;
@@ -6516,49 +6568,7 @@ sealed class VideoPipe : IVideoSink
         for (int y = 0; y < ch; y++)
             Marshal.Copy(uv + (d.VisY / 2 + y) * stride + (d.VisX & ~1), f.Data, w * h + y * cw, Math.Min(cw, stride - (d.VisX & ~1)));
         f.W = w; f.H = h; f.Nv12 = true; f.Tab = tab;
-        if (probeWant >= 0) ProbeCheck(f);
         Pres.Commit(f);
-    }
-
-    // ---------- замер задержки ----------
-    // Окно просмотра просит компьютер перекрасить квадратик 32×32 в левом верхнем
-    // углу его экрана (c=probe) и ждёт здесь, когда тот сменит цвет в
-    // раскодированном кадре — как на Android, только пиксель берём прямо из NV12,
-    // до вывода. Смотрим середину квадратика (16, 16) в точках экрана компьютера:
-    // кадр бывает куском экрана и бывает меньше его.
-    volatile int probeWant = -1;
-    double probeHit;
-    readonly ManualResetEvent probeEv = new ManualResetEvent(false);
-
-    /// Ждать цвет v: 1 — белый, 0 — чёрный.
-    public void ProbeArm(int v) { probeEv.Reset(); probeHit = -1; probeWant = v; }
-
-    /// Когда квадратик сменил цвет в кадре (Clock.MsF); -1 — не дождались за ms,
-    /// -2 — угол экрана компьютера в кадр не попадает.
-    public double ProbeWait(int ms)
-    {
-        bool ok = probeEv.WaitOne(ms);
-        probeWant = -1;
-        return ok ? probeHit : -1;
-    }
-
-    void ProbeCheck(Presenter.Frm f)
-    {
-        int want = probeWant;
-        if (want < 0) return;
-        int[] g = Geom;
-        int vx = 0, vy = 0, vw = f.W, vh = f.H;
-        if (g[2] > 0 && g[3] > 0) { vx = g[0]; vy = g[1]; vw = g[2]; vh = g[3]; }
-        int x = (int)((long)(16 - vx) * f.W / vw), y = (int)((long)(16 - vy) * f.H / vh);
-        if (x < 2 || y < 2 || x >= f.W || y >= f.H) { probeHit = -2; probeWant = -1; probeEv.Set(); return; }
-        int r, gg, b;
-        Yuv.One(f.Data, f.W, f.H, x, y, f.Tab, out r, out gg, out b);
-        // Пороги — те же, что на Android: белый — все каналы выше 170, чёрный — ниже 70.
-        bool hit = want == 1 ? Math.Min(r, Math.Min(gg, b)) > 170 : Math.Max(r, Math.Max(gg, b)) < 70;
-        if (!hit) return;
-        probeHit = Clock.MsF;
-        probeWant = -1;
-        probeEv.Set();
     }
 
     /// Запасной путь: плитки jpeg складываем в свой холст и показываем целиком.
@@ -7392,8 +7402,7 @@ sealed unsafe class MicCap : IDisposable
 }
 
 // ======================================================================
-// Обновление с того же компьютера — как в приложении для Android (Updater.java):
-// /pc.json → если номер больше своего, /pc.exe качается рядом с программой в
+// Выпуск GitHub или локальный канал ПК, как на Android. Новая версия качается в
 // «<имя>.new». Пока идёт просмотр, его не трогаем; при возврате к списку
 // компьютеров скачанная копия запускается с --replace, ждёт, пока эта выйдет,
 // и встаёт на её место. Сама себя программа заменить не может: запущенный exe
@@ -7402,6 +7411,71 @@ sealed unsafe class MicCap : IDisposable
 
 static class Upd
 {
+    internal const string Releases = "https://github.com/mrraketa/kompyuter-ryadom/releases/";
+    internal static bool ReleaseUrl(Uri url)
+    {
+        if (url == null || !url.IsAbsoluteUri || url.Scheme != Uri.UriSchemeHttps || !url.IsDefaultPort ||
+            url.UserInfo.Length != 0 || url.Fragment.Length != 0) return false;
+        return (url.Host == "github.com" && url.AbsoluteUri.StartsWith(Releases, StringComparison.Ordinal)) ||
+            url.Host == "release-assets.githubusercontent.com" || url.Host == "objects.githubusercontent.com";
+    }
+
+    // Не используем Http клиента: в запросах GitHub нет пропуска, параметров
+    // домашнего подключения и исключений TLS. Каждый переход проверяется заново.
+    static Resp Asset(string part, int limit)
+    {
+        ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;
+        Uri url = new Uri(Releases + part);
+        Stopwatch timer = Stopwatch.StartNew();
+        for (int i = 0; i < 5; i++)
+        {
+            if (!ReleaseUrl(url)) throw new IOException("неверный адрес выпуска");
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+            req.AllowAutoRedirect = false;
+            req.UseDefaultCredentials = false;
+            req.Timeout = req.ReadWriteTimeout = 20000;
+            req.CachePolicy = new System.Net.Cache.RequestCachePolicy(System.Net.Cache.RequestCacheLevel.NoCacheNoStore);
+            req.UserAgent = "Kompyuter-Ryadom-Windows/" + Program.Version;
+            HttpWebResponse response;
+            try { response = (HttpWebResponse)req.GetResponse(); }
+            catch (WebException e) { if (e.Response != null) e.Response.Close(); throw new IOException("GitHub не отвечает"); }
+            using (response)
+            {
+                int status = (int)response.StatusCode;
+                if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308)
+                {
+                    Uri next;
+                    if (!Uri.TryCreate(url, response.Headers["Location"], out next)) throw new InvalidDataException();
+                    url = next;
+                    continue;
+                }
+                if (status != 200 || response.ContentLength > limit) throw new InvalidDataException();
+                using (Stream stream = response.GetResponseStream())
+                using (var data = new MemoryStream())
+                {
+                    byte[] buffer = new byte[32768];
+                    int n;
+                    while ((n = stream.Read(buffer,0,buffer.Length)) > 0)
+                    {
+                        if (data.Length + n > limit || timer.ElapsedMilliseconds > 90000) throw new InvalidDataException();
+                        data.Write(buffer,0,n);
+                    }
+                    if (data.Length == 0 || (response.ContentLength >= 0 && data.Length != response.ContentLength))
+                        throw new InvalidDataException();
+                    return new Resp { Code = 200, Body = data.ToArray() };
+                }
+            }
+        }
+        throw new InvalidDataException();
+    }
+
+    internal static Dictionary<string,object> ReleaseInfo(string text)
+    {
+        var j = Js.Obj(text);
+        int tag = (int)Js.Num(j,"release",0), code = (int)Js.Num(j,"laptop",0), size = (int)Js.Num(j,"laptopSize",0);
+        if (tag < 42 || code < 1 || size < 1 || size > (16 << 20)) throw new InvalidDataException();
+        return new Dictionary<string,object> { {"release",tag}, {"code",code}, {"size",size} };
+    }
     // Итог подмены для следующего запуска — отдельным файлом, а не в
     // settings.json: подменяющий процесс не должен переписывать список
     // компьютеров — прочитай он его неудачно, сохранил бы пустой.
@@ -7422,29 +7496,39 @@ static class Upd
 
     /// В фоне. Есть новее своей — {code, name, size, url}; нет — null;
     /// компьютер не ответил — исключение.
-    public static Dictionary<string, object> Fetch(Url u, string token)
+    public static Dictionary<string, object> Fetch(Url u, string token, Store store = null)
     {
-        Resp r = Http.Get(u, "/pc.json", token, Api.Timeout);
-        // Прежняя программа на компьютере /pc.json не знает и отвечает 404 или
-        // страницей входа. Это «обновлений нет», а не поломка связи.
-        if (r.Code != 200) return null;
-        Dictionary<string, object> m = Js.Obj(r.Text());
+        Resp r = u == null ? null : Http.Get(u, "/pc.json", null, Api.Timeout);
+        bool github = r == null || r.Header("X-Ryadom-Updates") == "github";
+        if (store != null && u != null && store.UpdPublic != github)
+        {
+            store.UpdPublic = github;
+            store.Save();
+        }
+        Dictionary<string,object> m;
+        if (github) m = ReleaseInfo(Asset("latest/download/clients.json", 4096).Text());
+        else
+        {
+            if (r.Code != 200) return null;
+            m = Js.Obj(r.Text());
+            if (m != null) m.Remove("release");
+        }
         return m != null && Js.Num(m, "code", 0) > Math.Max(Program.Version, Floor()) ? m : null;
     }
 
     /// При подключении, молча: ошибка сети — просто «обновления нет». Версию,
     /// которая уже не встала (skip), сами больше не качаем.
-    public static void Auto(Url u, string token, int skip)
+    public static void Auto(Url u, string token, int skip, Store store)
     {
         Thread t = new Thread(delegate()
         {
             try
             {
-                Dictionary<string, object> info = Fetch(u, token);
+                Dictionary<string, object> info = Fetch(u, token, store);
                 if (info == null) { Diag.Log("обновление: проверка при подключении (" + u.Short() + ") — новее нет"); return; }
                 int code = (int)Js.Num(info, "code", 0);
                 if (code == skip) { Diag.Log("обновление: на компьютере версия " + code + ", но она уже не встала однажды — сама не ставлю"); return; }
-                Diag.Log("обновление: на компьютере версия " + code + " — скачиваю");
+                Diag.Log("обновление: " + (info.ContainsKey("release") ? "GitHub" : "ПК") + ", версия " + code + " — скачиваю");
                 try { Download(u, token, info); } catch { }   // причину Download уже записал
             }
             catch (Exception e) { Diag.Log("обновление: при подключении не вышло — " + e.Message); }
@@ -7467,15 +7551,15 @@ static class Upd
             if (readyCode < code || !File.Exists(nf))
             {
                 long want = (long)Js.Num(info, "size", -1);
-                string path = Js.Str(info, "url", "/pc.exe");
-                if (!path.StartsWith("/")) path = "/pc.exe";   // только с этого же компьютера
+                int tag = (int)Js.Num(info,"release",0);
+                string prefix = "download/pc-" + tag + "/";
                 // Подписанный своим ключом манифест: без него по открытому http в
                 // домашней сети посредник подменил бы exe на свой, а с одной подписью
                 // exe — на старую подписанную версию. /pc.sig остаётся для прежних версий.
                 // Манифест — первым (Н-6): он в сотни байт, а exe — мегабайты. Без
                 // подписи exe не качаем вовсе — раньше его качали при каждом
                 // подключении и выбрасывали.
-                Resp rs = Http.Get(u, "/pc.man", token, 15000, 1 << 16);
+                Resp rs = tag > 0 ? Asset(prefix + "ryadom-pc.exe.man", 4096) : Http.Get(u, "/pc.man", null, 15000, 1 << 16);
                 if (rs.Code == 404)
                     throw new IOException("у версии " + code + " на компьютере нет подписи — не ставлю, пока её не выложат подписанной");
                 if (rs.Code != 200) throw new IOException("компьютер не отдал подпись обновления (ответ " + rs.Code + ")");
@@ -7485,7 +7569,9 @@ static class Upd
                 string sha;
                 string why = ManifestHead(rs.Body, out signed, out size, out sha);
                 if (why != null) throw new IOException(why);
-                Resp r = Http.Get(u, path, token, 60000, 64 << 20);
+                if (signed != code || size != want || size <= 0 || size > (16 << 20))
+                    throw new IOException("номер или размер выпуска не совпал с подписью");
+                Resp r = tag > 0 ? Asset(prefix + "ryadom-pc.exe", (int)size) : Http.Get(u, "/pc.exe", null, 60000, (int)size);
                 if (r.Code != 200) throw new IOException("компьютер ответил " + r.Code);
                 if (want > 0 && r.Body.Length != want) throw new IOException("файл скачался не целиком");
                 if (!IsExe(r.Body)) throw new IOException("скачался не тот файл");
@@ -7495,7 +7581,7 @@ static class Upd
                 readyCode = 0;
                 File.WriteAllBytes(nf, r.Body);
                 readyCode = code;
-                Diag.Log("обновление: версия " + code + " скачана с " + u.Short() + " (" + r.Body.Length + " байт), подпись манифеста и sha256 сошлись — встанет, когда вернёшься к списку");
+                Diag.Log("обновление: версия " + code + " скачана с " + (tag > 0 ? "GitHub" : "ПК") + " (" + r.Body.Length + " байт), подпись и SHA-256 проверены");
             }
         }
         catch (UnauthorizedAccessException)
@@ -7506,7 +7592,7 @@ static class Upd
         catch (Exception e)
         {
             // Отказ проверки подписи — тоже сюда: подмену файла по дороге видно в журнале.
-            Diag.Log("обновление: версия " + code + " не скачалась с " + u.Short() + " — " + e.Message);
+            Diag.Log("обновление: версия " + code + " не скачалась — " + e.Message);
             throw;
         }
         finally { busy = 0; }
@@ -8327,13 +8413,12 @@ sealed class MainView : Grid
         if (updState != null) return;
         Pc p = null;
         foreach (Pc x in store.Pcs()) if (x.Token.Length > 0) { p = x; break; }   // список уже по свежести
-        if (p == null) { UpdTip("Сначала подключись к компьютеру — обновление берётся с него"); return; }
+        bool github = p == null || store.UpdPublic;
         if (Upd.Busy) { UpdTip("Обновление уже скачивается — подожди немного"); return; }
         string fl = null;
-        foreach (Found f in found.Values) if (p.Mine(f)) { fl = f.Lan; break; }
-        List<Url> order = p.Order(fl);
-        string token = p.Token;
-        string name = p.Name.Length > 0 || order.Count == 0 ? p.Name : order[0].Short();
+        if (!github) foreach (Found f in found.Values) if (p.Mine(f)) { fl = f.Lan; break; }
+        List<Url> order = github ? new List<Url>{ null } : p.Order(fl);
+        string token = "";
         updTip = "";
         SetUpd("Проверяю…");
         Thread th = new Thread(delegate()
@@ -8341,22 +8426,22 @@ sealed class MainView : Grid
             Dictionary<string, object> info = null;
             Url hit = null;
             string ferr = "";
-            bool keyBad = false;
+            bool keyBad = false, answered = false;
             foreach (Url u in order)
             {
-                try { info = Upd.Fetch(u, token); hit = u; break; }
+                try { info = Upd.Fetch(u, token, store); hit = u; answered = true; break; }
                 catch (Exception e)   // следующий адрес
                 {
                     if (KeyMismatchException.In(e)) keyBad = true;
-                    ferr += (ferr.Length > 0 ? "; " : "") + u.Short() + ": " + e.Message;
+                    ferr += (ferr.Length > 0 ? "; " : "") + e.GetType().Name;
                 }
             }
             string tip = null;
-            if (hit == null) tip = keyBad ? KeyMismatchException.Text : "Компьютер «" + name + "» не отвечает — обновление берётся с него";
+            if (!answered) tip = keyBad ? KeyMismatchException.Text : github ? "GitHub не отвечает" : "Не удалось проверить обновления";
             else if (info == null) tip = "У тебя последняя версия " + Program.Version;
-            Diag.Log("обновление: проверка по кнопке — " + (hit == null ? "компьютер не ответил (" + ferr + ")"
-                                                          : info == null ? "новее нет (" + hit.Short() + ")"
-                                                          : "на компьютере версия " + Js.Str(info, "code", "?") + " — скачиваю"));
+            Diag.Log("обновление: проверка по кнопке — " + (!answered ? "нет ответа (" + ferr + ")"
+                                                         : info == null ? "новее нет"
+                                                         : "версия " + Js.Str(info, "code", "?") + " — скачиваю"));
             if (info != null)
             {
                 int code = (int)Js.Num(info, "code", 0);
@@ -9263,7 +9348,7 @@ sealed class MainView : Grid
         ar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         StackPanel at = new StackPanel();
         at.Children.Add(UI.Tx("Обновлять автоматически", T.Body, T.Text, true));
-        TextBlock ad = UI.Tx("Новая версия скачивается с компьютера, к которому подключаешься, и ставится, " +
+        TextBlock ad = UI.Tx("Новая версия скачивается при подключении и устанавливается, " +
                              "когда вернёшься к списку компьютеров.", T.Cap, T.SubText, false);
         ad.TextWrapping = TextWrapping.Wrap; ad.TextTrimming = TextTrimming.None; ad.LineHeight = 18;
         ad.Margin = new Thickness(0, 3, 16, 0);
@@ -10697,27 +10782,6 @@ sealed class ViewUi : Grid, IFrameTarget
         Canvas.SetTop(cur, Math.Round(py - HotY));
     }
 
-    /// Середина квадратика замера (16, 16 экрана компьютера) в точках экрана
-    /// ноутбука; ложь — этот угол не на картинке.
-    public bool ProbePoint(out int sx, out int sy)
-    {
-        sx = sy = 0;
-        double ox, oy, sc;
-        int fw, fh;
-        if (!Fit(out ox, out oy, out sc, out fw, out fh)) return false;
-        int vx, vy, vw, vh, sw, sh;
-        Area(Geom(), fw, fh, out vx, out vy, out vw, out vh, out sw, out sh);
-        double px = ox + (16 - vx) * (double)fw / vw * sc, py = oy + (16 - vy) * (double)fh / vh * sc;
-        if (px < ox + 1 || py < oy + 1 || px > ox + fw * sc - 1 || py > oy + fh * sc - 1) return false;
-        try
-        {
-            Point s = PointToScreen(new Point(px, py));
-            sx = (int)Math.Round(s.X); sy = (int)Math.Round(s.Y);
-            return true;
-        }
-        catch { return false; }
-    }
-
     /// Прямоугольник картинки в точках экрана ноутбука — для ClipCursor.
     public bool PictureOnScreen(out Point tl, out Point br)
     {
@@ -10896,9 +10960,6 @@ sealed class ViewWin : Window, ISessionListener
     [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr h, int code, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("kernel32.dll")] static extern IntPtr GetModuleHandle(string name);
-    [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);
-    [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr h, IntPtr dc);
-    [DllImport("gdi32.dll")] static extern int GetPixel(IntPtr dc, int x, int y);
     [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(GPoint p);
     [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, int flags);
 
@@ -10957,9 +11018,6 @@ sealed class ViewWin : Window, ISessionListener
     public bool StatsAtStart;
     /// Открыть «Расширенные» сразу (проверка --view-adv): посмотреть окошко без щелчков.
     public bool AdvAtStart;
-    // Замер задержки: поток замера, пока открыта статистика, и что показать.
-    volatile Thread probeTh;
-    volatile string probeNote = "", probeScrNote = "";
 
     public ViewWin(Store store, Pc pc, List<Url> urls, string name)
     {
@@ -11130,6 +11188,7 @@ sealed class ViewWin : Window, ISessionListener
         inp = new InputLink(ses);
         pacer = new Pacer(pipe);
         vid = new VideoLink(ses, pacer);
+        vid.Timing.Enable(statsOn);
         VideoLink v = vid;
         pipe.NeedKey = delegate { v.Reconnect("декодеру нужен опорный кадр"); };
         ses.Add(inp);
@@ -11205,7 +11264,7 @@ sealed class ViewWin : Window, ISessionListener
             {
                 // При каждом подключении — не новее ли программа на компьютере.
                 // Фоном и один раз: картинке это не мешает.
-                if (!everUp && store.UpdAuto && ses != null) Upd.Auto(ses.Url, pc.Token, store.UpdSkip);
+                if (!everUp && store.UpdAuto && ses != null) Upd.Auto(ses.Url, pc.Token, store.UpdSkip, store);
                 everUp = true;
                 downSince = -1;
                 // И после каждого подключения: компьютер мог перезапуститься и забыть
@@ -11659,7 +11718,8 @@ sealed class ViewWin : Window, ISessionListener
     {
         statsOn = !statsOn;
         ui.ShowStats(statsOn);
-        if (statsOn) { ui.SetStats("Собираю…"); ProbeStart(); }
+        if (vid != null) vid.Timing.Enable(statsOn);
+        if (statsOn) ui.SetStats("Собираю…");
         SyncBar();
     }
 
@@ -11696,114 +11756,6 @@ sealed class ViewWin : Window, ISessionListener
     }
 
     // ---------- замер задержки ----------
-    // Как на Android (ViewActivity, «probe»): пока открыта статистика, раз в
-    // ~2 с просим компьютер перекрасить квадратик в углу его экрана и меряем,
-    // когда смена цвета дошла: (1) до раскодированного кадра — весь путь ввод →
-    // захват → кодер → сеть → декодер; (2) до экрана ноутбука — плюс вывод
-    // (WPF или Direct3D) и композитор Windows. Второе читаем пикселем экрана в
-    // том месте окна, где на картинке квадратик: GetPixel у экрана отвечает раз в
-    // кадр композитора, так что это и есть то, что видит глаз (с точностью до кадра).
-
-    void ProbeStart()
-    {
-        if (probeTh != null) return;
-        Thread t = new Thread(ProbeLoop);
-        t.Name = "ryadom-probe";
-        t.IsBackground = true;
-        probeTh = t;
-        t.Start();
-    }
-
-    void ProbeLoop()
-    {
-        int v = 0, n = 0;
-        List<double> dec = new List<double>(), scr = new List<double>();
-        probeNote = "замеряю…";
-        probeScrNote = "";
-        try
-        {
-            Thread.Sleep(300);
-            // Только со статистикой: в фоне (режим проверки) квадратик мигал у него
-            // в углу экрана компьютера всё время, пока смотрит ноутбук (20.10.2026).
-            while (statsOn && !closing)
-            {
-                VideoPipe p = pipe;
-                InputLink i = inp;
-                if (p == null || i == null || !i.IsUp || p.TilesMode || p.OutW <= 0) { Thread.Sleep(1000); continue; }
-                v ^= 1;
-                p.ProbeArm(v);
-                double t0 = Clock.MsF;
-                i.Cmd("c=probe&s=1&v=" + v);
-                double hit = p.ProbeWait(2000);
-                if (hit == -2) { probeNote = "угол экрана компьютера не попадает в кадр"; Thread.Sleep(2000); continue; }
-                if (hit < 0) { probeNote = "квадратик не дошёл за 2 с"; Thread.Sleep(1000); continue; }
-                // На экран кадр выходит за кадр-другой композитора; дольше секунды —
-                // окно свернули или закрыли, такой замер не в счёт.
-                double seen = ProbeScreen(v, hit + 1000);
-                // Первый замер выбрасываем: в нём ещё и появление квадратика.
-                if (n++ > 0)
-                {
-                    probeNote = Median(dec, hit - t0);
-                    // В запись проверки — только переход к белому: угол экрана бывает
-                    // тёмным, и «чёрный» тогда находится в первом же кадре (ложные 2–10 мс).
-                    if (v == 1) probeLast = (int)Math.Round(hit - t0);
-                    if (seen >= 0) probeScrNote = Median(scr, seen - t0);
-                    else if (scr.Count == 0 && probeScrNote.Length == 0) probeScrNote = "смены цвета на экране не видно";
-                    if (Program.ViewTest)
-                        Diag.Log("замер: кадр " + Fmt.N1(hit - t0) + " мс, экран " + (seen >= 0 ? Fmt.N1(seen - t0) : "—") + " мс, вывод " + (ui.GpuOn ? "Direct3D" : "WPF"));
-                }
-                Thread.Sleep(1500);
-            }
-        }
-        catch { }
-        finally { probeTh = null; }
-    }
-
-    /// Когда квадратик сменил цвет на экране ноутбука (Clock.MsF); -1 — не видно.
-    double ProbeScreen(int v, double until)
-    {
-        int x = 0, y = 0;
-        bool ok = false;
-        try
-        {
-            Dispatcher.Invoke(new Action(delegate
-            {
-                if (closing || !ui.ProbePoint(out x, out y)) return;
-                // Окно может быть закрыто другим — тогда на экране не наш пиксель.
-                GPoint pt = new GPoint();
-                pt.X = x; pt.Y = y;
-                IntPtr w = WindowFromPoint(pt);
-                ok = w != IntPtr.Zero && GetAncestor(w, 2) == hwnd;
-            }));
-        }
-        catch { return -1; }
-        if (!ok) { probeScrNote = "угол картинки не виден на экране ноутбука"; return -1; }
-        IntPtr dc = GetDC(IntPtr.Zero);
-        if (dc == IntPtr.Zero) return -1;
-        try
-        {
-            while (Clock.MsF < until && !closing)
-            {
-                int c = GetPixel(dc, x, y);
-                if (c == -1) return -1;
-                int r = c & 255, g = (c >> 8) & 255, b = (c >> 16) & 255;
-                if (v == 1 ? Math.Min(r, Math.Min(g, b)) > 170 : Math.Max(r, Math.Max(g, b)) < 70) return Clock.MsF;
-            }
-            return -1;
-        }
-        finally { ReleaseDC(IntPtr.Zero, dc); }
-    }
-
-    /// Медиана последних семи замеров с разбросом.
-    static string Median(List<double> l, double ms)
-    {
-        l.Add(ms);
-        while (l.Count > 7) l.RemoveAt(0);
-        List<double> s = new List<double>(l);
-        s.Sort();
-        return Math.Round(s[s.Count / 2]) + " мс (замеров " + s.Count + ", от " + Math.Round(s[0]) + " до " + Math.Round(s[s.Count - 1]) + ")";
-    }
-
     void SyncBar()
     {
         ui.BSound.On = store.Sound;
@@ -11978,7 +11930,6 @@ sealed class ViewWin : Window, ISessionListener
     readonly DiagSend diag = new DiagSend();
     long dT, dDec, dFrames, dBytes, dPk, dShown, dUnder, dTrims, dFlush, dReset;
     int dStalls;
-    volatile int probeLast = -1;
     string winBuild;
 
     void DiagSecond(long now)
@@ -12017,8 +11968,8 @@ sealed class ViewWin : Window, ISessionListener
                 if (s != null && s.Mute) b.Append(" заглушён");
             }
             else b.Append(" | звук выкл");
-            int pl = probeLast;
-            if (pl >= 0) { b.Append(" | касание→картинка ").Append(pl).Append("мс"); probeLast = -1; }
+            int fresh = v == null ? -1 : v.Timing.Read(Clock.Ms, true);
+            if (fresh >= 0) b.Append(" | запрос→кадр ").Append(fresh).Append("мс");
             diag.Add(b.ToString());
             if (ses != null)
             {
@@ -12063,8 +12014,8 @@ sealed class ViewWin : Window, ISessionListener
             b.Append("\nДекодирование ").Append(Fmt.N1(da)).Append(" мс (макс ").Append(Fmt.N1(dm)).Append(ui.GpuOn ? "), вывод " : "), цвет ")
              .Append(Fmt.N1(ca)).Append(" мс (макс ").Append(Fmt.N1(cm)).Append(")");
             b.Append("\nВывод: ").Append(ui.OutInfo);
-            b.Append("\nКасание → картинка: ").Append(probeNote.Length > 0 ? probeNote : "…");
-            if (probeScrNote.Length > 0) b.Append("\nКасание → экран ноутбука: ").Append(probeScrNote);
+            int fresh = v == null ? -1 : v.Timing.Read(Clock.Ms, false);
+            if (!p.TilesMode && fresh >= 0) b.Append("\nЗапрос → новый кадр ").Append(fresh).Append(" мс");
             if (p.OutW > 0) b.Append("\nКадр ").Append(p.OutW).Append("×").Append(p.OutH).Append(", ").Append(p.ColorInfo);
             b.Append("\nПоток ").Append(Math.Round((bytes - lastBytes) * 8 / sec / 1000)).Append(" кбит/с");
             if (st != null) b.Append(", потолок ").Append(Js.Str(st, "kbps", "?"));
@@ -12650,7 +12601,7 @@ static class Program
 {
     // Номер версии живёт только здесь: СОБРАТЬ.bat берёт его отсюда для
     // ryadom-pc.json, а по json программа на ноутбуке узнаёт, что пора обновиться.
-    public const int Version = 32;
+    public const int Version = 34;
 
     /// Куда класть записку о подмене (Upd) и журнал окна просмотра. null — к настройкам.
     public static string NoteDir;

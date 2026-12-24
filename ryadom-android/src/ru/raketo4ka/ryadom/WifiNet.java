@@ -126,5 +126,26 @@ final class WifiNet extends ConnectivityManager.NetworkCallback implements Net.L
         return r;
     }
 
+    // Адрес из сохранённой записи может встретиться и в другой сети. Это
+    // лишь условие начала поиска. Личность ПК отдельно подтверждает подпись.
+    static boolean onSubnet(InetAddress peer) {
+        WifiNet w = one;
+        if (w != null)
+            for (LinkProperties lp : w.nets.values())
+                for (LinkAddress la : lp.getLinkAddresses())
+                    if (!peer.equals(la.getAddress()) && Net.inSubnet(peer, la.getAddress(), la.getPrefixLength()))
+                        return true;
+        if (w != null && !w.nets.isEmpty()) return false;
+        try {
+            for (NetworkInterface ni : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                if (!ni.isUp() || !ni.getName().startsWith("wlan")) continue;
+                for (java.net.InterfaceAddress ia : ni.getInterfaceAddresses())
+                    if (!peer.equals(ia.getAddress()) && Net.inSubnet(peer, ia.getAddress(), ia.getNetworkPrefixLength()))
+                        return true;
+            }
+        } catch (Exception ignored) { }
+        return false;
+    }
+
     @Override public void bind(Object n, DatagramSocket s) throws IOException { ((Network) n).bindSocket(s); }
 }

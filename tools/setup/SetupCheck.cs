@@ -274,7 +274,16 @@ class SetupCheck
                 int j=1;
                 while(j<metadata.Length && image[i+j]==metadata[j]) j++;
                 if (j!=metadata.Length) continue;
-                if (offset!=-1) throw new Exception("ambiguous test data");
+                // Такое же описание вложено в подписанный exe ПК. Повреждаем
+                // только внешний ресурс установщика и не затрагиваем сам exe.
+                image[i]^=1;
+                using(var probe=Assembly.Load(image).GetManifestResourceStream("setup.ryadom-pc.json"))
+                {
+                    if(probe==null) throw new Exception("missing setup metadata");
+                    if(probe.ReadByte()==metadata[0]) { image[i]^=1; continue; }
+                }
+                image[i]^=1;
+                if (offset!=-1) throw new Exception("ambiguous setup resource");
                 offset=i;
             }
             if(offset<0) throw new Exception("missing test data");
@@ -305,9 +314,11 @@ class SetupCheck
             string txt=Path.Combine(src,"txt");
             Directory.CreateDirectory(txt);
             File.WriteAllText(Path.Combine(txt,"state.txt"),"fixture");
+            File.WriteAllText(Path.Combine(txt,"updates-local.only"),"");
             File.WriteAllText(Path.Combine(txt,"trace.log"),"fixture");
             Invoke(t,"Install",src,link);
             Check(File.ReadAllText(Path.Combine(txt,"state.txt"))=="fixture","settings kept after repair");
+            Check(File.Exists(Path.Combine(txt,"updates-local.only")),"local channel survives repair");
             File.WriteAllText(Path.Combine(txt,"upd-max.txt"),"900000");
             bool blocked=false;
             try {Invoke(t,"Install",src,link);} catch(IOException) { blocked=true; }
@@ -359,6 +370,7 @@ class SetupCheck
                 Check(!File.Exists(Path.Combine(stage,"program","extra.dll")) && !File.Exists(Path.Combine(stage,"txt","trace.log")) &&
                     File.ReadAllText(Path.Combine(stage,"txt","state.txt"))=="fixture","verified components and explicit settings only");
                 Check(Directory.GetFiles(Path.Combine(stage,"app")).Length==6,"same six clients in full mode");
+                Check(File.Exists(Path.Combine(stage,"txt","updates-local.only")),"local channel survives switching to full mode");
                 File.AppendAllText(Path.Combine(prog,"adb.exe"),"fixture");
                 blocked=false;
                 try { Invoke(mode,"Stage",src,Path.Combine(dir,"bad")); } catch(IOException) {blocked=true;}

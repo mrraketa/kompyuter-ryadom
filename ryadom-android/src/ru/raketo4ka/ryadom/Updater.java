@@ -24,12 +24,14 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import ru.raketo4ka.ryadom.net.Api;
+import ru.raketo4ka.ryadom.net.Http;
+import ru.raketo4ka.ryadom.net.ReleaseFeed;
 import ru.raketo4ka.ryadom.net.Json;
 import ru.raketo4ka.ryadom.net.Url;
 import ru.raketo4ka.ryadom.net.Zhurnal;
 
 /**
- * Обновление с того же компьютера: /app.json → если номер больше своего, /app.apk
+ * GitHub Releases или файлы локального ПК. Только версию новее установленной
  * качаем в getCacheDir() и ставим сессией PackageInstaller. Когда установщик-владелец
  * приложения — оно само (после первого обновления отсюда), Android 12+ ставит следующие
  * версии без вопросов. Сессия не создалась — прежний путь: окно установщика (ACTION_VIEW).
@@ -39,6 +41,7 @@ final class Updater {
 
     /** Ключи в Store. */
     static final String AUTO = "upd_auto";      // обновлять само (по умолчанию да)
+    static final String PUBLIC = "upd_last_github"; // ручная проверка доступна и без связи с обычным ПК
     static final String SKIP = "upd_skip";      // версия, от которой отказались или которая не встала: сама больше не ставится
     static final String DONE = "upd_done";      // «обновилось до X» — показать один раз
     static final String ERR = "upd_err";        // почему установка не удалась — показать один раз
@@ -127,6 +130,7 @@ final class Updater {
         Map<String, Object> m;
         try {
             m = Api.appInfo(u, token);
+            if (u != null && m != null) new Store(c).putBool(PUBLIC, m.containsKey("release"));
         } catch (IOException e) {
             Zhurnal.often("обновление нет ответа " + u, "обновление: " + u + " не ответил — " + e.getMessage());
             throw e;
@@ -136,7 +140,7 @@ final class Updater {
             return null;
         }
         long have = myCode(c), there = Json.num(m, "code", 0);
-        Zhurnal.often("обновление " + u + " " + there, "обновление: на " + u + " версия " + Json.str(m, "name", "?")
+        Zhurnal.often("обновление " + u + " " + there, "обновление: " + (m.containsKey("release") ? "GitHub" : "ПК") + ", версия " + Json.str(m, "name", "?")
                 + " (" + there + "), у меня " + have + (there > have ? " — есть новее" : " — новее нет"));
         return there > have ? m : null;
     }
@@ -156,11 +160,19 @@ final class Updater {
      * В фоне (разбирает apk). Скачанный файл годится, если это наше приложение и оно
      * новее установленного; иначе он лишний — стираем и возвращаем null.
      */
+    @SuppressWarnings("deprecation")
     static PackageInfo ready(Context c) {
         File f = file(c);
         if (!f.exists()) return null;
-        PackageInfo pi = c.getPackageManager().getPackageArchiveInfo(f.getPath(), 0);
-        if (pi != null && c.getPackageName().equals(pi.packageName) && code(pi) > myCode(c)) return pi;
+        PackageManager pm = c.getPackageManager();
+        PackageInfo pi = pm.getPackageArchiveInfo(f.getPath(), PackageManager.GET_SIGNATURES);
+        if (pi != null && c.getPackageName().equals(pi.packageName) && code(pi) > myCode(c)
+                && pi.signatures != null && pi.signatures.length > 0) {
+            try {
+                PackageInfo self = pm.getPackageInfo(c.getPackageName(), PackageManager.GET_SIGNATURES);
+                if (java.util.Arrays.equals(self.signatures, pi.signatures)) return pi;
+            } catch (PackageManager.NameNotFoundException ignored) { }
+        }
         if (!f.delete()) f.deleteOnExit();
         return null;
     }
@@ -171,14 +183,14 @@ final class Updater {
     static File download(Context c, Url u, String token, Map<String, Object> info, Progress p) throws IOException {
         if (!busy.compareAndSet(false, true)) throw new IOException("уже скачивается — подожди немного");
         Zhurnal.w("обновление: качаю " + Json.str(info, "name", "?") + " (" + Json.num(info, "code", 0) + ", "
-                + Json.num(info, "size", -1) / 1024 + " КБ) с " + u);
+                + Json.num(info, "size", -1) / 1024 + " КБ) с " + (info.containsKey("release") ? "GitHub" : "ПК"));
         try {
             File f = file(c);
             File tmp = new File(c.getCacheDir(), ApkProvider.NAME + ".part");
             long want = Json.num(info, "size", -1);
             try (FileOutputStream out = new FileOutputStream(tmp)) {
                 final long[] last = { -1 };
-                Api.download(u, token, Json.str(info, "url", "/app.apk"), out, (got, total) -> {
+                Http.Progress progress = (got, total) -> {
                     long t = total > 0 ? total : want;
                     if (t <= 0 || p == null) return;
                     long pc = got * 100 / t;
@@ -186,7 +198,9 @@ final class Updater {
                         last[0] = pc;
                         p.on((int) pc);
                     }
-                });
+                };
+                if (info.containsKey("release")) ReleaseFeed.download(info, out, progress);
+                else Api.download(u, null, "/app.apk", out, progress);
             }
             if (want > 0 && tmp.length() != want) {
                 if (!tmp.delete()) tmp.deleteOnExit();
@@ -195,7 +209,11 @@ final class Updater {
             if (f.exists() && !f.delete()) throw new IOException("не удалось заменить старый файл");
             if (!tmp.renameTo(f)) throw new IOException("не удалось сохранить файл");
             // Проверяем, что скачалось именно наше и новее: иначе установщик ответил бы непонятной ошибкой.
-            if (ready(c) == null) throw new IOException("скачался не тот файл");
+            PackageInfo checked = ready(c);
+            if (checked == null || code(checked) != Json.num(info,"code",0)) {
+                if (f.exists()) f.delete();
+                throw new IOException("версия или подпись приложения не совпала");
+            }
             Zhurnal.w("обновление: скачано, " + f.length() / 1024 + " КБ");
             return f;
         } catch (IOException | RuntimeException e) {

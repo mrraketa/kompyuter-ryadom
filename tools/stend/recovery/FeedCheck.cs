@@ -42,6 +42,14 @@ class FeedCheck
             return;
         }
         Check(!Upd.CanFetch,"test process never updates itself");
+        Check(!Upd.LocalOnly && Ryadom.UpdateHeader == "X-Ryadom-Updates: github\r\n","public installations default to GitHub");
+        string marker = Path.Combine(Core.TxtDir, Upd.LocalFile);
+        File.WriteAllText(marker, "");
+        Check(Upd.LocalOnly && Ryadom.UpdateHeader == "X-Ryadom-Updates: local\r\n","local file selects PC for both clients");
+        Upd.CheckOnline(true);
+        Check(!Upd.Checking && Upd.News.Contains("update") && !Upd.SetAuto(true),"local mode checks only the update directory");
+        File.Delete(marker);
+        Check(!Upd.LocalOnly,"return to GitHub after removing local setting");
         Check(Upd.ReleaseUrl(new Uri(Upd.Releases+"latest/download/pc-update.man")) &&
               Upd.ReleaseUrl(new Uri("https://release-assets.githubusercontent.com/asset")),"release and CDN");
         foreach(string u in new[]{"http://github.com/","https://github.com/other/repo/releases/",

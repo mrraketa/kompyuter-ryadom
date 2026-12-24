@@ -217,6 +217,45 @@ public final class Discovery {
         }
     }
 
+    /** Проверка одного сохранённого ПК. Подпись должна быть свежей и относиться
+     * именно к ожидаемым IP, порту и пропуску. Ни имя, ни HTTP 200 не подходят. */
+    static Found confirmed(Url u, String token, String n, String json) {
+        if (u.tls || !u.key.isEmpty() || !u.privateV4() || token.isEmpty() || n.isEmpty()) return null;
+        Found f = parse(u.host, json, Collections.singletonList(token), n, null);
+        return f != null && f.port == u.port && f.signed.contains(token) ? f : null;
+    }
+
+    public static Found direct(Url u, String token) {
+        if (u.tls || !u.key.isEmpty() || !u.privateV4() || token.isEmpty()) return null;
+        String n = hex(16);
+        try {
+            // С ПК 41 работает и при закрытом UDP. Никогда не передаём Cookie.
+            Http.Resp r = Http.get(u, "/auth?lan=" + n + "&k=" + tokId(token), null, 1800, null, null, 2048);
+            if (r.code == 200) {
+                Found f = confirmed(u, token, n, r.text());
+                if (f != null) return f;
+            }
+        } catch (IOException | RuntimeException ignored) { }
+        // Прежние ПК умеют подписывать только ответы UDP. Роутер может глушить
+        // широковещательный поиск, но пропускать запрос по конкретному адресу.
+        try (DatagramSocket d = new DatagramSocket()) {
+            InetAddress ip = InetAddress.getByName(u.host);
+            Net.Lan l = Net.lan;
+            Object wifi = l == null ? null : l.wifi(ip);
+            if (wifi != null) l.bind(wifi, d);
+            d.connect(ip, PORT);
+            d.setSoTimeout(800);
+            n = hex(16);
+            byte[] q = query(n, Collections.singletonList(token)).getBytes(StandardCharsets.US_ASCII);
+            d.send(new DatagramPacket(q, q.length, ip, PORT));
+            DatagramPacket p = new DatagramPacket(new byte[2048], 2048);
+            d.receive(p);
+            if (ip.equals(p.getAddress()) && p.getPort() == PORT)
+                return confirmed(u, token, n, new String(p.getData(), 0, p.getLength(), StandardCharsets.UTF_8));
+        } catch (IOException | RuntimeException ignored) { }
+        return null;
+    }
+
     private List<String> tokensNow() {
         Supplier<List<String>> t = tokens;
         if (t == null) return null;

@@ -55,6 +55,24 @@ const context = vm.createContext({
     wrap:{classList:{add(){},remove(){}}}, fallbackLater(){}, base:'ws://localhost',
     wvTry:0, mjpeg:false, setTimeout(fn,ms){tasks.push({fn,at:now+ms});},
 });
+vm.runInContext(block('var frameId=', '/* Разбираем пакет плиток'),context);
+assert(!script.includes('c=probe') && !script.includes('prCheck('));
+context.statOn=false;
+assert.equal(context.frameAck(0,0),'a');
+context.statOn=true;
+assert.equal(context.frameAck(0,10),'a:1');
+assert.equal(context.frameAck(2,18),'a');
+assert.equal(context.frameMs,-1);
+assert.equal(context.frameAck(1,52),'a');
+assert.equal(context.frameMs,42);
+assert.equal(context.frameAck(0,1510),'a:2');
+context.frameReset();
+assert.equal(context.frameAck(2,1700),'a:3');
+assert.equal(context.frameMs,-1);
+assert.equal(context.frameAck(-1,1800),'a');
+assert.equal(context.frameMs,-1);
+context.statOn=false;
+console.log('Статистика страницы без чтения пикселей OK');
 vm.runInContext(src.slice(start,end).replaceAll('""','"'),context);
 async function tick(ms) {
     const target=now+ms;

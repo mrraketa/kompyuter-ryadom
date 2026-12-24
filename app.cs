@@ -347,6 +347,7 @@ static class Core
         ProgDir = Path.Combine(Root, "program");
         TxtDir = Path.Combine(Root, "txt");
         if (!Directory.Exists(TxtDir)) Directory.CreateDirectory(TxtDir);
+        if (!Shot && !Vstraivanie.Rezhim) PhoneCast.Ryadom.SelectClients(Root);
         CfgFile = Path.Combine(TxtDir, "config.txt");
         StFile = Path.Combine(TxtDir, "state.txt");
         WfFile = Path.Combine(TxtDir, "wifi.txt");
@@ -2477,9 +2478,10 @@ class MainWindow : Window
         };
         DockPanel.SetDock(checkBtn, Dock.Right);
         updateRow.Children.Add(checkBtn);
-        autoUpdate = new CheckBox { Content = "Автообновление с GitHub", FontSize = T.Body,
+        autoUpdate = new CheckBox { Content = PhoneCast.Upd.LocalOnly ? "Обновления с этого ПК" : "Автообновление с GitHub", FontSize = T.Body,
             FontWeight = FontWeights.SemiBold, Foreground = T.Text, VerticalContentAlignment = VerticalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center, IsChecked = PhoneCast.Upd.Auto, Padding = new Thickness(6, 0, 0, 0) };
+        if (PhoneCast.Upd.LocalOnly) { autoUpdate.IsEnabled = false; autoUpdate.IsChecked = true; }
         autoUpdate.Click += delegate
         {
             if (!PhoneCast.Upd.SetAuto(autoUpdate.IsChecked == true)) autoUpdate.IsChecked = PhoneCast.Upd.Auto;
@@ -3003,7 +3005,8 @@ class MainWindow : Window
         checkBtn.SetEnabled(!PhoneCast.Upd.Checking);
         string news = PhoneCast.Upd.News;
         updateStatus.Text = "ПК " + PhoneCast.Upd.Version + " · " + (news.Length == 0 ? "" : news + " ") +
-            (PhoneCast.Upd.Auto ? "Установка после двух минут без трансляции при свёрнутом окне." : "Автообновление выключено.");
+            (PhoneCast.Upd.LocalOnly ? "Локальная проверка. Телефон и ноутбук получают файлы с этого ПК." :
+             PhoneCast.Upd.Auto ? "Установка после двух минут без трансляции при свёрнутом окне." : "Автообновление выключено.");
         updateBtn.Visibility = File.Exists(PhoneCast.Upd.NewExe) ? Visibility.Visible : Visibility.Collapsed;
     }
 
@@ -13655,8 +13658,8 @@ static class Grab
     static int floorMs = 100000;
     public static int FloorMs { get { return floorMs > 9999 ? 0 : floorMs; } }
 
-    // rtt — сколько прошло от отправки кадра до ответа «показал» с телефона.
-    // Это и есть настоящая задержка картинки. Прошлая версия смотрела на время
+    // rtt — сколько прошло от отправки кадра до подтверждения приёма клиентом.
+    // Сюда не обязательно входит отрисовка. Прошлая версия смотрела на время
     // записи в сокет, а оно возвращается сразу, как кадр лёг в буфер ядра, —
     // сервер видел ноль и задирал качество, пока в сети копилась очередь.
     //
@@ -15651,7 +15654,12 @@ static class Srv
             // login не знает и входит кодом — при способе «Код» так и есть.
             if (path == "/auth")
             {
-                byte[] ab = Encoding.UTF8.GetBytes("{\"mode\":\"" + (Gate.On ? "totp" : "pin") + "\",\"home\":" + (home ? "true" : "false") +
+                // Закрыт UDP-поиск: клиент проверяет тот же адрес по TCP.
+                // Номер и случайное число не дают права входа. Без прокси и VPS.
+                string proof = "";
+                if (home && !c.Vps && parts[0] == "GET" && q.ContainsKey("lan"))
+                    proof = Ryadom.LocalProof(c, S(q, "lan"), S(q, "k"));
+                byte[] ab = Encoding.UTF8.GetBytes("{\"mode\":\"" + (Gate.On ? "totp" : "pin") + "\",\"home\":" + (home ? "true" : "false") + proof +
 #if RYADOM_HOSTING
                                                    ",\"training\":true" +
 #endif
@@ -16352,7 +16360,7 @@ f.addEventListener('input',chk);chk();
                     (apk ? "application/vnd.android.package-archive\r\n" +
                            "Content-Disposition: attachment; filename=\"ryadom.apk\"\r\n"
                          : "application/json; charset=utf-8\r\n") +
-                    "Content-Length: " + fs.Length +
+                    (apk ? "" : Ryadom.UpdateHeader) + "Content-Length: " + fs.Length +
                     "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n");
                 ns.Write(fh, 0, fh.Length);
                 if (head) return;
@@ -16400,7 +16408,7 @@ f.addEventListener('input',chk);chk();
                     (json ? "application/json; charset=utf-8\r\n"
                           : man ? "text/plain; charset=utf-8\r\n"
                           : "application/octet-stream\r\nContent-Disposition: attachment; filename=\"Kompyuter-ryadom.exe\"\r\n") +
-                    "Content-Length: " + fs.Length +
+                    (json ? Ryadom.UpdateHeader : "") + "Content-Length: " + fs.Length +
                     "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n");
                 ns.Write(fh, 0, fh.Length);
                 if (head) return;
@@ -16437,8 +16445,42 @@ f.addEventListener('input',chk);chk();
 
     // Состояние одного видео-канала. Смысл поля waiting: кадр отправлен,
     // но телефон ещё не сказал, что показал его. Пока не сказал — не шлём новый.
+    // Только для зрителя, запросившего замер. a:N подтверждает ровно один кадр,
+    // как обычное a. Первый более свежий кадр вернёт N в свободных битах флагов.
+    // Под wlk. Буфер видео, содержимое экрана и другие зрители не меняются.
+    internal sealed class FrameMark
+    {
+        int id, requested;
+        public void Request(string ack, int now)
+        {
+            if (ack.Length < 3 || ack.Length > 4 || ack[0] != 'a' || ack[1] != ':') return;
+            int n = ack[2] - '0';
+            if (n < 1 || n > 9) return;
+            if (ack.Length == 4)
+            {
+                if (ack[3] < '0' || ack[3] > '9') return;
+                n = n * 10 + ack[3] - '0';
+            }
+            if (n > 63) return;
+            id = n;
+            requested = now;
+        }
+
+        public byte Flags(int encoded, int now)
+        {
+            if (id == 0) return 0;
+            if (unchecked((uint)(now - requested)) > 3000) { id = 0; return 0; }
+            // Кадры, уже лежавшие в кольце кодера, не подходят.
+            if (unchecked(encoded - requested) <= 0) return 0;
+            byte flags = (byte)(id << 2);
+            id = 0;
+            return flags;
+        }
+    }
+
     class WsSess
     {
+        public readonly FrameMark frameMark = new FrameMark();
         public System.IO.Stream ns;
         public volatile bool dead;
         public object wlk = new object();
@@ -17029,6 +17071,7 @@ f.addEventListener('input',chk);chk();
                 lock (se.wlk)
                 {
                     // Часы «подтверждения не идут» стартуют с первого кадра в пустой полёт.
+                    msg[1] |= se.frameMark.Flags(u.At, Tk.Now);
                     if (se.inFlight == 0) se.lastAck = now;
                     se.inFlight++; se.sentAt.Enqueue(now);
                     InF f = new InF(); f.At = now; f.Len = mlen;
@@ -17283,14 +17326,15 @@ f.addEventListener('input',chk);chk();
                 string msg = Encoding.UTF8.GetString(pay);
                 if (video)
                 {
-                    // "a" — телефон показал кадр. Сколько прошло с отправки,
-                    // столько и есть настоящая задержка картинки: по ней и подстраиваемся.
+                    // "a" — клиент принял кадр. Время до ответа нужно для подстройки потока.
                     if (msg.Length > 0 && msg[0] == 'a')
                     {
                         int at = 0;
                         int now = Tk.Now;
                         lock (se.wlk)
                         {
+                            if (se.h264 && se.inFlight > 0 && msg.Length > 1)
+                                se.frameMark.Request(msg, now);
                             if (se.inFlight > 0) se.inFlight--;
                             if (se.sentAt.Count > 0) at = se.sentAt.Dequeue();
                             // Видеопоток: окно считает WsSendH264 от дороги и
@@ -17385,9 +17429,10 @@ f.addEventListener('input',chk);chk();
         try
         {
             string cmd = S(q, "c");
-            // Кто последним касался — тот и задаёт качество (Qual). Замер задержки
-            // и смена куска экрана идут сами, без человека, — не касание.
-            if (cmd != "probe" && cmd != "view") Qual.Touch(se != null ? se.tok : curTok);
+            // Старые зрители при открытой статистике просят мигать в углу ПК.
+            // Игнорируем полностью, включая выбор владельца настроек качества.
+            if (cmd == "probe") return;
+            if (cmd != "view") Qual.Touch(se != null ? se.tok : curTok);
             if (cmd == "m")
             {
                 // «Плавная мышь» (sm=1, только в захвате мыши — там курсор не
@@ -17416,64 +17461,13 @@ f.addEventListener('input',chk);chk();
             // Телефон сообщает, какой кусок экрана он сейчас показывает
             else if (cmd == "view")
                 Enc.SetView(I(q, "x", 0), I(q, "y", 0), I(q, "w", 0), I(q, "h", 0));
-            // Замер задержки: перекрасить квадратик в углу экрана (docs/zaderzhka).
-            // Только с открытой «Статистикой» (s=1): фоновый замер режима проверки
-            // мигал квадратом у него в углу всё время, пока смотрит ноутбук, —
-            // его жалоба 20.10.2026. Старые клиенты s не шлют — им квадрата нет.
-            else if (cmd == "probe") { if (I(q, "s", 0) == 1) Probe.Set(I(q, "v", 0)); }
+
         }
         catch (Exception ex)
         {
             string cmd = S(q, "c");
             if (cmd.Length > 12) cmd = cmd.Substring(0, 12) + "…";
             Fail("ввод: команда «" + cmd + "»", ex);
-        }
-    }
-
-    /// Замер задержки «от касания до картинки», его просьба 16.10.2026 («на глаз
-    /// не оценить»). Клиент шлёт команду и засекает время, пока квадратик в левом
-    /// верхнем углу экрана не сменит цвет на его же картинке трансляции: так
-    /// меряется весь путь — ввод, захват, кодер, сеть, декодер. Квадратик —
-    /// окно поверх всех, 32 точки; через 5 с без замеров прячется.
-    static class Probe
-    {
-        static Window w;
-        static DispatcherTimer hide;
-        [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int cx, int cy, uint f);
-        [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int i);
-        [DllImport("user32.dll")] static extern int SetWindowLong(IntPtr h, int i, int v);
-
-        public static void Set(int v)
-        {
-            Application a = Application.Current;
-            if (a == null) return;
-            a.Dispatcher.BeginInvoke(new Action(delegate
-            {
-                if (w == null)
-                {
-                    w = new Window();
-                    w.WindowStyle = WindowStyle.None;
-                    w.ResizeMode = ResizeMode.NoResize;
-                    w.ShowInTaskbar = false;
-                    w.ShowActivated = false;
-                    w.Topmost = true;
-                    w.Width = 1; w.Height = 1; w.Left = 0; w.Top = 0;
-                    w.SourceInitialized += delegate
-                    {
-                        IntPtr h = new WindowInteropHelper(w).Handle;
-                        // Без фокуса и без кнопки на панели задач (TOOLWINDOW, NOACTIVATE).
-                        SetWindowLong(h, -20, GetWindowLong(h, -20) | 0x80 | 0x08000000);
-                    };
-                    hide = new DispatcherTimer();
-                    hide.Interval = TimeSpan.FromSeconds(5);
-                    hide.Tick += delegate { hide.Stop(); if (w != null) w.Hide(); };
-                }
-                w.Background = v == 1 ? System.Windows.Media.Brushes.White : System.Windows.Media.Brushes.Black;
-                if (!w.IsVisible) w.Show();
-                // Размер и место — в точках экрана, мимо пересчёта WPF под масштаб.
-                SetWindowPos(new WindowInteropHelper(w).Handle, (IntPtr)(-1), 0, 0, 32, 32, 0x10 | 0x40);
-                hide.Stop(); hide.Start();
-            }));
         }
     }
 
@@ -17994,7 +17988,31 @@ var send=function(qs){
    следующий. Без этого кадры копятся в сети и телефон отстаёт на секунды. */
 var wv=null,wvOk=false,wvTry=0,mjpeg=false;
 var cv=document.getElementById('cv'),cx=cv.getContext('2d');
-function ack(){ if(wv&&wv.readyState==1){try{wv.send('a');}catch(e){}} }
+/* Один ответ на каждый кадр. Замер привязан к этому видеоканалу и не зависит
+   от содержимого, масштаба или видимости угла экрана. */
+var frameId=0,frameSent=-1,frameNext=0,frameAt=-1,frameMs=-1,dgFrame=-1;
+function frameReset(){
+  frameSent=frameAt=frameMs=dgFrame=-1;frameNext=0;
+}
+function frameAck(mark,now){
+  if(!statOn)return 'a';
+  if(mark<0){frameReset();return 'a';}
+  if(frameSent>=0){
+    var dt=now-frameSent;
+    if(dt>3000)frameSent=-1;
+    else if(mark===frameId){
+      frameMs=dgFrame=Math.round(dt);frameAt=now;frameSent=-1;
+    }
+  }
+  if(frameSent<0&&now>=frameNext){
+    frameId=frameId%63+1;frameSent=now;frameNext=now+1500;
+    return 'a:'+frameId;
+  }
+  return 'a';
+}
+function frameLine(){
+  return frameMs>=0&&performance.now()-frameAt<=5000?'   ·   запрос → новый кадр '+frameMs+' мс':'';
+}
 
 /* Разбираем пакет плиток и дорисовываем только их. Остальное на холсте
    остаётся с прошлого раза — в этом весь смысл. */
@@ -18121,7 +18139,7 @@ function vPaint(f){
   if(cv.width!==f.displayWidth||cv.height!==f.displayHeight){
     cv.width=f.displayWidth;cv.height=f.displayHeight;apply();
   }
-  cx.drawImage(f,0,0);f.close();vDraw++;prCheck();
+  cx.drawImage(f,0,0);f.close();vDraw++;
 }
 function vOut(f){
   decFailures=0;
@@ -18201,7 +18219,7 @@ function wvOpen(){
     wv=new WebSocket(base+'/wsv'+vQuery());
     wv.binaryType='arraybuffer';
     wv.onopen=function(){
-      wvOk=true;wvTry=0;
+      frameReset();wvOk=true;wvTry=0;
       wrap.classList.remove('lost');
       /* Вернулись на вебсокет — гасим старый поток картинок, иначе он так и
        остаётся висеть в фоне и компьютер снимает экран дважды. */
@@ -18212,13 +18230,12 @@ function wvOpen(){
       /* Подтверждаем сразу по приёму, а не по «картинка отрисована»: когда в полёте
          два кадра, обработчик второго перебивает первый, одно подтверждение теряется,
          и счёт времени на сервере уезжает на секунды. */
-      ack();
-      var ab=e.data;
-      var vnow=performance.now();
+      var ab=e.data, vnow=performance.now(),h=new Uint8Array(ab,0,Math.min(2,ab.byteLength)),head=h[0];
+      var mark=ab.byteLength>=14&&(head===0xA2||head===0xA6)?h[1]>>>2:-1;
+      try{this.send(frameAck(mark,vnow));}catch(err){}
       vIn++; vBytes+=ab.byteLength;
       if(vLast&&vnow-vLast>vGap)vGap=vnow-vLast;
       vLast=vnow;
-      var head=new Uint8Array(ab,0,1)[0];
       mjpeg=false;
       /* Курсор рисуем СВОЙ в обоих режимах. Раньше в запасном его вжимал в
          картинку компьютер, и он приезжал вместе с кадром — на двадцати кадрах
@@ -18228,7 +18245,7 @@ function wvOpen(){
       if(head===0xA2||head===0xA6) feedH264(ab);
       else paint(ab);
     };
-    wv.onclose=function(){wvOk=false;wv=null;wvTry++;wrap.classList.add('lost');
+    wv.onclose=function(){frameReset();wvOk=false;wv=null;wvTry++;wrap.classList.add('lost');
       /* Новый ключевой кадр нужен после готовности декодера, как при входе. */
       setTimeout(videoStart,Math.min(5000,300*wvTry));};
     wv.onerror=function(){try{wv.close();}catch(e){}};
@@ -19017,38 +19034,6 @@ function zoomToBox(x1,y1,x2,y2){
 /* ---- панель ---- */
 var sheet=document.getElementById('sheet'),veil=document.getElementById('veil');
 var statEl=document.getElementById('stat'),statT=null,statOn=false;
-/* Замер «касание → картинка», как в приложениях (16.10.2026): пока открыта
-   панель со статистикой, раз в ~2 с просим компьютер перекрасить квадратик в
-   левом верхнем углу экрана и засекаем, когда он сменит цвет в декодированном
-   кадре. Медиана последних 7, первый замер не в счёт. */
-var prV=0,prT=0,prWait=false,prRun=false,prN=0,prMs=[],prNote='';
-function prTick(){
-  /* Только со статистикой: в фоне квадратик мигал в углу экрана компьютера
-     всё время, пока открыта страница (его жалоба 20.10.2026). */
-  if(!statOn||!decReady){prRun=false;return;}
-  prRun=true;prV^=1;prT=performance.now();prWait=true;
-  send('c=probe&s=1&v='+prV);
-  var my=prT;
-  setTimeout(function(){ if(prWait&&prT===my){prWait=false;prNote='квадратик не дошёл за 2 с';setTimeout(prTick,1000);} },2000);
-}
-function prCheck(){
-  if(!prWait||!cropW||!cropH)return;
-  var x=Math.round((16-cropX)*cv.width/cropW),y=Math.round((16-cropY)*cv.height/cropH);
-  if(x<1||y<1){prWait=false;prNote='угол экрана не виден';setTimeout(prTick,2000);return;}
-  var d;try{d=cx.getImageData(x,y,1,1).data;}catch(e){return;}
-  var lo=Math.min(d[0],d[1],d[2]),hi=Math.max(d[0],d[1],d[2]);
-  if(prV?lo>170:hi<70){
-    prWait=false;
-    var dt=Math.round(performance.now()-prT);
-    if(prN++>0){ prMs.push(dt); if(prMs.length>7)prMs.shift();
-      var l=prMs.slice().sort(function(a,b){return a-b;});
-      prNote=l[l.length>>1]+' мс (замеров '+l.length+', от '+l[0]+' до '+l[l.length-1]+')';
-      /* В запись — только переход к белому: угол экрана бывает тёмным, и
-         «чёрный» находится в первом же кадре (ложные 2–10 мс). */
-      if(prV)dgProbe=dt; }
-    setTimeout(prTick,1500);
-  }
-}
 function sheetOpen(on){
   sheet.classList.toggle('s',on);veil.classList.toggle('s',on);
   /* Опрос считаем не по таймеру, а по флагу: ответ, отправленный до закрытия,
@@ -19056,7 +19041,8 @@ function sheetOpen(on){
      продолжали ходить по сети. */
   statOn=on;
   clearTimeout(statT);
-  if(on){ modsOff(); pollStat(); if(!prRun){prRun=true;prN=0;prMs=[];prNote='замеряю…';setTimeout(prTick,300);} }
+  frameReset();
+  if(on){ modsOff(); pollStat(); }
   /* Плашку про адрес раскрываем только в первый раз: дальше она — строка,
      а не пол-экрана текста перед клавишами при каждом открытии. */
   var wn=document.getElementById('warn');
@@ -19087,7 +19073,7 @@ function pollStat(){
     statEl.textContent = j.h264
       ? ('быстрое видео   ·   '+j.sfps+' кадров/с   ·   задержка '+j.lag+' мс, из них дорога '
          +j.net+' мс   ·   потолок '+j.kbps+' кбит/с   ·   '+(j.codec==='av1'?'AV1':'H.264')+', жмёт '+(j.enc||'?')
-         +'   ·   экран '+j.sw+'x'+j.sh+'   ·   касание → картинка: '+(prNote||'…')+кто)
+         +'   ·   экран '+j.sw+'x'+j.sh+frameLine()+кто)
       : ('упрощённая картинка'+(j.ready?(j.locked?'':'   ·   на компьютере не завёлся ни один способ сжатия')
                                  :'   ·   на компьютере нет ffmpeg.exe')
          +'   ·   '+j.sfps+' кадров/с   ·   кадр '+j.kb+' КБ   ·   качество '+j.level+кто);
@@ -19607,7 +19593,7 @@ if(canSnd&&memGet('snd','0')==='1'){
    раз в 10 с — пачкой на компьютер (POST /diag), он кладёт их в txt\diag
    рядом со своими цифрами за те же секунды. Не дошло — копим до двух минут
    и шлём следующей пачкой. */
-var dgOn=memGet('diag','1')!=='0',dgBuf=[],dgSent=0,dgBusy=false,dgPrev=null,dgProbe=-1;
+var dgOn=memGet('diag','1')!=='0',dgBuf=[],dgSent=0,dgBusy=false,dgPrev=null;
 var vIn=0,vDraw=0,vBytes=0,vGap=0,vLast=0;
 function dgNet(){
   var c=navigator.connection;
@@ -19646,7 +19632,7 @@ setInterval(function(){
     if(cur.tr>p.tr)l+=' подрезано '+(cur.tr-p.tr);
     if(cur.fl>p.fl)l+=' СБРОС очереди';
   } else l+=' | звук выкл';
-  if(dgProbe>=0){ l+=' | касание→картинка '+dgProbe+'мс'; dgProbe=-1; }
+  if(dgFrame>=0){ l+=' | запрос→кадр '+dgFrame+'мс'; dgFrame=-1; }
   dgBuf.push(dgHms()+' '+dgNet()+' | '+l);
   if(dgBuf.length>120)dgBuf.shift();
   if(dgBusy||now-dgSent<10000)return;
@@ -20376,7 +20362,90 @@ static class Ryadom
     // приложения кладёт в папку app (рядом с program и txt) установщик
     // ryadom.apk и ryadom.json с номером версии. Отсюда их раздают страница,
     // главное окно и бот, а по номеру приложение узнаёт, что пора обновиться.
-    public static string Dir { get { return Path.Combine(Core.Root, "app"); } }
+    static string releaseDir;
+    public static string Dir { get { return releaseDir ?? Path.Combine(Core.Root, "app"); } }
+
+    // Старые клиенты знают только /app.json и /pc.json. После обновления
+    // ПК они должны увидеть тот же комплект, что при чистой установке.
+    // Никакой записи поверх app: локальные сборки и откат независимы.
+    internal static string UpdateHeader
+    {
+        get { return "X-Ryadom-Updates: " + (Upd.LocalOnly ? "local" : "github") + "\r\n"; }
+    }
+    internal static void SelectClients(string root)
+    {
+        releaseDir = null;
+        if (File.Exists(Path.Combine(root, "txt", Upd.LocalFile))) return;
+        try
+        {
+            var asm = typeof(Ryadom).Assembly;
+            using (var list = asm.GetManifestResourceStream("setup.clients"))
+            {
+                if (list == null || asm.GetManifestResourceInfo("release.ryadom.apk") == null) return;
+                string id = Upd.Sha(list);
+                list.Position = 0;
+                var entries = new Dictionary<string,string>();
+                using (StreamReader r = new StreamReader(list))
+                    while (!r.EndOfStream)
+                    {
+                        string[] pair = r.ReadLine().Split('|');
+                        if (pair.Length != 2 || !System.Text.RegularExpressions.Regex.IsMatch(pair[0],
+                            @"\Aryadom(?:\.apk|\.json|-pc\.json|-pc\.exe(?:\.man|\.sig)?)\z")) throw new InvalidDataException();
+                        entries.Add(pair[0], pair[1]);
+                    }
+                if (entries.Count != 6) throw new InvalidDataException();
+                if (Matches(Path.Combine(root,"app"), entries)) return;
+                string cache = Path.Combine(root, "client-cache");
+                UserSetup.NoLinks(cache);
+                Directory.CreateDirectory(cache);
+                UserSetup.NoLinks(cache);
+                string dest = Path.Combine(cache, id);
+                if (Matches(dest, entries)) { releaseDir = dest; return; }
+                string tmp = Path.Combine(cache, Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(tmp);
+                UserSetup.NoLinks(tmp);
+                try
+                {
+                    foreach (string name in entries.Keys)
+                        using (Stream input = asm.GetManifestResourceStream("release." + name))
+                        using (FileStream output = new FileStream(Path.Combine(tmp,name), FileMode.CreateNew, FileAccess.Write))
+                        {
+                            if (input == null || input.Length > (16 << 20)) throw new InvalidDataException();
+                            input.CopyTo(output);
+                        }
+                    if (!Matches(tmp, entries)) throw new InvalidDataException();
+                    // Если кэш повреждён, оставляем его на месте и берём свежий комплект.
+                    if (Directory.Exists(dest)) dest = Path.Combine(cache, id + "-" + Guid.NewGuid().ToString("N"));
+                    Directory.Move(tmp, dest);
+                    releaseDir = dest;
+                    Jr.Line("обновление: приложения для телефона и ноутбука взяты из выпуска ПК " + Upd.Version);
+                }
+                finally
+                {
+                    if (Directory.Exists(tmp))
+                    {
+                        UserSetup.NoLinks(tmp);
+                        foreach (string name in entries.Keys) File.Delete(Path.Combine(tmp, name));
+                        Directory.Delete(tmp, false);
+                    }
+                }
+            }
+        }
+        catch (Exception e) { Jr.Line("обновление: не удалось подготовить приложения для устройств (" + e.GetType().Name + ")"); }
+    }
+    static bool Matches(string dir, Dictionary<string,string> files)
+    {
+        if (!Directory.Exists(dir)) return false;
+        UserSetup.NoLinks(dir);
+        foreach (var f in files)
+        {
+            string path = Path.Combine(dir, f.Key);
+            if (!File.Exists(path) || (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return false;
+            using (var input = File.OpenRead(path))
+                if (input.Length > (16 << 20) || !string.Equals(Upd.Sha(input), f.Value, StringComparison.OrdinalIgnoreCase)) return false;
+        }
+        return true;
+    }
     public static string Apk { get { return Path.Combine(Dir, "ryadom.apk"); } }
     public static string Json { get { return Path.Combine(Dir, "ryadom.json"); } }
     public const string Pkg = "ru.raketo4ka.ryadom";
@@ -20653,7 +20722,23 @@ static class Ryadom
             else if (p.StartsWith("k=", StringComparison.Ordinal)) k = p.Substring(2);
         }
         if (!IsHex(n, 16, 64)) return "";
-        string ip = FromIp(to);
+        return SignDiscovery(n, k, FromIp(to));
+    }
+
+    // Подписываем локальный адрес сокета, а не присланные клиентом Host или IP.
+    public static string LocalProof(Conn c, string n, string keyId)
+    {
+        if (!IsHex(n, 32, 32) || !IsHex(keyId, 16, 16) || !OwnNet(c.Addr)) return "";
+        IPEndPoint endpoint = c.So.LocalEndPoint as IPEndPoint;
+        if (endpoint == null || endpoint.Port != Srv.Port) return "";
+        IPAddress addr = endpoint.Address;
+        if (addr.IsIPv4MappedToIPv6) addr = addr.MapToIPv4();
+        if (addr.AddressFamily != AddressFamily.InterNetwork || !Gate.InHome(addr.ToString())) return "";
+        return ",\"port\":" + Srv.Port + SignDiscovery(n, keyId, addr.ToString());
+    }
+
+    static string SignDiscovery(string n, string k, string ip)
+    {
         if (ip.Length == 0) return "";
         StringBuilder sb = new StringBuilder(",\"ip\":\"" + ip + "\",\"sig\":{");
         if (k.Length > 0)
@@ -28137,7 +28222,7 @@ static class UserSetup
     static readonly string[] Settings = {
         "config.txt", "state.txt", "wifi.txt", "wifi-device.txt", "wifi-links.txt",
         "castenc.txt", "pin.txt", "totp.txt", "parol.txt", "devices.txt", "home.txt",
-        "pokaz.txt", "bot.txt", "auto-update.off", "vps.txt", "vps-apps.txt", @"vps\pc.pfx"
+        "pokaz.txt", "bot.txt", "auto-update.off", Upd.LocalFile, "vps.txt", "vps-apps.txt", @"vps\pc.pfx"
     };
 
     public static void NoLinks(string path)
@@ -28183,6 +28268,9 @@ static class UserSetup
             string[] p = entry.Split('|');
             CopyOne(from, stage, Path.Combine("program", p[0]), p[1], 160 << 20);
         }
+        // Повышенный процесс не создаёт кэш в каталоге обычного пользователя.
+        // После автообновления в старой папке app ещё может лежать прежний выпуск.
+        bool local = File.Exists(Path.Combine(from, "txt", Upd.LocalFile));
         // Список и хэши клиентов находятся внутри подписанной программы.
         using (var res = typeof(UserSetup).Assembly.GetManifestResourceStream("setup.clients"))
             if (res != null)
@@ -28191,7 +28279,19 @@ static class UserSetup
                     {
                         string[] p = reader.ReadLine().Split('|');
                         if (p.Length != 2 || Path.GetFileName(p[0]) != p[0]) throw new IOException("Неверный список клиентов.");
-                        CopyOne(from, stage, Path.Combine("app", p[0]), p[1], 32 << 20);
+                        using (var input = local ? null : typeof(UserSetup).Assembly.GetManifestResourceStream("release." + p[0]))
+                        {
+                            if (input == null) CopyOne(from, stage, Path.Combine("app",p[0]), p[1], 32 << 20);
+                            else
+                            {
+                                if (!string.Equals(Upd.Sha(input), p[1], StringComparison.OrdinalIgnoreCase))
+                                    throw new InvalidDataException("Файл клиента не совпадает с выпуском.");
+                                input.Position = 0;
+                                Directory.CreateDirectory(Path.Combine(stage,"app"));
+                                using (var output = new FileStream(Path.Combine(stage,"app",p[0]),FileMode.CreateNew,FileAccess.Write))
+                                    input.CopyTo(output);
+                            }
+                        }
                     }
         foreach (string name in Settings)
         {
@@ -29708,7 +29808,7 @@ static class Upd
     // (SetFileTime), поэтому то, что пойдёт в запуск, Begin сверяет заново по
     // байтам копии, которую держит открытой.
     static readonly Dictionary<string, string> hashes = new Dictionary<string, string>();
-    static string Sha(Stream s)
+    internal static string Sha(Stream s)
     {
         using (System.Security.Cryptography.SHA256 sha = System.Security.Cryptography.SHA256.Create())
             return BitConverter.ToString(sha.ComputeHash(s)).Replace("-", "").ToLowerInvariant();
@@ -29777,7 +29877,7 @@ static class Upd
 
     // Номер этой версии. Поднимать при каждой выкладке: tools\podpisat.ps1 берёт
     // его отсюда и номер не больше прошлого подписанного не подписывает.
-    public const int Version = 40;
+    public const int Version = 42;
 
     static bool Verify(byte[] data, byte[] sg, string pub)
     {
@@ -30054,6 +30154,8 @@ static class Upd
         }
     }
 
+    internal const string LocalFile = "updates-local.only";
+    internal static bool LocalOnly { get { return !string.IsNullOrEmpty(Core.TxtDir) && File.Exists(Path.Combine(Core.TxtDir, LocalFile)); } }
     static string OptOut { get { return Path.Combine(Core.TxtDir, "auto-update.off"); } }
     public static volatile bool Auto;
     public static volatile string News = "";
@@ -30064,12 +30166,12 @@ static class Upd
     public static void Schedule()
     {
         if (!CanFetch) return;
-        Auto = !File.Exists(OptOut);
+        Auto = !LocalOnly && !File.Exists(OptOut);
         nextCheck = Tk.Now + 12000;
     }
     public static bool SetAuto(bool enabled)
     {
-        if (!CanFetch) return false;
+        if (!CanFetch || LocalOnly) return false;
         try
         {
             UserSetup.NoLinks(Core.TxtDir);
@@ -30084,6 +30186,11 @@ static class Upd
     }
     public static void CheckOnline(bool manual)
     {
+        if (LocalOnly)
+        {
+            if (manual) News = Pending() ? "Обновление готово. Нажми «Обновить программу»." : "В папке update нет новой версии.";
+            return;
+        }
         if (!CanFetch || (!manual && !Auto) || Interlocked.CompareExchange(ref checking, 1, 0) != 0) return;
         News = "Проверяю обновления на GitHub…";
         ThreadPool.QueueUserWorkItem(delegate
@@ -30122,7 +30229,7 @@ static class Upd
     }
     public static void Tick(bool hidden, Func<bool> inUse)
     {
-        if (!CanFetch || !Auto) return;
+        if (!CanFetch || !Auto || LocalOnly) return;
         if (!Checking && Tk.Now - nextCheck >= 0) CheckOnline(false);
         if (!IdleWindow(!Checking && readyVersion > 0 && hidden && !inUse(), Tk.Now, ref idleSince)) return;
         idleSince = 0;

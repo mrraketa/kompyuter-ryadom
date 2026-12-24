@@ -361,9 +361,12 @@ public final class Api {
 
     /** Сведения о свежей версии приложения: {"code":N,"name":"…","size":…,"url":"/app.apk"} или null. */
     public static Map<String, Object> appInfo(Url u, String token) throws IOException {
-        Http.Resp r = Http.get(u, "/app.json", token, TIMEOUT);
+        if (u == null) return ReleaseFeed.latest();
+        Http.Resp r = Http.get(u, "/app.json", null, TIMEOUT);
+        if ("github".equals(r.header("X-Ryadom-Updates"))) return ReleaseFeed.latest();
         if (r.code != 200) return null;
         Map<String, Object> m = Json.obj(r.text());
+        m.remove("release");
         if (Json.num(m, "code", 0) <= 0) return null;
         return m;
     }

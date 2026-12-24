@@ -1,6 +1,7 @@
 # Проверка реального маршрута /update на 127.0.0.1. Не устанавливает службу.
 param([Parameter(Mandatory)][string]$Previous,[Parameter(Mandatory)][string]$Build,
-      [Parameter(Mandatory)][string]$OutDir,[switch]$FixtureKey,[switch]$CorruptSignature)
+      [Parameter(Mandatory)][string]$OutDir,[switch]$FixtureKey,[switch]$CorruptSignature,
+      [string]$Clients,[string]$OldClients,[switch]$LocalClients)
 $ErrorActionPreference="Stop"
 $previousDir=(Resolve-Path -LiteralPath $Previous).ProviderPath
 $newDir=(Resolve-Path -LiteralPath $Build).ProviderPath
@@ -11,6 +12,14 @@ $exe=Join-Path $work $name
 $package=Join-Path "$work\update" $name
 if(Get-NetTCPConnection -LocalPort 8796 -State Listen -ErrorAction SilentlyContinue){throw '8796 занят'}
 New-Item -ItemType Directory -Path "$work\program","$work\txt","$work\update" | Out-Null
+$files = [ordered]@{'app.apk'='ryadom.apk'; 'app.json'='ryadom.json'; 'pc.exe'='ryadom-pc.exe';
+                   'pc.man'='ryadom-pc.exe.man'; 'pc.sig'='ryadom-pc.exe.sig'; 'pc.json'='ryadom-pc.json'}
+if ($Clients) {
+    if (!$OldClients -or $CorruptSignature) {throw 'Для смены канала нужен предыдущий комплект и успешное обновление'}
+    New-Item -ItemType Directory "$work\app" | Out-Null
+    foreach ($file in $files.Values) { Copy-Item -LiteralPath "$OldClients\$file" -Destination "$work\app\$file" }
+    if ($LocalClients) {New-Item -ItemType File "$work\txt\updates-local.only" | Out-Null}
+}
 foreach($tool in @('adb.exe','ffmpeg.exe','scrcpy.exe')) {New-Item -ItemType File -Path "$work\program\$tool" | Out-Null}
 if($FixtureKey){
     # Только для неподписанного тестового пакета. Берём тот же открытый тестовый ключ.
@@ -90,6 +99,26 @@ try{
         foreach($suffix in @('.sig','.man')){
             if((Get-FileHash -LiteralPath "$exe$suffix").Hash -ne (Get-FileHash -LiteralPath "$newDir\$name$suffix").Hash){throw 'Не обновлена подпись'}
         }
+    }
+    if ($Clients) {
+        $channel = if ($LocalClients) {'local'} else {'github'}
+        $expected = if ($LocalClients) {$OldClients} else {$Clients}
+        foreach ($path in $files.Keys) {
+            $file = $files[$path]
+            $got = "$work\received-$path"
+            $r = Invoke-WebRequest "http://127.0.0.1:8796/$path" -NoProxy -TimeoutSec 5 -PassThru -OutFile $got
+            if ($path.EndsWith('.json') -and [string]$r.Headers['X-Ryadom-Updates'] -cne $channel) {
+                throw "Сменился канал $path"
+            }
+            if ((Get-FileHash -LiteralPath $got).Hash -ne (Get-FileHash -LiteralPath "$expected\$file").Hash) {
+                throw "Чужой или устаревший пакет $path"
+            }
+            if ((Get-FileHash -LiteralPath "$work\app\$file").Hash -ne (Get-FileHash -LiteralPath "$OldClients\$file").Hash) {
+                throw "Затёрт локальный файл $path"
+            }
+            "OK $channel $path"
+        }
+        & "$PSScriptRoot\channels.ps1" -Build $newDir -OutDir "$work\check-clients" -Channel $channel -Expected $expected
     }
     "После обновления PID $newId, 127.0.0.1:8796, /hello 204"
     $result

@@ -44,6 +44,16 @@ sealed class RouteCheck : Link, ISessionListener {
     }
 
     public static int Main(string[] args) {
+        VideoLink.FrameTiming t = new VideoLink.FrameTiming();
+        if (t.Ack(0,0,2) != "a") return Fail("замер в фоне");
+        t.Enable(true);
+        if (t.Ack(0,8,10) != "a:1" || t.Ack(3,11,12) != "a" || t.Read(12,false) != -1
+            || t.Ack(1,52,60) != "a" || t.Read(60,true) != 42 || t.Read(60,true) != -1
+            || t.Read(60,false) != 42 || t.Ack(0,1510,1510) != "a:2"
+            || t.Ack(2,4600,4600) != "a:3" || t.Read(5060,false) != -1) return Fail("время свежего кадра");
+        t.Enable(false);
+        if (t.Ack(3,4610,4610) != "a" || t.Read(4610,false) != -1) return Fail("выключение статистики");
+        Console.WriteLine("Ноутбук: время кадра OK");
         Program.NoteDir = Environment.CurrentDirectory;
         Diag.Off = true;
         Url a = Url.Parse("http://127.0.0.1:" + args[0]);

@@ -18,6 +18,9 @@ if (!$Reuse) {
     [IO.File]::WriteAllLines("$dest\clients.txt",[string[]]$hashes)
     $res = @('relay.py','setup.sh','wizard.sh','ryadom-relay.service' | ForEach-Object {"/resource:$root\vps\$_,vps.$_"})
     $res += "/resource:$dest\clients.txt,setup.clients"
+    # ПК 40 обновляет только exe. В этот подписанный файл включаем и клиентов,
+    # иначе на уже установленных ПК Android и ноутбук навсегда останутся старыми.
+    $res += $clients | ForEach-Object {"/resource:$App\$_,release.$_"}
     $src = [IO.File]::ReadAllText("$root\app.cs")
     $ver = [int][regex]::Match($src,'public const int Version = (\d+);').Groups[1].Value
     if (!$Release) {
@@ -46,6 +49,37 @@ if (!$Reuse) {
 if ($Release) {
     if ([IO.File]::ReadAllText("$dest\app.cs") -cne [IO.File]::ReadAllText("$root\app.cs")) {throw 'Исходник ПК изменён'}
     & "$root\tools\proverit-razdachu.ps1" -App $App -EtalonApk $EtalonApk -PcExe $pc -PcManifest "$pc.man"
+    # Файлы для прямого обновления клиентов. Не берем каталог установленной программы,
+    # txt, адреса, параметры тестового канала или настройки какого-либо пользователя.
+    $v = [int]([IO.File]::ReadAllLines("$pc.man")[0].Split('|')[1])
+    $android = Get-Content -LiteralPath "$App\ryadom.json" -Raw | ConvertFrom-Json
+    $laptop = Get-Content -LiteralPath "$App\ryadom-pc.json" -Raw | ConvertFrom-Json
+    $pack = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($pc))
+    foreach ($file in $clients) {
+        $stream = $pack.GetManifestResourceStream("release.$file")
+        if (!$stream) {throw "В обновлении нет $file"}
+        try {
+            if ((Get-FileHash -InputStream $stream).Hash -ne (Get-FileHash -LiteralPath "$App\$file").Hash) {
+                throw "В обновлении осталась другая версия $file"
+            }
+        } finally {$stream.Dispose()}
+    }
+    $feed = "$dest\github"
+    if (!(Test-Path -LiteralPath $feed)) {New-Item -ItemType Directory -Path $feed | Out-Null}
+    if ((Get-Item -LiteralPath $feed).Attributes -band [IO.FileAttributes]::ReparsePoint) {throw 'Нужна папка без ссылок'}
+    $meta = [ordered]@{ release=$v; android=$android.code; androidSize=$android.size
+        androidSha=(Get-FileHash -LiteralPath "$App\ryadom.apk").Hash.ToLowerInvariant()
+        laptop=$laptop.code; laptopSize=$laptop.size }
+    foreach ($file in 'ryadom.apk','ryadom-pc.exe','ryadom-pc.exe.man') {
+        if ($Reuse) {
+            if ((Get-FileHash -LiteralPath "$feed\$file").Hash -ne (Get-FileHash -LiteralPath "$App\$file").Hash) {throw "Изменился $file"}
+        } else {[IO.File]::Copy("$App\$file","$feed\$file")}
+    }
+    $manifestText = $meta | ConvertTo-Json -Compress
+    if (!$Reuse) {[IO.File]::WriteAllText("$feed\clients.json",$manifestText)}
+    if ([IO.File]::ReadAllText("$feed\clients.json") -cne $manifestText -or @(Get-ChildItem -LiteralPath $feed -Force).Count -ne 4) {
+        throw 'Проверь комплект обновлений для GitHub'
+    }
 }
 $payload = @("/resource:$pc,setup.pc","/resource:$pc.sig,setup.sig","/resource:$pc.man,setup.man",
     "/resource:$root\LICENSE,setup.license","/resource:$root\THIRD-PARTY-NOTICES.md,setup.notices")

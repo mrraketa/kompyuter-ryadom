@@ -589,6 +589,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
             @Override public boolean wantAv1() { return VideoDec.av1Usable() && active().codec != 2; }
         });
         v.hold(!resumed);
+        v.measure(statsOn);
         video = v;
         s.add(v);
     }
@@ -1206,6 +1207,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         // Статистика — о картинке: кадры, поток, задержка.
         moreStats = row(items, R.drawable.ic_chart, "Статистика", Ui.TEXT, () -> {
             statsOn = !statsOn;
+            if (video != null) video.measure(statsOn);
             if (statsOn) {
                 updateRoute();
                 stats.setText(RouteLabel.statsLine(route));
@@ -3074,52 +3076,16 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
     private Diag diag;
     private boolean diagOn;
     private TextView diagRow;
-    private long dT, dDec, dFrames, dBytes, dPk, dUnder, dTrims, dDrops, dFlush, dSkip, dReset, dProbe = -1;
+    private long dT, dDec, dFrames, dBytes, dPk, dUnder, dTrims, dDrops, dFlush, dSkip, dReset;
     private int dStarve;
     private VideoLink dVideo;
     private boolean dCable;
-    private int probeLast = -1;
     private volatile Map<String, Object> lastStat;
-
-    // ---------- замер задержки (в «Статистике») ----------
-    // Его просьба 16.10.2026: «на глаз задержку не оценить», и «лишней кнопкой
-    // не надо — туда, где статистика». Пока открыта статистика, раз в ~2 с шлём
-    // компьютеру «перекрась квадратик в углу» и засекаем, когда он сменит цвет
-    // на самой картинке (PixelCopy с поверхности видео): весь путь касание →
-    // захват → кодер → сеть → декодер. Показываем медиану последних замеров.
-    private final java.util.ArrayDeque<Long> probeMs = new java.util.ArrayDeque<>();
-    private int probeV, probeN;
-    private long probeT0;
-    private boolean probeRun;
-    private android.graphics.Bitmap probeBmp;
-    private String probeNote = "";
-
-    private final Runnable probeTick = new Runnable() {
-        @Override public void run() {
-            if (!probeWanted() || !started || stage.isTiles() || Build.VERSION.SDK_INT < 24 || dec.width <= 0) {
-                probeRun = false;
-                return;
-            }
-            probeV ^= 1;
-            probeT0 = android.os.SystemClock.uptimeMillis();
-            cmd("c=probe&s=1&v=" + probeV);
-            probePoll();
-        }
-    };
-
-    /**
-     * Замер «касание → картинка» — только с открытой статистикой: в фоне (режим
-     * проверки) квадратик мигал в углу экрана компьютера всё время, пока смотрят
-     * (его жалоба 20.10.2026). s=1 — компьютер без него квадрат не показывает.
-     */
-    private boolean probeWanted() {
-        return statsOn;
-    }
 
     /**
      * Режим проверки: строка за секунду (Diag). Видео — пришло/показано кадров, кбит/с,
      * самая долгая пауза между кадрами; звук — пакетов/с, запас, провалы (опустел),
-     * подрезано, потеряно (декодер не успевал); касание → картинка, если был замер.
+     * подрезано, потеряно (декодер не успевал); запрос → новый кадр, если был замер.
      */
     private void diagSecond(long now, VideoLink v, AudioLink a) {
         Diag d = diag;
@@ -3155,10 +3121,8 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
                     if (fl > dFlush) b.append(" СБРОС очереди");
                 }
             } else b.append(" | звук выкл");
-            if (probeLast >= 0) {
-                b.append(" | касание→картинка ").append(probeLast).append("мс");
-                probeLast = -1;
-            }
+            int fresh = v == null ? -1 : v.frameMs(true);
+            if (fresh >= 0) b.append(" | запрос→кадр ").append(fresh).append("мс");
             Session s = session;
             if (s != null && s.networkGeneration() > 0) {
                 b.append(" | после смены сети ").append(s.networkGeneration());
@@ -3197,58 +3161,6 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
                 : "Запись для проверки выключена");
     }
 
-    private void probeStart() {
-        if (probeRun) return;
-        probeRun = true;
-        probeN = 0;
-        probeMs.clear();
-        probeNote = "замеряю…";
-        ui.postDelayed(probeTick, 300);
-    }
-
-    private void probePoll() {
-        if (!probeWanted() || Build.VERSION.SDK_INT < 24) { probeRun = false; return; }
-        int cw = stage.cropW(), ch = stage.cropH();
-        if (cw <= 0 || ch <= 0 || dec.width <= 0) { ui.postDelayed(probeTick, 1000); return; }
-        // Середина квадратика (16, 16) экрана компьютера → точка кадра в декодере.
-        int bx = (16 - stage.cropX()) * dec.width / cw, by = (16 - stage.cropY()) * dec.height / ch;
-        if (bx < 2 || by < 2) { probeNote = "угол экрана не виден"; ui.postDelayed(probeTick, 2000); return; }
-        if (probeBmp == null) probeBmp = android.graphics.Bitmap.createBitmap(4, 4, android.graphics.Bitmap.Config.ARGB_8888);
-        try {
-            android.view.PixelCopy.request(stage.sv, new Rect(bx - 2, by - 2, bx + 2, by + 2), probeBmp, r -> probeGot(r), ui);
-        } catch (RuntimeException e) {
-            ui.postDelayed(probeTick, 2000);
-        }
-    }
-
-    private void probeGot(int r) {
-        if (!probeWanted()) { probeRun = false; return; }
-        long dt = android.os.SystemClock.uptimeMillis() - probeT0;
-        boolean hit = false;
-        if (r == android.view.PixelCopy.SUCCESS) {
-            int c = probeBmp.getPixel(2, 2);
-            int lo = Math.min(android.graphics.Color.red(c), Math.min(android.graphics.Color.green(c), android.graphics.Color.blue(c)));
-            int hi = Math.max(android.graphics.Color.red(c), Math.max(android.graphics.Color.green(c), android.graphics.Color.blue(c)));
-            hit = probeV == 1 ? lo > 170 : hi < 70;
-        }
-        if (hit) {
-            // Первый замер выбрасываем: в нём ещё и появление квадратика.
-            if (probeN++ > 0) {
-                // В запись — только переход к белому: квадратик между замерами прячется,
-                // и если угол экрана тёмный, «тёмный» совпадает сразу (2–10 мс вместо ~150).
-                if (probeV == 1) probeLast = (int) dt;
-                probeMs.addLast(dt);
-                while (probeMs.size() > 7) probeMs.removeFirst();
-                ArrayList<Long> l = new ArrayList<>(probeMs);
-                java.util.Collections.sort(l);
-                probeNote = l.get(l.size() / 2) + " мс (замеров " + l.size() + ", от " + l.get(0) + " до " + l.get(l.size() - 1) + ")";
-            }
-            ui.postDelayed(probeTick, 1500);
-        } else if (dt > 2000) {
-            probeNote = "квадратик не дошёл за 2 с";
-            ui.postDelayed(probeTick, 1000);
-        } else ui.postDelayed(this::probePoll, 3);
-    }
     private volatile boolean statBusy;
 
     private void updateRoute() {
@@ -3309,10 +3221,8 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
                 if (st != null && Json.num(st, "ew", 0) > 0) b.append(", кадр ").append(Json.num(st, "ew", 0))
                         .append("×").append(Json.num(st, "eh", 0));
                 if (dec.smoothMs > 0) b.append("\nПлавность: запас ").append(dec.smoothMs).append(" мс");
-                if (!tl) {
-                    b.append("\nКасание → картинка: ").append(probeNote.isEmpty() ? "…" : probeNote);
-                    probeStart();
-                }
+                int fresh = v == null ? -1 : v.frameMs(false);
+                if (!tl && fresh >= 0) b.append("\nЗапрос → новый кадр ").append(fresh).append(" мс");
                 if (st != null) b.append("\nЗадержка ").append(Json.str(st, "lag", "?")).append(" мс, дорога ")
                         .append(Json.str(st, "net", "?")).append(" мс");
                 if (v != null) b.append("\nПодтверждено кадров: ").append(v.acks);
@@ -3537,7 +3447,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
                 ui.post(() -> {
                     updBusy = false;
                     drawReady();
-                    tip("Компьютер не ответил — попробуй ещё раз");
+                    tip("Не удалось проверить обновления. Попробуй ещё раз");
                 });
                 return;
             }
