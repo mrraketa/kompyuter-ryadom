@@ -1,0 +1,4 @@
+# Файлы для Linux-сервера: концы строк всегда LF, иначе bash и systemd спотыкаются о \r.
+*.sh      text eol=lf
+*.py      text eol=lf
+*.service text eol=lf

@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Полюс · Личный кабинет хостера</title>
+<link rel="icon" href="data:,">
+<style>
+*{box-sizing:border-box}
+:root{font:15px/1.5 "Segoe UI",Arial,sans-serif;color:#172140;background:#f4f6fc;--accent:#4135cf;--line:#e0e5f1;--muted:#626e89;--dark:#222675}
+body,h1,h2,h3,p{margin:0}
+button,select,input{font:inherit;color:inherit}
+button{cursor:pointer;transition:background .15s,border-color .15s;display:inline-flex;align-items:center;justify-content:center;gap:9px;background:white;padding:11px 17px;border:1px solid var(--line);border-radius:10px;font-weight:600}
+button:hover{background:#f2f3ff;border-color:#aba3ff}
+button:disabled{opacity:.53;cursor:default}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #909dff;outline-offset:3px}
+h1{font-size:28px;line-height:1.25;letter-spacing:-.8px} h2{font-size:19px;letter-spacing:-.4px} h3{font-size:16px} small,.dim{font-size:14px;color:var(--muted);font-weight:400}
+p{color:var(--muted);margin:7px 0 15px}
+svg{width:19px;height:19px;flex:none;stroke:currentColor;stroke-width:1.7;fill:none;stroke-linecap:round;stroke-linejoin:round}
+.logo{font-weight:700;letter-spacing:-.8px;display:flex;align-items:center;gap:9px;font-size:25px}
+.logo svg{width:32px;height:32px}
+.primary{color:white;background:var(--accent);border-color:transparent}
+.primary:hover{background:#3326b5}
+.plain{border:0;background:transparent;color:var(--accent);padding:7px}
+.full{width:100%}
+.split{display:grid;grid-template-columns:48% 52%;min-height:100vh}
+.hero{position:relative;isolation:isolate;overflow:hidden;background:radial-gradient(80% 50% at 83% 66%,#6853ee,transparent),linear-gradient(150deg,#17195e,#4235bd 58%,#35289b);padding:6vh 5vw;color:white;display:flex;flex-direction:column}
+.hero h1{font-size:clamp(34px,3.5vw,62px);letter-spacing:-1.6px;line-height:1.09;margin:10vh 0 17px;max-width:615px}
+.hero p{color:#dbdbff;font-size:17px;max-width:420px}
+.hero footer{font-size:13px;color:#ddd9ff;margin-top:auto}
+.art{width:100%;height:auto;max-height:40vh;margin:1vh auto 4vh;stroke:none}
+.registration{display:grid;place-items:center;padding:32px;background:radial-gradient(ellipse at 50% 80%,#eceaff,#f7f8ff 72%)}
+.card,.reg{background:white;border:1px solid var(--line);border-radius:15px;padding:26px}
+.reg{padding:clamp(26px,3vw,48px);max-width:472px;width:100%;box-shadow:0 20px 70px -32px #34266d55;border:0;border-radius:22px}
+.eyebrow{font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:1.6px;color:#6154cc;margin-bottom:10px}
+.badge{display:inline-flex;align-items:center;gap:6px;white-space:nowrap;color:#4742a1;background:#efedff;font-weight:600;border-radius:6px;padding:4px 9px;font-size:12px}
+.hero .badge,aside .badge{background:#ffffff1c;color:#e6e5ff;border:1px solid #ffffff2d}
+.row,.between,.actions{display:flex;align-items:center;gap:12px}
+.between{justify-content:space-between}
+.actions{flex-wrap:wrap;margin-top:22px}
+.choice{width:100%;text-align:left;justify-content:flex-start;gap:13px;margin-top:12px;padding:16px}
+.choice b{display:block}.choice small{font-size:13px}
+.choice svg:last-child{margin-left:auto}
+.icon{display:inline-grid;place-items:center;width:40px;height:40px;background:#f1f0ff;color:#5145ce;border-radius:11px;flex-shrink:0}
+label,.caption{display:block;font-size:13px;color:var(--muted);margin:15px 0 6px}
+select,input,.field{width:100%;min-height:44px;margin:0;padding:10px 12px;background:white;border:1px solid #d5dbec;color:#182341;border-radius:8px}
+.field{background:#f6f7fc}.reg .primary{margin-top:20px}
+.reg .plain{width:100%;margin-top:13px}
+.sms{background:#ebf5ff;padding:14px;border-radius:10px;margin-top:15px;font-size:14px;color:#294569}
+.sms b{letter-spacing:2px}
+.layout{display:grid;grid-template-columns:226px minmax(0,1fr);min-height:100vh}
+aside{background:linear-gradient(160deg,#2b2d85,#20246a);padding:24px 15px;display:flex;flex-direction:column;color:white;gap:5px}
+aside .logo{margin:0 10px 32px}
+aside button{color:#e7e9ff;background:transparent;justify-content:flex-start;padding:12px 14px;font-size:14px;border:0;font-weight:500}
+aside button.active,aside button:hover{background:#464bb0;color:#fff}
+aside .bottom{margin-top:auto;padding:30px 10px 0;font-size:13px;color:#d0d5fc}
+aside .bottom div{margin-top:10px}
+header{padding:13px 4%;background:white;border-bottom:1px solid var(--line);font-size:14px}
+header .row{gap:9px}.avatar{color:#3c33a9;background:#ecebff;border-radius:50%;height:34px;width:34px;display:grid;place-items:center;font-weight:bold}
+main{margin:0 auto;width:min(92%,1120px);padding:42px 0}
+main>h1,.blocktitle{margin-bottom:24px}
+.crumb{color:var(--muted);font-size:13px;margin-bottom:15px}
+.grid{display:grid;grid-template-columns:minmax(0,1.9fr) minmax(255px,1fr);gap:20px;align-items:start}
+.stack{display:grid;gap:18px;min-width:0}
+.plans{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}.plans .card{min-width:0}
+.plan{border:2px solid #7460ea}
+.price{font-size:26px;font-weight:650;margin:16px 0;letter-spacing:-.9px}
+dl{margin:0 0 20px}dl div{display:flex;justify-content:space-between;border-bottom:1px solid #edf0f6;padding:12px 0;font-size:14px}
+dd{margin:0;font-weight:600}dt{color:var(--muted)}
+.empty{text-align:center;padding:50px 24px}
+.empty .icon{width:72px;height:72px;border-radius:20px;margin-bottom:21px}.empty svg{width:34px;height:34px}
+.tag{font-size:13px;border-radius:30px;background:#fff1d6;color:#885600;padding:5px 10px}
+.ok{background:#e0f7ec;color:#08714b}
+.copy{padding:7px;border:0;background:#f1f3fa;color:#4e5978}.copy svg{width:17px;height:17px}
+code{font:14px/1.5 Consolas,monospace;overflow-wrap:anywhere;user-select:all}
+.datum{display:grid;grid-template-columns:132px minmax(0,1fr) auto;gap:10px;align-items:center;min-height:56px;border-bottom:1px solid #edf0f6;padding:9px 0}
+.datum .row{gap:5px}.datum:last-child{border:0}
+.fp{display:flex;flex-direction:column;gap:4px;margin-top:13px}
+.fp code{font-size:13px}
+#toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);border-radius:11px;padding:12px 20px;color:white;background:#19254b;box-shadow:0 8px 32px #18234c27}
+#toast:empty{display:none}
+@media(max-width:1030px){.layout{grid-template-columns:185px minmax(0,1fr)}aside{padding:20px 8px}aside button{padding:11px 8px}.plans .card,.card{padding:18px}.grid{grid-template-columns:1fr}.datum{grid-template-columns:115px minmax(0,1fr) auto}}
+@media(max-width:840px){.plans,.split,.layout{display:block}.hero{padding:20px}.hero h1,.hero p,.hero footer,.art{display:none}.registration{padding:24px 16px}.plans .card{margin-bottom:14px}aside{flex-direction:row;flex-wrap:wrap;padding:10px}aside .bottom,aside .logo{display:none}main{padding:23px 0}header{flex-wrap:wrap}.datum{grid-template-columns:1fr auto}.datum>span:first-child{grid-column:1/-1}.card .between{flex-wrap:wrap}aside button{font-size:13px}}
+</style>
+<body><div id="app"></div><div id="toast" role="status"></div>
+<script nonce="__NONCE__">
+const root=document.querySelector('#app'), toast=document.querySelector('#toast')
+const paths={user:'M15.5 8a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0M5 20v-2c0-6 14-6 14 0v2',firm:'M4 21V4h11v17M15 11h5v10H3M8 8h3M8 12h3M8 16h3',next:'M9 6l6 6-6 6',home:'M3 10l9-7 9 7v11h-6v-8H9v8H3Z',server:'M3 4h18v6H3ZM3 14h18v6H3ZM7 7h1m-1 10h1M16 7h1m-1 10h1',pay:'M3 5h18v14H3zM3 10h18M7 15h3',copy:'M9 9h11v12H9ZM15 6V3H3v12h3',eye:'M2 12q10-15 20 0-10 15-20 0M15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0',back:'M19 12H4m6-6-6 6 6 6',plus:'M5 12h14M12 5v14',logo:'M12 1 22 7 12 13 2 7zM2 12l10 6 10-6M2 17l10 6 10-6'}
+const icon=n=>'<svg aria-hidden="true" viewBox="0 0 24 24"><path d="'+paths[n]+'"/></svg>'
+const logo='<div class="logo">'+icon('logo')+'Полюс</div>'
+const art='<svg class="art" viewBox="0 0 510 325" aria-hidden="true"><defs><linearGradient id="cap" x1="0" x2="1" y1="0" y2="1"><stop stop-color="#cbfaff"/><stop offset="1" stop-color="#7b7afc"/></linearGradient><linearGradient id="front"><stop stop-color="#736df7"/><stop offset="1" stop-color="#28208b"/></linearGradient><g id="unit"><path fill="url(#front)" d="M117 86v38l132 70 143-70V86z"/><path fill="#30278b" d="M249 156v38l143-70V86Z"/><path fill="url(#cap)" d="m117 86 143-69 132 69-143 70Z"/><path stroke="#e0f8ff" d="M117 86l132 70 143-70"/><path stroke="#99ffff" stroke-width="4" d="M137 111l6 3m9 5 6 3"/><path stroke="#948cff" stroke-width="4" d="m279 159 92-45"/></g></defs><g fill="none" stroke="#afa3ff" opacity=".45"><ellipse cx="250" cy="169" rx="246" ry="102" transform="rotate(-19,250,169)"/><ellipse cx="250" cy="169" rx="229" ry="90" transform="rotate(30,250,169)"/></g><g fill="#9af3ff"><circle cx="42" cy="108" r="5"/><circle cx="459" cy="159" r="8"/><circle cx="90" cy="290" r="4"/></g><use href="#unit" y="112"/><use href="#unit" y="56"/><use href="#unit"/><path d="m221 85 35-17 32 17-35 17z" stroke="white" fill="none" stroke-width="4"/></svg>'
+
+const session=location.hash.slice(1)||sessionStorage.getItem('lab')
+if(session){sessionStorage.setItem('lab',session);history.replaceState(null,'','/')}
+const price=[249,399,649], plans=['Старт','Базовый','Плюс'], cpus=[1,2,4], ram=[1,2,4], disk=[15,30,60]
+let data={}, state=JSON.parse(sessionStorage.getItem('order')||'{"view":"signup","type":0,"plan":0,"period":1,"region":0}'), reveal=false, timer, busy=false, stopped=false
+const sum=()=>price[state.plan]*state.period
+const money=n=>n.toLocaleString('ru-RU')+' ₽'
+const people=['Алексей Смирнов','ООО «Пример»']
+const regions=['Москва','Санкт-Петербург','Казань']
+const notice=text=>{toast.textContent=text;clearTimeout(timer);timer=setTimeout(()=>toast.textContent='',2200)}
+const btn=(act,label,cls='')=>`<button data-act="${act}" class="${cls}">${label}</button>`
+const primary=(act,label)=>btn(act,label,'primary full')
+const back=(act,label='Назад')=>btn(act,icon('back')+label,'plain')
+const frame=body=>`<div class="split"><section class="hero"><div class="between">${logo}<span class="badge">Учебный хостинг</span></div><h1>Облачные серверы<br>для ваших проектов</h1><p>Соберите свой VPS и управляйте им из личного кабинета.</p>${art}<footer>Локальная среда · Без реальных платежей и отправки данных</footer></section><section class="registration"><div class="reg">${body}</div></section></div>`
+const choose=(act,ic,t,d)=>btn(act,`<span class="icon">${icon(ic)}</span><span><b>${t}</b><small>${d}</small></span>${icon('next')}`,'choice')
+function registration(v){
+  const title=(step,h)=>`<div class="eyebrow">${step}</div><h1>${h}</h1>`
+  if(v==='signup')return frame(title('Регистрация','Создание аккаунта')+`<p>Выберите тип аккаунта. Все данные в этом кабинете учебные.</p>`+choose('person','user','Физическое лицо','Для личных проектов')+choose('company','firm','Юридическое лицо','Для компании'))
+  if(v==='mobile')return frame(title('Регистрация · 1 из 3','Номер телефона')+`<p>Подтверждение на примере учебного номера. Настоящее СМС не отправляется.</p><div class="caption">Телефон</div><div class="field">+7 (000) 000-00-24</div>`+primary('sms','Получить код')+back('signup'))
+  if(v==='sms')return frame(title('Регистрация · 2 из 3','Подтверждение номера')+`<div class="sms">Учебное СМС · Код подтверждения <b>4826</b></div><label for="digits">Код из сообщения</label><input id="digits" inputmode="numeric" maxlength="4" autocomplete="off" placeholder="4 цифры">`+primary('confirm','Продолжить')+back('mobile'))
+  if(v==='details')return frame(title('Регистрация · 3 из 3','Данные аккаунта')+`<p>Используем вымышленный профиль. Настоящие документы не нужны.</p><div class="caption">${state.type?'Организация':'Имя и фамилия'}</div><div class="field">${people[state.type]}</div><div class="caption">Электронная почта</div><div class="field">client@example.test</div><div class="sms">Учебный баланс · 3 000 ₽</div>`+primary('home','Завершить регистрацию')+back('sms'))
+}
+const active=()=>data.ready&&data.ordered
+const status=()=>active()?'<span class="tag ok">● Активен</span>':'<span class="tag">Устанавливается</span>'
+function serverCard(){
+  if(!data.ordered)return `<div class="card empty"><div class="icon">${icon('server')}</div><h2>Серверов пока нет</h2><p>Выберите тариф и операционную систему для первого VPS.</p>${btn('plans',icon('plus')+'Заказать сервер','primary')}</div>`
+  return `<div class="card"><div class="between"><div class="row"><span class="icon">${icon('server')}</span><div><h2>ubuntu-01</h2><small>Ubuntu 24.04 LTS · ${regions[state.region]}</small></div></div>${status()}</div><dl><div><dt>Тариф</dt><dd>VPS ${plans[state.plan]}</dd></div><div><dt>IPv4</dt><dd>${data.ip||'Выдаётся'}</dd></div></dl>${btn('access','Управление сервером '+icon('next'),'primary')}</div>`
+}
+function summary(){
+  return `<section class="card"><h2>Итого за заказ</h2><dl><div><dt>VPS ${plans[state.plan]}</dt><dd>${money(price[state.plan])} / мес.</dd></div><div><dt>Срок</dt><dd>${state.period} мес.</dd></div><div><dt>Один IPv4</dt><dd>Включён</dd></div></dl><div class="price">${money(sum())}</div>${state.view==='config'?primary('pay','Перейти к оплате'):primary('order','Оплатить с баланса')}<p class="dim">Учебные цены. Деньги с карты не списываются.</p></section>`
+}
+const options=(key,values)=>`<select id="${key}">${values.map((x,i)=>`<option value="${i}" ${i===state[key]?'selected':''}>${x}</option>`).join('')}</select>`
+function access(){
+  if(!active())return `<div class="card"><h2>Создаём ubuntu-01</h2><p>Загружается Ubuntu 24.04. Настройка занимает несколько минут. Данные появятся здесь автоматически.</p><progress aria-label="Установка Ubuntu"></progress></div>`
+  const titles={ssh:'Команда SSH',ip:'IP-адрес',port:'Порт SSH',login:'Пользователь',password:'Пароль SSH'}
+  const rows=Object.keys(titles).map(key=>`<div class="datum"><span class="dim">${titles[key]}</span><code>${key==='password'&&!reveal?'••••••••••••':value(key)}</code><div class="row">${key==='password'?`<button class="copy" data-act="eye" title="${reveal?'Скрыть':'Показать'} пароль" aria-label="${reveal?'Скрыть':'Показать'} пароль">${icon('eye')}</button>`:''}<button class="copy" data-act="copy-${key}" aria-label="Скопировать · ${titles[key]}" title="Скопировать · ${titles[key]}">${icon('copy')}</button></div></div>`).join('')
+  return `<div class="grid"><div class="stack"><section class="card"><div class="between"><h2>Доступ по SSH</h2>${status()}</div><p>Этот адрес работает только в окне «Учебный VPS · Компьютер рядом». В основной программе он недоступен.</p>${btn('wizard','Открыть учебный мастер','primary')}${rows}</section><section class="card"><h2>Отпечатки ключей SSH</h2>${Object.entries(data.fps).map(([alg,fp])=>`<div class="fp"><small>${alg}</small><code>${fp}</code></div>`).join('')}</section></div><section class="card"><h2>Параметры сервера</h2><dl><div><dt>Имя</dt><dd>ubuntu-01</dd></div><div><dt>Тариф</dt><dd>VPS ${plans[state.plan]}</dd></div><div><dt>Регион</dt><dd>${regions[state.region]}</dd></div><div><dt>Вход</dt><dd>Пароль</dd></div></dl><small>Сервер создан на этом ПК. Адрес и пароль действуют только в текущем сеансе.</small></section></div>`
+}
+const value=k=>k==='ssh'?'ssh '+data.login+'@'+data.ip+' -p '+data.port:String(data[k])
+function cabinet(v){
+  const isHome=v==='home', balance=money(3000-(data.ordered?sum():0))
+  const nav=(key,ic,name)=>btn(key,icon(ic)+name,(key==='servers'?!isHome&&v!=='balance':key===v)?'active':'')
+  const shell=(t,c)=>`<div class="layout"><aside>${logo}${nav('home','home','Главная') }${nav('servers','server','Виртуальные серверы')}${nav('balance','pay','Финансы')}<div class="bottom"><span class="badge">Учебный кабинет</span><div>Локальный сервер<br>Без реальных платежей</div></div></aside><div><header class="between"><span class="badge">Учебный баланс · ${balance}</span><span class="row"><span class="avatar">${state.type?'ЮЛ':'АС'}</span>client@example.test</span></header><main><div class="crumb">Личный кабинет　 /　 ${t}</div><h1>${t}</h1>${c}</main></div></div>`
+  if(isHome)return shell('Главная',`<div class="grid"><div class="stack"><h2>Виртуальные серверы</h2>${serverCard()}</div><div class="stack"><h2>Лицевой счёт</h2><section class="card"><span class="dim">${people[state.type]}</span><div class="price">${balance}</div>${btn('balance','История операций')}</section></div></div>`)
+  if(v==='balance')return shell('Финансы',`<div class="card"><h2>Баланс　${balance}</h2><dl><div><dt>Учебное пополнение</dt><dd>+3 000 ₽</dd></div>${data.ordered?`<div><dt>Заказ ubuntu-01</dt><dd>−${money(sum())}</dd></div>`:''}</dl></div>`)
+  if(v==='servers')return shell('Виртуальные серверы',serverCard())
+  if(v==='plans')return shell('Выбор тарифа',`<div class="plans">${plans.map((n,i)=>`<div class="card ${i===0?'plan':''}"><div class="between"><h2>VPS ${n}</h2></div><div class="price">${money(price[i])} <small>/ мес.</small></div><dl><div><dt>vCPU</dt><dd>${cpus[i]}</dd></div><div><dt>Память</dt><dd>${ram[i]} ГБ</dd></div><div><dt>NVMe</dt><dd>${disk[i]} ГБ</dd></div><div><dt>IPv4</dt><dd>1 адрес</dd></div></dl>${primary('plan-'+i,'Заказать')}</div>`).join('')}</div><p class="dim">Тарифы и регионы условные. Все варианты запускают одну и ту же локальную Ubuntu.</p>`)
+  if(v==='config')return shell('VPS '+plans[state.plan],`<div class="grid"><div class="card"><h2>Настройка сервера</h2><label for="region">Дата-центр</label>${options('region',regions)}<label for="os">Операционная система</label><select id="os"><option>Ubuntu 24.04 LTS</option><option disabled>Ubuntu 22.04 · недоступна на стенде</option><option disabled>Debian 12 · недоступна на стенде</option></select><label for="period">Период оплаты</label><select id="period"><option value="1">1 месяц</option><option value="3" ${state.period===3?'selected':''}>3 месяца</option></select><div class="caption">Способ входа по SSH</div><div class="field">Пароль, созданный хостером</div><div class="actions">${back('plans','К тарифам')}</div></div>${summary()}</div>`)
+  if(v==='pay')return shell('Оплата заказа',`<div class="grid"><div class="card"><h2>Способ оплаты</h2><div class="sms">Лицевой счёт · 3 000 ₽</div><dl><div><dt>Сервер</dt><dd>ubuntu-01</dd></div><div><dt>Операционная система</dt><dd>Ubuntu 24.04 LTS</dd></div><div><dt>Дата-центр</dt><dd>${regions[state.region]}</dd></div><div><dt>Остаток после заказа</dt><dd>${money(3000-sum())}</dd></div></dl>${back('config','Изменить заказ')}</div>${summary()}</div>`)
+  return shell('ubuntu-01',access()+`<div class="actions">${back('servers','Все серверы')}</div>`)
+}
+let interruptions=0
+function render(){
+  sessionStorage.setItem('order',JSON.stringify(state))
+  root.innerHTML=registration(state.view)||cabinet(state.view)
+}
+function go(view){reveal=false;state.view=view;render();window.scrollTo(0,0)}
+async function refresh(order=false){
+  if(stopped||busy)return
+  busy=true
+  try{
+    const reply=await fetch(order?'/order':'/status',{method:'POST',headers:{'X-Session':session},cache:'no-store',credentials:'omit'})
+    if(reply.status===403){
+      stopped=true;data={};reveal=false;sessionStorage.clear()
+      root.innerHTML=frame('<h1>Сеанс завершён</h1><p>Откройте личный кабинет из действующего окна «Учебный VPS · Компьютер рядом».</p>')
+      return
+    }
+    if(!reply.ok)throw Error()
+    const prev=data
+    data=await reply.json()
+    interruptions=0
+    if(order)go('servers')
+    else if(data.ordered&&(!prev.ordered&&state.view==='signup'))go('servers')
+    else if(!root.firstElementChild||prev.ordered!==data.ordered||(data.ordered&&prev.ready!==data.ready))render()
+  }catch{
+    data={};reveal=false
+    if(++interruptions<4){
+      root.innerHTML=frame('<h1>Восстанавливаем связь</h1><p>Повторим запрос автоматически. Оставьте эту вкладку открытой.</p>')
+    }else{
+      stopped=true
+      root.innerHTML=frame('<h1>Кабинет недоступен</h1><p>Если окно «Учебный VPS · Компьютер рядом» открыто, повторите подключение. Если закрыто, запустите «Проверка VPS» из папки «Компьютер рядом — запуск».</p>'+primary('retry','Повторить подключение'))
+    }
+  }finally{busy=false}
+}
+async function copy(k){
+  const text=value(k)
+  try{await navigator.clipboard.writeText(text)}
+  catch{
+    const t=document.createElement('textarea');t.value=text;document.body.append(t);t.select()
+    let ok=false
+    try{ok=document.execCommand('copy')}catch{}finally{t.remove()}
+    if(!ok){notice('Копирование недоступно. Выделите текст вручную.');return}
+  }
+  notice('Скопировано')
+}
+root.addEventListener('click',e=>{
+  const a=e.target.closest('button')?.dataset.act
+  if(a==='retry'){stopped=false;interruptions=0;refresh();return}
+  if(!a||stopped)return
+  if(a==='wizard'){
+    if(reveal){reveal=false;render()}
+    fetch('/wizard',{method:'POST',headers:{'X-Session':session},cache:'no-store',credentials:'omit'})
+      .then(r=>notice(r.ok?'Если окно осталось сзади, выберите «Учебный VPS» на панели задач':'Мастер пока недоступен'))
+      .catch(()=>notice('Нет связи с учебным приложением'))
+    return
+  }
+  if(a==='person'||a==='company'){state.type=Number(a==='company');go('mobile')}
+  else if(a==='confirm'){
+    if(document.querySelector('#digits').value!=='4826'){notice('Сверьте четыре цифры из учебного СМС');return}
+    go('details')
+  }else if(a.startsWith('plan-')){state.plan=Number(a.slice(-1));go('config')}
+  else if(a==='order'){if(!busy)refresh(true);else setTimeout(()=>refresh(true),250)}
+  else if(a==='eye'){reveal=!reveal;render()}
+  else if(a.startsWith('copy-'))copy(a.slice(5))
+  else go(a)
+})
+root.addEventListener('change',e=>{
+  if(['region','period'].includes(e.target.id)){state[e.target.id]=Number(e.target.value);render()}
+})
+root.addEventListener('keydown',e=>{if(e.key==='Enter'&&e.target.id==='digits')root.querySelector('[data-act=confirm]').click()})
+window.addEventListener('pagehide',()=>{reveal=false;data={};root.replaceChildren()})
+window.addEventListener('pageshow',e=>{if(e.persisted)refresh()})
+refresh()
+setInterval(()=>{if(!stopped) refresh()},2500)
+</script>
+</body></html>

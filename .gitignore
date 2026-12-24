@@ -1,0 +1,32 @@
+# Собранная программа — получается из app.cs за секунду, хранить незачем
+*.exe
+
+# Чужие сборки: scrcpy, adb, ffmpeg. Свои лицензии, сто мегабайт весом
+program/
+
+# Настройки и КОД ДОСТУПА этой машины. Личное, в репозиторий не идёт
+txt/
+*.zip
+
+# Приложение для Android: ключ подписи личный, сборка получается из исходников
+ryadom-android/keystore.jks
+ryadom-android/out/
+ryadom-android/build/
+ryadom-windows/*.exe
+ryadom-windows/ryadom-pc.json
+
+# Рабочие файлы команды агентов (отчёты аудита могут цитировать личное)
+_workspace/
+
+# Закрытый ключ подписи обновлений — личный, в репозиторий не идёт
+.keys/update_private.xml
+# Всё прочее в .keys тоже: запасной ключ, зашифрованные копии (.dpapi),
+# пароль keystore телефона, список подписанных версий. В git — только открытые ключи.
+.keys/*
+!.keys/update_public.txt
+!.keys/update_backup_public.txt
+ryadom-android/*.jks
+
+# Python
+__pycache__/
+*.py[cod]

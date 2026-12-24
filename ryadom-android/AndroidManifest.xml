@@ -1,0 +1,123 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="ru.raketo4ka.ryadom"
+    android:versionCode="52"
+    android:versionName="0.52">
+
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- РњРёРєСЂРѕС„РѕРЅ РЅР° РєРѕРјРїСЊСЋС‚РµСЂ (docs/mikrofon.md): СЃРїСЂР°С€РёРІР°РµРј РїСЂРё РїРµСЂРІРѕРј РЅР°Р¶Р°С‚РёРё РєРЅРѕРїРєРё, РїРёС€РµРј С‚РѕР»СЊРєРѕ РїРѕРєР° РѕРєРЅРѕ РЅР° СЌРєСЂР°РЅРµ -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- Android 12+: СЃР»РµРґСѓСЋС‰РёРµ РІРµСЂСЃРёРё СЃС‚Р°РІСЏС‚СЃСЏ Р±РµР· РІРѕРїСЂРѕСЃРѕРІ, РєРѕРіРґР° СѓСЃС‚Р°РЅРѕРІС‰РёРє-РІР»Р°РґРµР»РµС† вЂ” СЃР°РјРѕ РїСЂРёР»РѕР¶РµРЅРёРµ -->
+    <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
+    <!-- РЎР°Рј РІРєР»СЋС‡Р°РµС‚ В«РћС‚Р»Р°РґРєСѓ РїРѕ Wi-FiВ», РєРѕРіРґР° РІРёРґРёС‚ РґРѕРјР° РєРѕРјРїСЊСЋС‚РµСЂ (AdbWifi). РџСЂР°РІРѕ РІС‹РґР°С‘С‚ РєРѕРјРїСЊСЋС‚РµСЂ С‡РµСЂРµР· РєР°Р±РµР»СЊ: pm grant -->
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+    <application
+        android:name=".RyadomApp"
+        android:label="@string/app_name"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
+        android:theme="@style/Theme.Ryadom"
+        android:allowBackup="false"
+        android:fullBackupContent="@xml/backup_rules"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:usesCleartextTraffic="true"
+        android:enableOnBackInvokedCallback="true"
+        android:hardwareAccelerated="true">
+
+        <!-- Т-16: тема, шрифт, размер экрана, клавиатура не пересоздают список — набранный код
+             и открытая страница остаются; список перерисовывается сам (onConfigurationChanged). -->
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Ссылка ryadom://open — через переходник LinkActivity (Т-15): список singleTop, значок
+             приложения не закрывает открытый просмотр, а ссылка закрывает его, как раньше.
+             Своя пустая задача и не в «Недавних»: переходник сразу закрывается. -->
+        <activity
+            android:name=".LinkActivity"
+            android:exported="true"
+            android:taskAffinity=""
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.NoDisplay">
+            <!-- РљРЅРѕРїРєР° В«РћС‚РєСЂС‹С‚СЊ РІ РїСЂРёР»РѕР¶РµРЅРёРёВ» РЅР° СЃС‚СЂР°РЅРёС†Рµ: ryadom://open?u=<Р°РґСЂРµСЃ>&t=<РїСЂРѕРїСѓСЃРє> -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="ryadom" android:host="open" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name=".QrScanActivity"
+            android:exported="false" />
+
+        <activity
+            android:name=".ViewActivity"
+            android:exported="false"
+            android:theme="@style/Theme.Ryadom.View"
+            android:windowSoftInputMode="adjustNothing|stateHidden"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density" />
+
+        <!-- РћС‚РґР°С‘С‚ СЃРєР°С‡Р°РЅРЅРѕРµ РѕР±РЅРѕРІР»РµРЅРёРµ РѕРєРЅСѓ СѓСЃС‚Р°РЅРѕРІС‰РёРєР° вЂ” Р·Р°РїР°СЃРЅРѕР№ РїСѓС‚СЊ, РµСЃР»Рё СЃРµСЃСЃРёСЏ РЅРµ СЃРѕР·РґР°Р»Р°СЃСЊ (СЃРІРѕР№ РІРјРµСЃС‚Рѕ androidx FileProvider) -->
+        <provider
+            android:name=".ApkProvider"
+            android:authorities="ru.raketo4ka.ryadom.apk"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
+        <!-- РћС‚РІРµС‚ СѓСЃС‚Р°РЅРѕРІС‰РёРєР° РЅР° РЅР°С€Сѓ СЃРµСЃСЃРёСЋ Рё В«РЅРѕРІР°СЏ РІРµСЂСЃРёСЏ РІСЃС‚Р°Р»Р°В» (РЅРёС‡РµРіРѕ РЅРµ Р·Р°РїСѓСЃРєР°РµС‚) -->
+        <receiver
+            android:name=".UpdateReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
+        <service
+            android:name=".AdbWifi"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
+        <!-- В«РљР°Р±РµР»СЊ СЃР°РјВ»: РєРѕРјРїСЊСЋС‚РµСЂ С‡РµСЂРµР· adb СЃРѕРѕР±С‰Р°РµС‚ В«РєР°Р±РµР»СЊ РµСЃС‚СЊВ» Рё РѕРґРЅРѕСЂР°Р·РѕРІС‹Р№ РєР»СЋС‡ РІС…РѕРґР°.
+             РџСЂР°РІРѕ DUMP РµСЃС‚СЊ С‚РѕР»СЊРєРѕ Сѓ adb (shell) вЂ” С‡СѓР¶РѕРµ РїСЂРёР»РѕР¶РµРЅРёРµ СЃСЋРґР° РЅРµ РґРѕСЃС‚СѓС‡РёС‚СЃСЏ. -->
+        <receiver
+            android:name=".CableReceiver"
+            android:exported="true"
+            android:permission="android.permission.DUMP">
+            <intent-filter>
+                <action android:name="ru.raketo4ka.ryadom.CABLE" />
+            </intent-filter>
+        </receiver>
+
+        <!-- BOOT_COMPLETED шлёт система: закрытому приёмнику она доставляет, чужим приложениям сюда незачем -->
+        <receiver
+            android:name=".AdbWifi$Boot"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>
