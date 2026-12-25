@@ -2013,6 +2013,68 @@ class ValIcon : Panel
 // с кодом виднелись только мелкой строкой.
 class MainWindow : Window
 {
+    ScrollViewer mainScroll;
+    FrameworkElement viewer;
+    bool watching;
+    double homeHeight;
+    SizeToContent homeSize;
+
+    void GoHome()
+    {
+        if (Content == mainScroll) return;
+        Content = mainScroll;
+        Height = homeHeight;
+        SizeToContent = homeSize;
+    }
+
+    void ShowComputers()
+    {
+        if (Content == mainScroll)
+        {
+            homeSize = SizeToContent;
+            homeHeight = Height;
+            double h = ActualHeight;
+            SizeToContent = SizeToContent.Manual;
+            if (h > 0) Height = h;
+            Content = viewer;
+        }
+        if (!IsVisible) Show();
+        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+        Activate();
+        viewer.Focus();
+    }
+
+    void OpenComputers()
+    {
+        if (Core.Shot || Core.Test) return;
+        try
+        {
+            // Системный процесс не должен читать личные пропуска или вести просмотр.
+            if (PhoneCast.Svc.Agent)
+            {
+                PhoneCast.Svc.OpenUserViewer();
+                return;
+            }
+            if (viewer == null)
+                viewer = PhoneCast.Ryadom.CreateViewer(this, GoHome, ShowComputers, delegate(bool active)
+                {
+                    watching = active;
+                    if (!Vstraivanie.Docked && !Vstraivanie.Rezhim)
+                    {
+                        if (active) Hide();
+                        else ShowComputers();
+                    }
+                });
+            if (viewer != null) ShowComputers();
+        }
+        catch (Exception e)
+        {
+            PhoneCast.Jr.Line("другой ПК: " + e.GetBaseException().GetType().Name);
+            MessageBox.Show(this, "Не удалось открыть список компьютеров. Войди в Windows и проверь обновления программы.",
+                            "Другой компьютер", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+    }
+
     StackPanel askBox;
     TextBlock askTx;
     Toggle askKeep;
@@ -2070,8 +2132,16 @@ class MainWindow : Window
         StackPanel g = new StackPanel();
         g.Margin = new Thickness(26, 22, 26, 24);
 
-        g.Children.Add(UI.Tx("Компьютер рядом", T.Title, T.Text, true));
-        TextBlock h2 = UI.Tx("Экран телефона — на этом компьютере. Этот компьютер — на телефоне и ноутбуке.",
+        Grid heading = new Grid();
+        TextBlock title = UI.Tx("Компьютер рядом", T.Title, T.Text, true);
+        title.VerticalAlignment = VerticalAlignment.Center;
+        heading.Children.Add(title);
+        Btn otherPc = new Btn("Подключиться к другому ПК", false);
+        otherPc.HorizontalAlignment = HorizontalAlignment.Right;
+        otherPc.Clicked += delegate { OpenComputers(); };
+        heading.Children.Add(otherPc);
+        g.Children.Add(heading);
+        TextBlock h2 = UI.Tx("Показывай экран телефона, открывай доступ к этому ПК или управляй другим.",
                              T.Cap, T.SubText, false);
         h2.Margin = new Thickness(1, 3, 0, 16);
         g.Children.Add(h2);
@@ -2524,12 +2594,13 @@ class MainWindow : Window
         // рабочей области, иначе «Полный доступ» попадает за панель задач.
         if (!Vstraivanie.Rezhim && !Core.Shot)
             MaxHeight = Math.Max(200, SystemParameters.WorkArea.Height - 24);
-        var mainScroll = new ScrollViewer { Content = g, Focusable = false,
+        mainScroll = new ScrollViewer { Content = g, Focusable = false,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
         Content = mainScroll;
         PreviewKeyDown += delegate(object sender, KeyEventArgs e)
         {
+            if (Content != mainScroll) return;
             if (e.Key == Key.PageDown) mainScroll.PageDown();
             else if (e.Key == Key.PageUp) mainScroll.PageUp();
             else if (e.Key == Key.End) mainScroll.ScrollToBottom();
@@ -2569,6 +2640,7 @@ class MainWindow : Window
         KeyDown += delegate(object s, KeyEventArgs e)
         {
             // Во вкладке оболочки Esc окно не прячет: вкладка осталась бы пустой.
+            if (Content != mainScroll) return;
             if (e.Key == Key.Escape) { if (!Vstraivanie.Docked) Close(); }
             else if (e.Key == Key.S) OpenSettings();
         else if (e.Key == Key.Enter) { PhoneCast.Pokaz.FromComputer(); Refresh(); }
@@ -2936,7 +3008,7 @@ class MainWindow : Window
         Show();
         WindowState = WindowState.Normal;
         Width = 660;
-        SizeToContent = SizeToContent.Height;
+        if (Content == mainScroll) SizeToContent = SizeToContent.Height;
         Activate();
     }
 
@@ -3012,7 +3084,7 @@ class MainWindow : Window
 
     bool UpdateInUse()
     {
-        if (svcBusy || instBusy || micBusy || PhoneCast.Svc.Viewing() || PhoneCast.Inp.DrivenRemotely ||
+        if (watching || svcBusy || instBusy || micBusy || PhoneCast.Svc.Viewing() || PhoneCast.Inp.DrivenRemotely ||
             PhoneCast.Master.Busy || PhoneCast.Pokaz.Busy || MirrorOn()) return true;
         if (Application.Current != null)
             foreach (Window w in Application.Current.Windows)
@@ -20358,6 +20430,24 @@ static class Clip
 
 static class Ryadom
 {
+    // Только байты из текущего выпуска. Локальный каталог раздачи может
+    // содержать совершенно другую версию, загружать код оттуда нельзя.
+    static Type viewerType;
+    internal static FrameworkElement CreateViewer(Window owner, Action back, Action show, Action<bool> watching)
+    {
+        using (var id = System.Security.Principal.WindowsIdentity.GetCurrent())
+            if (id.IsSystem) throw new InvalidOperationException();
+        if (viewerType == null)
+            using (Stream input = typeof(Ryadom).Assembly.GetManifestResourceStream("release.ryadom-pc.exe"))
+            using (MemoryStream bytes = new MemoryStream())
+            {
+                if (input == null || input.Length > (16 << 20)) throw new InvalidDataException();
+                input.CopyTo(bytes);
+                viewerType = System.Reflection.Assembly.Load(bytes.ToArray()).GetType("EmbeddedViewer", true);
+            }
+        return (FrameworkElement)viewerType.GetMethod("Create").Invoke(null, new object[] { owner, back, show, watching });
+    }
+
     // Приложение «Компьютер рядом» для Android. Здесь его не собирают: сборка
     // приложения кладёт в папку app (рядом с program и txt) установщик
     // ryadom.apk и ryadom.json с номером версии. Отсюда их раздают страница,
@@ -20376,62 +20466,64 @@ static class Ryadom
     {
         releaseDir = null;
         if (File.Exists(Path.Combine(root, "txt", Upd.LocalFile))) return;
-        try
+        try { releaseDir = BundleDirectory(root); }
+        catch (Exception e) { Jr.Line("обновление: не удалось подготовить приложения для устройств (" + e.GetType().Name + ")"); }
+    }
+
+    internal static string BundleDirectory(string root)
+    {
+        var asm = typeof(Ryadom).Assembly;
+        using (var list = asm.GetManifestResourceStream("setup.clients"))
         {
-            var asm = typeof(Ryadom).Assembly;
-            using (var list = asm.GetManifestResourceStream("setup.clients"))
-            {
-                if (list == null || asm.GetManifestResourceInfo("release.ryadom.apk") == null) return;
-                string id = Upd.Sha(list);
-                list.Position = 0;
-                var entries = new Dictionary<string,string>();
-                using (StreamReader r = new StreamReader(list))
-                    while (!r.EndOfStream)
-                    {
-                        string[] pair = r.ReadLine().Split('|');
-                        if (pair.Length != 2 || !System.Text.RegularExpressions.Regex.IsMatch(pair[0],
-                            @"\Aryadom(?:\.apk|\.json|-pc\.json|-pc\.exe(?:\.man|\.sig)?)\z")) throw new InvalidDataException();
-                        entries.Add(pair[0], pair[1]);
-                    }
-                if (entries.Count != 6) throw new InvalidDataException();
-                if (Matches(Path.Combine(root,"app"), entries)) return;
-                string cache = Path.Combine(root, "client-cache");
-                UserSetup.NoLinks(cache);
-                Directory.CreateDirectory(cache);
-                UserSetup.NoLinks(cache);
-                string dest = Path.Combine(cache, id);
-                if (Matches(dest, entries)) { releaseDir = dest; return; }
-                string tmp = Path.Combine(cache, Guid.NewGuid().ToString("N"));
-                Directory.CreateDirectory(tmp);
-                UserSetup.NoLinks(tmp);
-                try
+            if (list == null || asm.GetManifestResourceInfo("release.ryadom.apk") == null) return null;
+            string id = Upd.Sha(list);
+            list.Position = 0;
+            var entries = new Dictionary<string,string>();
+            using (StreamReader r = new StreamReader(list))
+                while (!r.EndOfStream)
                 {
-                    foreach (string name in entries.Keys)
-                        using (Stream input = asm.GetManifestResourceStream("release." + name))
-                        using (FileStream output = new FileStream(Path.Combine(tmp,name), FileMode.CreateNew, FileAccess.Write))
-                        {
-                            if (input == null || input.Length > (16 << 20)) throw new InvalidDataException();
-                            input.CopyTo(output);
-                        }
-                    if (!Matches(tmp, entries)) throw new InvalidDataException();
-                    // Если кэш повреждён, оставляем его на месте и берём свежий комплект.
-                    if (Directory.Exists(dest)) dest = Path.Combine(cache, id + "-" + Guid.NewGuid().ToString("N"));
-                    Directory.Move(tmp, dest);
-                    releaseDir = dest;
-                    Jr.Line("обновление: приложения для телефона и ноутбука взяты из выпуска ПК " + Upd.Version);
+                    string[] pair = r.ReadLine().Split('|');
+                    if (pair.Length != 2 || !System.Text.RegularExpressions.Regex.IsMatch(pair[0],
+                        @"\Aryadom(?:\.apk|\.json|-pc\.json|-pc\.exe(?:\.man|\.sig)?)\z")) throw new InvalidDataException();
+                    entries.Add(pair[0], pair[1]);
                 }
-                finally
-                {
-                    if (Directory.Exists(tmp))
+            if (entries.Count != 6) throw new InvalidDataException();
+            if (Matches(Path.Combine(root,"app"), entries)) return Path.Combine(root,"app");
+            string cache = Path.Combine(root, "client-cache");
+            UserSetup.NoLinks(cache);
+            Directory.CreateDirectory(cache);
+            UserSetup.NoLinks(cache);
+            string dest = Path.Combine(cache, id);
+            if (Matches(dest, entries)) return dest;
+            string tmp = Path.Combine(cache, Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmp);
+            UserSetup.NoLinks(tmp);
+            try
+            {
+                foreach (string name in entries.Keys)
+                    using (Stream input = asm.GetManifestResourceStream("release." + name))
+                    using (FileStream output = new FileStream(Path.Combine(tmp,name), FileMode.CreateNew, FileAccess.Write))
                     {
-                        UserSetup.NoLinks(tmp);
-                        foreach (string name in entries.Keys) File.Delete(Path.Combine(tmp, name));
-                        Directory.Delete(tmp, false);
+                        if (input == null || input.Length > (16 << 20)) throw new InvalidDataException();
+                        input.CopyTo(output);
                     }
+                if (!Matches(tmp, entries)) throw new InvalidDataException();
+                // Если кэш повреждён, оставляем его на месте и берём свежий комплект.
+                if (Directory.Exists(dest)) dest = Path.Combine(cache, id + "-" + Guid.NewGuid().ToString("N"));
+                Directory.Move(tmp, dest);
+                Jr.Line("обновление: приложения для телефона и ноутбука взяты из выпуска ПК " + Upd.Version);
+                return dest;
+            }
+            finally
+            {
+                if (Directory.Exists(tmp))
+                {
+                    UserSetup.NoLinks(tmp);
+                    foreach (string name in entries.Keys) File.Delete(Path.Combine(tmp, name));
+                    Directory.Delete(tmp, false);
                 }
             }
         }
-        catch (Exception e) { Jr.Line("обновление: не удалось подготовить приложения для устройств (" + e.GetType().Name + ")"); }
     }
     static bool Matches(string dir, Dictionary<string,string> files)
     {
@@ -29421,6 +29513,68 @@ static class Svc
         finally { CloseHandle(ut); }
     }
 
+    // В полной установке каталог программы закрыт даже для чтения.
+    // Только отдельная копия встроенного клиента доступна на чтение и запуск
+    // интерактивным пользователям. Ни настройки, ни каталог раздачи не открываем.
+    internal static string PrepareViewer(string root, Stream source, string hash)
+    {
+        if (source == null || source.Length == 0 || source.Length > (16 << 20) ||
+            !System.Text.RegularExpressions.Regex.IsMatch(hash, @"\A[a-f0-9]{64}\z")) throw new InvalidDataException();
+        string dir = Path.Combine(root, "viewer-" + hash);
+        UserSetup.NoLinks(dir);
+        var acl = new System.Security.AccessControl.DirectorySecurity();
+        acl.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;IU)");
+        Directory.CreateDirectory(dir, acl);
+        UserSetup.NoLinks(dir);
+        string exe = Path.Combine(dir, "ryadom-pc.exe");
+        if (!File.Exists(exe))
+        {
+            string tmp = Path.Combine(dir, Guid.NewGuid().ToString("N") + ".tmp");
+            try
+            {
+                using (var output = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    source.Position = 0;
+                    source.CopyTo(output);
+                }
+                File.Move(tmp, exe);
+            }
+            finally { if (File.Exists(tmp)) File.Delete(tmp); }
+        }
+        if ((File.GetAttributes(exe) & FileAttributes.ReparsePoint) != 0) throw new InvalidDataException();
+        return exe;
+    }
+
+    // Просмотр работает с личным профилем того, кто сейчас за этим ПК.
+    // Не передаём адреса и пропуска, не используем системный профиль как запасной.
+    internal static void OpenUserViewer()
+    {
+        uint session;
+        using (Process current = Process.GetCurrentProcess()) session = (uint)current.SessionId;
+        IntPtr user;
+        if (!Agent || session == 0 || !WTSQueryUserToken(session, out user)) throw new InvalidOperationException();
+        try
+        {
+            using (Stream expected = typeof(Ryadom).Assembly.GetManifestResourceStream("release.ryadom-pc.exe"))
+            {
+                if (expected == null) throw new InvalidDataException();
+                string hash = Upd.Sha(expected);
+                string exe = string.Equals(Upd.ExePath, UserSetup.MachineExe, StringComparison.OrdinalIgnoreCase)
+                    ? PrepareViewer(UserSetup.MachineDir, expected, hash)
+                    : Path.Combine(Ryadom.BundleDirectory(Core.Root), "ryadom-pc.exe");
+                using (FileStream file = File.OpenRead(exe))
+                {
+                    if (file.Length != expected.Length || Upd.Sha(file) != hash) throw new InvalidDataException();
+                    IntPtr env;
+                    if (!CreateEnvironmentBlock(out env, user, false)) throw new System.ComponentModel.Win32Exception();
+                    try { Launch(user, exe, "--from-pc", env); }
+                    finally { DestroyEnvironmentBlock(env); }
+                }
+            }
+        }
+        finally { CloseHandle(user); }
+    }
+
     // Вернуть обычный автозапуск тому, кто вошёл (служба пишет в его раздел реестра).
     static void RestoreRun(string main, uint session)
     {
@@ -29877,7 +30031,7 @@ static class Upd
 
     // Номер этой версии. Поднимать при каждой выкладке: tools\podpisat.ps1 берёт
     // его отсюда и номер не больше прошлого подписанного не подписывает.
-    public const int Version = 42;
+    public const int Version = 43;
 
     static bool Verify(byte[] data, byte[] sg, string pub)
     {

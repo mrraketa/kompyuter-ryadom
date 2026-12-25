@@ -9,6 +9,8 @@ $jdk = "$sdk\jdk\bin"
 $s = Join-Path ([IO.Path]::GetTempPath()) ("ryadom-stend\recovery-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path "$s\program","$s\txt","$s\vps","$s\classes" | Out-Null
 Write-Output "Стенд $s"
+New-Item -ItemType Directory -Path "$s\ryadom-windows" | Out-Null
+Copy-Item -LiteralPath "$root\ryadom-windows\ryadom.cs" -Destination "$s\ryadom-windows"
 Copy-Item -LiteralPath "$root\app.ico","$root\СОБРАТЬ.bat" -Destination $s
 Copy-Item -LiteralPath "$root\vps\relay.py","$root\vps\setup.sh","$root\vps\wizard.sh","$root\vps\ryadom-relay.service" -Destination "$s\vps"
 # Пустые файлы убирают предложение загрузить части. Вместо ffmpeg — генератор

@@ -3714,7 +3714,7 @@ sealed class Discovery
     public Func<List<string>> Tokens;
     readonly int port;
     volatile bool stopped;
-    UdpClient u;
+    volatile UdpClient u;
     // Число в запросе меняется каждый круг; годится текущее и прошлое — ответ
     // мог прийти уже после смены. Старую подпись не повторить: числа другие.
     volatile string nonce = "", prevNonce = "";
@@ -3782,7 +3782,7 @@ sealed class Discovery
 
     void AskLoop(UdpClient c)
     {
-        while (!stopped)
+        while (!stopped && u == c)
         {
 #if RYADOM_STEND
             List<IPAddress> all = new List<IPAddress>();
@@ -3799,7 +3799,7 @@ sealed class Discovery
                 try { c.Send(ext, ext.Length, new IPEndPoint(a, port)); } catch { }
                 try { c.Send(Ask, Ask.Length, new IPEndPoint(a, port)); } catch { }
             }
-            for (int i = 0; i < 20 && !stopped; i++) Thread.Sleep(100);
+            for (int i = 0; i < 20 && !stopped && u == c; i++) Thread.Sleep(100);
         }
     }
 
@@ -3820,12 +3820,13 @@ sealed class Discovery
 
     void Receive(UdpClient c)
     {
-        while (!stopped)
+        while (!stopped && u == c)
         {
             IPEndPoint from = new IPEndPoint(IPAddress.Any, 0);
             byte[] b;
             try { b = c.Receive(ref from); }
-            catch { if (stopped) return; continue; }
+            catch { if (stopped || u != c) return; continue; }
+            if (u != c) return;
 #if RYADOM_STEND
             if (!from.Address.Equals(IPAddress.Loopback)) continue;
 #endif
@@ -4039,7 +4040,7 @@ sealed class Pc
         return p;
     }
 
-#if RYADOM_STEND
+#if RYADOM_STEND && !RYADOM_PROFILE_TEST
     // Стенд держит пропуск в памяти и не обращается к DPAPI реального пользователя.
     static string Protect(string s) { return ""; }
     static string Unprotect(string s) { return ""; }
@@ -8080,6 +8081,7 @@ sealed class MainView : Grid
 
     public void AddFound(Found f)
     {
+        if (Program.InHost && EmbeddedViewer.IsSelf(f.Ip)) return;
         string k = f.Ip + ":" + f.Port;
         Found old;
         bool had = found.TryGetValue(k, out old);
@@ -8123,10 +8125,18 @@ sealed class MainView : Grid
     public void Render()
     {
         list.Children.Clear();
-        list.Children.Add(UI.Tx("Компьютер рядом", T.Title, T.Text, true));
+        if (ReturnHome != null)
+        {
+            TextBlock home = UI.Link("‹  На главную", T.Body, ReturnHome);
+            home.HorizontalAlignment = HorizontalAlignment.Left;
+            home.Margin = new Thickness(0, 0, 0, 14);
+            list.Children.Add(home);
+        }
+        list.Children.Add(UI.Tx(Program.InHost ? "Другой компьютер" : "Компьютер рядом", T.Title, T.Text, true));
         // Короткое второе предложение — неразрывными пробелами одним куском: иначе
         // строка рвалась на «Выбери, к» и «какому подключиться».
-        TextBlock sub = UI.Tx("Экран домашнего компьютера на этом ноутбуке — с его звуком, мышью и клавиатурой. " +
+        TextBlock sub = UI.Tx(Program.InHost ? "Выбери компьютер, чтобы видеть его экран и управлять мышью и клавиатурой." :
+                              "Экран домашнего компьютера на этом ноутбуке — с его звуком, мышью и клавиатурой. " +
                               "Выбери,\u00A0к\u00A0какому\u00A0подключиться.",
                               T.Cap, T.SubText, false);
         sub.TextWrapping = TextWrapping.Wrap;
@@ -8221,9 +8231,9 @@ sealed class MainView : Grid
         if (empty)
         {
             StackPanel ec = new StackPanel();
-            TextBlock e = UI.Tx("Открой на домашнем компьютере программу «Компьютер рядом» и включи «Доступ к этому компьютеру». " +
-                                "Если ноутбук в той же сети Wi‑Fi, компьютер появится здесь сам.\n\n" +
-                                "Не дома — введи постоянный адрес компьютера вручную: он написан в окне программы.",
+            TextBlock e = UI.Tx("На другом компьютере открой «Компьютер рядом» и включи «Доступ к этому компьютеру». " +
+                                "В одной домашней сети он появится здесь сам.\n\n" +
+                                "Для подключения через интернет введи постоянный адрес из окна программы на другом компьютере.",
                                 T.Body, T.SubText, false);
             e.TextWrapping = TextWrapping.Wrap;
             e.TextTrimming = TextTrimming.None;
@@ -8256,11 +8266,13 @@ sealed class MainView : Grid
         vr.Orientation = Orientation.Horizontal;
         vr.HorizontalAlignment = HorizontalAlignment.Left;
         vr.VerticalAlignment = VerticalAlignment.Center;
-        vr.Children.Add(UI.Tx("Версия " + Program.Version + "  ·  ", T.Cap, T.SubText, false));
-        verAct = UI.Link("", T.Cap, CheckNow);
-        vr.Children.Add(verAct);
-        // Журнал — в той же строке мелким: нужен редко, когда что-то сломалось.
-        vr.Children.Add(UI.Tx("  ·  ", T.Cap, T.SubText, false));
+        if (!Program.InHost)
+        {
+            vr.Children.Add(UI.Tx("Версия " + Program.Version + "  ·  ", T.Cap, T.SubText, false));
+            verAct = UI.Link("", T.Cap, CheckNow);
+            vr.Children.Add(verAct);
+            vr.Children.Add(UI.Tx("  ·  ", T.Cap, T.SubText, false));
+        }
         vr.Children.Add(UI.Link("Журнал", T.Cap, OpenLog));
         if (empty) foot.Children.Add(vr);   // ссылки слева нет — версия встаёт на её место
         else
@@ -8581,12 +8593,19 @@ sealed class MainView : Grid
         catch { return a != null && a.Contains("#") ? "неверный адрес" : a; }
     }
 
+    public Action ReturnHome;
+
     void Connect(Pc p, string lanNow)
     {
         string fl = lanNow;
         if (fl == null)
             foreach (Found f in found.Values) if (p.Mine(f)) { fl = f.Lan; break; }
         List<Url> order = p.Order(fl);
+        if (Program.InHost && order.RemoveAll(delegate(Url u) { return EmbeddedViewer.IsSelf(u.Host); }) > 0 && order.Count == 0)
+        {
+            ShowNote("Адрес ведёт на этот ПК. Выбери другой компьютер.", true);
+            return;
+        }
         if (order.Count == 0)
         {
             Diag.Log("подключение: «" + p.Name + "» — постоянного адреса и своего сервера нет, а в этой сети поиск его не видит; пропуск вслепую не шлю");
@@ -8698,8 +8717,14 @@ sealed class MainView : Grid
         string lan = inLan || (t.Pc == null && t.Old.Length == 0) ? t.Lan : "";
         lan = Pc.OtherAddress(lan, t.Relay);
         string home = Pc.OtherAddress(t.Home, t.Relay);
+        if (Program.InHost)
+        {
+            lan = EmbeddedViewer.Other(lan);
+            home = EmbeddedViewer.Other(home);
+        }
         bool lanFirst = inLan || (home.Length == 0 && t.Relay.Length == 0);
-        return lanFirst ? new string[] { lan, t.Relay, home } : new string[] { t.Relay, home, lan };
+        string relay = Program.InHost ? EmbeddedViewer.Other(t.Relay) : t.Relay;
+        return lanFirst ? new string[] { lan, relay, home } : new string[] { relay, home, lan };
     }
 
     const string LostText = "Сохранённый вход не прочитался на этом ноутбуке — введи код ещё раз.";
@@ -9279,6 +9304,12 @@ sealed class MainView : Grid
             Url u;
             try { u = Url.Parse(tb.Text); }
             catch { err.Foreground = Danger; err.Text = "Не похоже на адрес"; return; }
+            if (Program.InHost && EmbeddedViewer.IsSelf(u.Host))
+            {
+                err.Foreground = Danger;
+                err.Text = "Это адрес этого ПК. Введи адрес из окна программы на другом компьютере.";
+                return;
+            }
             busy = true;
             err.Foreground = T.SubText; err.Text = "Проверяю " + u.Short() + "…";
             Thread th = new Thread(delegate()
@@ -9333,13 +9364,14 @@ sealed class MainView : Grid
     public void ShowAbout()
     {
         StackPanel v = PageBody("Настройки", null);
-        TextBlock ver = UI.Tx("Компьютер рядом для Windows · версия " + Program.Version, T.Body, T.Text, true);
+        TextBlock ver = UI.Tx(Program.InHost ? "Управление другим компьютером" :
+                              "Компьютер рядом для Windows · версия " + Program.Version, T.Body, T.Text, true);
         ver.Margin = new Thickness(0, 2, 0, 6);
         v.Children.Add(ver);
         TextBlock d = UI.Tx("Показывает экран домашнего компьютера, на котором тоже работает «Компьютер рядом», играет его звук " +
                             "и передаёт туда мышь и клавиатуру. Пара к приложению «Компьютер рядом» для Android.", T.Body, T.SubText, false);
         d.TextWrapping = TextWrapping.Wrap; d.TextTrimming = TextTrimming.None; d.LineHeight = 20;
-        v.Children.Add(d);
+        if (!Program.InHost) v.Children.Add(d);
 
         // Обновления — как в приложении для Android: переключатель и ручная проверка.
         StackPanel up = new StackPanel();
@@ -9378,7 +9410,7 @@ sealed class MainView : Grid
         up.Children.Add(aboutTip);
         Border uc = UI.Card(up);
         uc.Margin = new Thickness(0, 18, 0, 0);
-        v.Children.Add(uc);
+        if (!Program.InHost) v.Children.Add(uc);
         DrawUpd();
 
         StackPanel keys = new StackPanel();
@@ -9664,40 +9696,136 @@ sealed class MainView : Grid
     }
 }
 
+// Встроенная панель использует тот же профиль, что и отдельный клиент.
+// Загружается только из ресурса выпуска ПК и только в обычном процессе.
+public static class EmbeddedViewer
+{
+    internal static string Other(string address)
+    {
+        if (string.IsNullOrEmpty(address)) return "";
+        try { return IsSelf(Url.Parse(address).Host) ? "" : address; }
+        catch (IOException) { return ""; }
+    }
+
+    internal static bool IsSelf(string host)
+    {
+        if (string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(host, Environment.MachineName, StringComparison.OrdinalIgnoreCase)) return true;
+        IPAddress ip;
+        if (!IPAddress.TryParse(host, out ip)) return false;
+        if (IPAddress.IsLoopback(ip)) return true;
+        try
+        {
+            foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
+                if (ni.OperationalStatus == OperationalStatus.Up)
+                    foreach (UnicastIPAddressInformation a in ni.GetIPProperties().UnicastAddresses)
+                        if (a.Address.Equals(ip)) return true;
+        }
+        catch (NetworkInformationException) { }
+        return false;
+    }
+
+    static Mutex one;
+    public static FrameworkElement Create(Window owner, Action back, Action show, Action<bool> watching)
+    {
+        using (var id = System.Security.Principal.WindowsIdentity.GetCurrent())
+            if (id.IsSystem) throw new InvalidOperationException("Требуется профиль пользователя Windows");
+        if (one != null) throw new InvalidOperationException("Панель уже открыта");
+        bool first;
+        one = new Mutex(true, Program.OneName, out first);
+        if (!first)
+        {
+            one.Dispose(); one = null;
+            using (var ev = EventWaitHandle.OpenExisting(Program.OneName + "-show")) ev.Set();
+            return null;
+        }
+        try
+        {
+            Program.InHost = true;
+#if RYADOM_STEND
+            Program.NoteDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "test-profile");
+#endif
+            T.Init();
+            var panel = new ViewerContent(owner, new Store(Store.DefaultDir()), back, watching);
+            Program.ListenShow(Application.Current, delegate
+            {
+                if (!panel.FocusViewer()) show();
+            });
+            owner.Closed += delegate { Diag.Flush(); one.Dispose(); };
+            return panel;
+        }
+        catch { one.Dispose(); one = null; throw; }
+    }
+}
+
 sealed class MainWin : Window
 {
+    readonly ViewerContent panel;
+    public MainWin(Store s)
+    {
+        UI.Setup(this, Program.InHost ? "Компьютер рядом · Другой компьютер" : "Компьютер рядом", 640, 720);
+        MinWidth = 480; MinHeight = 480;
+        panel = new ViewerContent(this, s, null, null);
+        Content = panel;
+    }
+    public void Note(string s, bool err) { panel.Note(s, err); }
+}
+
+sealed class ViewerContent : Grid
+{
+    readonly Window owner;
+    readonly Action<bool> watching;
     readonly Store store;
     readonly MainView view;
     readonly Discovery disc = new Discovery();
     readonly DispatcherTimer stale = new DispatcherTimer();
 
-    public MainWin(Store s)
+    public ViewerContent(Window window, Store s, Action back, Action<bool> onWatching)
     {
+        owner = window;
+        Focusable = true;
+        watching = onWatching;
         store = s;
-        UI.Setup(this, "Компьютер рядом", 640, 720);
-        MinWidth = 480; MinHeight = 480;
         view = new MainView(s);
+        if (back != null) { view.ReturnHome = back; view.Render(); }
         view.ConnectTo = OpenView;
-        view.RetryApply = TryApply;
-        Content = view;
-        disc.FoundOne += delegate(Found f) { Dispatcher.BeginInvoke(new Action(delegate { view.AddFound(f); })); };
+        if (!Program.InHost) view.RetryApply = TryApply;
+        Children.Add(view);
+        disc.FoundOne += delegate(Found f) { Dispatcher.BeginInvoke(new Action(delegate { if (IsVisible) view.AddFound(f); })); };
         disc.Tokens = s.Tokens;
-        Loaded += delegate
+        IsVisibleChanged += delegate
         {
+            if (!IsVisible) { disc.Stop(); stale.Stop(); return; }
+            view.DropStale(7000);
+            stale.Start();
             try { disc.Start(); }
             catch (Exception e) { Diag.Log("поиск: не запустился — " + e.Message + " (компьютер найдётся только по адресу)"); }
         };
-        Closed += delegate { disc.Stop(); stale.Stop(); };
+        owner.Closed += delegate { disc.Stop(); stale.Stop(); };
         stale.Interval = TimeSpan.FromSeconds(3);
         stale.Tick += delegate { view.DropStale(7000); };
-        stale.Start();
-        KeyDown += delegate(object o, KeyEventArgs e) { if (e.Key == Key.Escape) view.Back(); };
+        owner.KeyDown += delegate(object o, KeyEventArgs e)
+        {
+            if (!IsVisible || e.Key != Key.Escape) return;
+            if (view.PageOpen) view.Back();
+            else if (back != null) back();
+            e.Handled = true;
+        };
+        if (Program.InHost) return;
         Action<int> ready = delegate(int c) { Dispatcher.BeginInvoke(new Action(TryApply)); };
         Upd.Ready += ready;
-        Closed += delegate { Upd.Ready -= ready; };
+        owner.Closed += delegate { Upd.Ready -= ready; };
     }
 
     public void Note(string s, bool err) { view.ShowNote(s, err); }
+
+    public bool FocusViewer()
+    {
+        if (curView == null) return false;
+        if (curView.WindowState == WindowState.Minimized) curView.WindowState = WindowState.Normal;
+        curView.Activate();
+        return true;
+    }
 
     void OpenView(Pc p, List<Url> order, string name)
     {
@@ -9718,8 +9846,8 @@ sealed class MainWin : Window
         {
             viewOpen = false;
             curView = null;
-            Show();
-            Activate();
+            if (watching != null) watching(false);
+            else { owner.Show(); owner.Activate(); }
             if (w.AuthFailed)
             {
                 // Пропуск истёк (из интернета код вводится заново раз в 30 дней) или
@@ -9736,7 +9864,8 @@ sealed class MainWin : Window
             TryApply();
         };
         w.Show();
-        Hide();
+        if (watching != null) watching(true);
+        else owner.Hide();
     }
 
     bool viewOpen, applying;
@@ -9746,6 +9875,7 @@ sealed class MainWin : Window
     /// перезапуск оборвал бы картинку. Сначала надпись, через секунду — подмена.
     void TryApply()
     {
+        if (Program.InHost) return;
         int code = Upd.ReadyCode;
         if (viewOpen || applying || code <= Program.Version) return;
         applying = true;
@@ -11264,7 +11394,7 @@ sealed class ViewWin : Window, ISessionListener
             {
                 // При каждом подключении — не новее ли программа на компьютере.
                 // Фоном и один раз: картинке это не мешает.
-                if (!everUp && store.UpdAuto && ses != null) Upd.Auto(ses.Url, pc.Token, store.UpdSkip, store);
+                if (!Program.InHost && !everUp && store.UpdAuto && ses != null) Upd.Auto(ses.Url, pc.Token, store.UpdSkip, store);
                 everUp = true;
                 downSince = -1;
                 // И после каждого подключения: компьютер мог перезапуститься и забыть
@@ -12601,7 +12731,8 @@ static class Program
 {
     // Номер версии живёт только здесь: СОБРАТЬ.bat берёт его отсюда для
     // ryadom-pc.json, а по json программа на ноутбуке узнаёт, что пора обновиться.
-    public const int Version = 34;
+    public const int Version = 35;
+    internal static bool InHost;
 
     /// Куда класть записку о подмене (Upd) и журнал окна просмотра. null — к настройкам.
     public static string NoteDir;
@@ -12734,6 +12865,10 @@ static class Program
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
     static int Start(string[] args)
     {
+        InHost = args.Length == 1 && args[0] == "--from-pc";
+        if (InHost)
+            using (var id = System.Security.Principal.WindowsIdentity.GetCurrent())
+                if (id.IsSystem) return 1;
         string selftest = null, addr = null, pinFile = null, shot = null, updTest = null, afterUpd = null, repExe = null, test = null;
         string view = null, tokFile = null, render = null, rect = null;
         bool viewStats = false;
@@ -12799,6 +12934,7 @@ static class Program
             // Первая копия запущена от администратора — её замок обычной не открыть.
             // Не падаем молча: пишем и работаем без замка, как версии до 27.
             Diag.Log("вторая копия: замок одной копии не открылся (" + e.GetType().Name + ") — работаю без него");
+            if (InHost) return 1;
             one = null; first = true;
         }
         if (!first)
@@ -12820,10 +12956,9 @@ static class Program
         Store st = new Store(Store.DefaultDir());
         // После подмены (или просто после прошлой неудачи) — убрать .new и .old
         // и один раз показать, чем кончилось.
-        Upd.Cleanup(false);
-        Upd.Floor();   // запомнить свой номер: ниже него обновление больше не встанет
-        bool noteErr;
-        string note = Upd.TakeNote(st, out noteErr);
+        if (!InHost) { Upd.Cleanup(false); Upd.Floor(); }
+        bool noteErr = false;
+        string note = InHost ? null : Upd.TakeNote(st, out noteErr);
         MainWin w = new MainWin(st);
         if (note != null) w.Note(note, noteErr);
         ListenShow(app);
@@ -12832,11 +12967,15 @@ static class Program
         return 0;
     }
 
-    const string OneName = @"Local\RyadomLaptop";
+#if RYADOM_STEND
+    internal static readonly string OneName = @"Local\RyadomLaptop-Test-" + Process.GetCurrentProcess().Id;
+#else
+    internal const string OneName = @"Local\RyadomLaptop";
+#endif
 
     /// Вторая копия просит показаться: вывести вперёд то окно, что сейчас на
     /// экране, — просмотр, если он открыт, иначе список.
-    static void ListenShow(Application app)
+    internal static void ListenShow(Application app, Action showPanel = null)
     {
         EventWaitHandle ev;
         try { ev = new EventWaitHandle(false, EventResetMode.AutoReset, OneName + "-show"); }
@@ -12846,6 +12985,7 @@ static class Program
             while (ev.WaitOne())
                 app.Dispatcher.BeginInvoke(new Action(delegate
                 {
+                    if (showPanel != null) { showPanel(); return; }
                     Window top = null;
                     foreach (Window x in app.Windows)
                         if (x.IsVisible && (x is ViewWin || top == null)) top = x;
