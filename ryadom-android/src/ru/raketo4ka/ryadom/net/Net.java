@@ -258,8 +258,10 @@ public final class Net {
         }
         // SO_TIMEOUT не ограничивает запись, работу хранилища и сборку TLS-записи по частям.
         // На весь обмен даём один срок. Только этот поток может передать сокет дальше в HTTP.
+        final java.util.concurrent.atomic.AtomicBoolean verified = new java.util.concurrent.atomic.AtomicBoolean();
         FutureTask<Void> check = new FutureTask<>(() -> {
             verifyServer(ss, u, pin, deadline);
+            verified.set(true);
             VpsProof.send(ss, u.key, deadline);
             return null;
         });
@@ -271,12 +273,13 @@ public final class Net {
             ss.setSoTimeout(timeoutMs);
             ready = true;
             return ss;
-        } catch (TimeoutException e) {
-            throw new SocketTimeoutException("Время проверки приложения истекло");
+        } catch (TimeoutException | SocketTimeoutException e) {
+            throw relayTimeout(verified.get());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IOException("Проверка приложения прервана");
         } catch (ExecutionException e) {
+            if (e.getCause() instanceof SocketTimeoutException) throw relayTimeout(verified.get());
             if (e.getCause() instanceof IOException) throw (IOException) e.getCause();
             throw new IOException("Не удалось проверить соединение с компьютером");
         } finally {
@@ -288,6 +291,12 @@ public final class Net {
                 try { ss.close(); } catch (IOException | RuntimeException ignored) { }
             }
         }
+    }
+
+    static SocketTimeoutException relayTimeout(boolean verified) {
+        return new SocketTimeoutException(verified
+                ? "Ключ ПК проверен, но проверка приложения не завершилась"
+                : "Соединение с портом VPS есть, защищённый ответ ПК не получен");
     }
 
     private static void verifyServer(SSLSocket ss, Url u, KeyPin pin, long deadline) throws IOException {

@@ -339,7 +339,7 @@ static class Core
 {
     public static string Root, ProgDir, TxtDir, CfgFile, StFile, WfFile, Adb, Scr;
     public static Dictionary<string, string> S = new Dictionary<string, string>();
-    public static readonly string[] Order = { "MODE","APP","APPNAME","RES","BITRATE","CODEC","FPS","SOUND","MOUSE","AWAKE","SCREENOFF","ONTOP","FULLSCR","TOUCHES","CTRLCOPY","CONN","BACKDROP","SND","SNDQ","MICBOTH","PADLOCAL","PADSPEED","PADSCROLL","PADFINE","PADDZ","VDD","CODECV","BTNHIDE" };
+    public static readonly string[] Order = { "MODE","APP","APPNAME","RES","BITRATE","CODEC","FPS","SOUND","MOUSE","KEYBOARD","AWAKE","SCREENOFF","ONTOP","FULLSCR","TOUCHES","CONN","BACKDROP","SND","SNDQ","MICBOTH","PADLOCAL","PADSPEED","PADSCROLL","PADFINE","PADDZ","VDD","CODECV","BTNHIDE" };
 
     public static void Init()
     {
@@ -381,6 +381,7 @@ static class Core
         if (Shot || Test) return;
         PhoneCast.Vdd.Cleanup();
         PhoneCast.Home.Start();
+        PhoneCast.Bot.PowerStart();
         PhoneCast.Bot.Start();
         if (PhoneCast.Gate.Broken.Length > 0) PhoneCast.Bot.KeyBroken(PhoneCast.Gate.Broken);
     }
@@ -476,7 +477,7 @@ static class Core
         S["MODE"]="SCREEN"; S["APP"]=""; S["APPNAME"]=""; S["RES"]="NATIVE"; S["BITRATE"]="32M";
         S["CODEC"]="h264"; S["FPS"]="120"; S["SOUND"]="ON"; S["MOUSE"]="NORMAL"; S["AWAKE"]="ON";
         S["SCREENOFF"]="OFF"; S["ONTOP"]="OFF"; S["FULLSCR"]="OFF"; S["TOUCHES"]="OFF";
-        S["CTRLCOPY"]="ON"; S["CONN"]="USB"; S["BACKDROP"]="GLOWGLASS"; S["BTNHIDE"]="ON";
+        S["KEYBOARD"]="AUTO"; S["CONN"]="USB"; S["BACKDROP"]="GLOWGLASS"; S["BTNHIDE"]="ON";
     }
 
     public static void Load()
@@ -536,13 +537,16 @@ static class Core
         }
         if (S["RES"] != "NATIVE") q += " --max-size=" + S["RES"];
         if (S["SOUND"] == "OFF") q += " --no-audio";
-        if (S["MOUSE"] == "HID") q += " --mouse=uhid --keyboard=uhid";
+        if (S["MOUSE"] == "HID") q += " --mouse=uhid";
+        // Раскладки физической клавиатуры выбирает Android. Левый Ctrl нужен
+        // приложениям и смене языка, поэтому команды окна оставляем на левом Alt.
+        q += S["KEYBOARD"] == "SDK" ? " --keyboard=sdk" : " --keyboard=uhid";
+        q += " --shortcut-mod=lalt";
         if (S["AWAKE"] == "ON") q += " --stay-awake";
         if (S["SCREENOFF"] == "ON") q += " --turn-screen-off";
         if (S["ONTOP"] == "ON") q += " --always-on-top";
         if (S["FULLSCR"] == "ON") q += " --fullscreen";
         if (S["TOUCHES"] == "ON") q += " --show-touches";
-        if (S["CTRLCOPY"] == "ON") q += " --shortcut-mod=lctrl,lalt";
         if (S["MODE"] == "NEWDISP")
         {
             q += " --new-display=1600x900/240";
@@ -750,8 +754,18 @@ static class Core
     }
     public static volatile Mirror LastMirror;
 
+    // Проверяем только выбранный телефон и только при запуске. Не меняем
+    // сохранённый режим или ключ перезапуска окна, если старый Android без UHID.
+    internal static string PhoneKeyboard(string flags, string sel, Func<string, string> probe)
+    {
+        if (!flags.Contains(" --keyboard=uhid")) return flags;
+        string result = probe(sel + " shell \"if [ -r /dev/uhid ] && [ -w /dev/uhid ]; then echo uhid; else echo sdk; fi\"");
+        return result.Trim() == "sdk" ? flags.Replace(" --keyboard=uhid", " --keyboard=sdk") : flags;
+    }
+
     public static Process LaunchScrcpy(string flags, string sel, string requested)
     {
+        flags = PhoneKeyboard(flags, sel, delegate(string args) { return Run(Adb, args, 1200); });
         ProcessStartInfo psi = new ProcessStartInfo(Scr, flags + " " + sel);
         psi.UseShellExecute = false; psi.CreateNoWindow = true; psi.WorkingDirectory = ProgDir;
         Process p = PhoneCast.Kids.Start(psi);
@@ -971,7 +985,7 @@ class PhoneFrame : Window
         {
             Layout();
         };
-        Activated += delegate { if (kid != IntPtr.Zero) SetFocus(kid); caption.Opacity = 1; };
+        Activated += delegate { FocusPhone(); caption.Opacity = 1; };
         Deactivated += delegate { caption.Opacity = 0.55; };
         Closing += delegate { Release(); };
         Closed += delegate
@@ -1065,6 +1079,12 @@ class PhoneFrame : Window
         }));
     }
 
+    void FocusPhone()
+    {
+        if (IsActive && !closing && !panelOpen && kid != IntPtr.Zero && IsWindow(kid))
+            SetFocus(kid);
+    }
+
     void Adopt(IntPtr h)
     {
         if (!alive) return;
@@ -1096,8 +1116,7 @@ class PhoneFrame : Window
         SetWindowLong(kid, GWL_EXSTYLE, ex & ~(WS_EX_TOPMOST | WS_EX_APPWINDOW));
         if (SetParent(kid, me) == IntPtr.Zero) PhoneCast.Jr.Line("окно телефона: не удалось взять окно scrcpy внутрь");
         Layout();
-        SetFocus(kid);
-        Activate();
+        FocusPhone();
 
         // scrcpy сам меняет размер своего окна, когда телефон поворачивают, —
         // ловим это и раскладываем заново под новые пропорции.
@@ -1708,6 +1727,7 @@ class PhoneFrame : Window
         grew = 0;
         Layout();
         PaintTools();
+        FocusPhone();
         movedAt = Environment.TickCount;
     }
 
@@ -3878,12 +3898,10 @@ class SettingsWindow : Window
         c3.Children.Add(SwRow("SOUND", "Звук с телефона", "Идёт в колонки компьютера, на телефоне тихо", true));
         c3.Children.Add(SegRow("MOUSE", "Мышь", "Если нажатия не доходят до телефона — выбери «Физическая»",
             new string[] { "NORMAL", "HID" }, new string[] { "Обычная", "Физическая" }, false));
-        UIElement copyRow = SwRow("CTRLCOPY", "Копировать по Ctrl+C",
-            "Выделенное на телефоне попадёт в буфер компьютера. Иначе — Alt+C", false);
-        // После ряда вариантов — тот же отступ 14, что перед ним: шаг 6 рассчитан
-        // на строки с переключателями подряд, а здесь строка липла к «Мыши».
-        ((FrameworkElement)copyRow).Margin = new Thickness(0, 14, 0, 0);
-        c3.Children.Add(copyRow);
+        c3.Children.Add(SegRow("KEYBOARD", "Клавиатура компьютера",
+            "Нажми на поле в окне телефона и печатай. В режиме «Авто» левый Alt + K открывает настройку раскладок Android. " +
+            "Меняй язык через Ctrl + пробел. Если клавиши не работают, выбери «Совместимость».",
+            new string[] { "AUTO", "SDK" }, new string[] { "Авто", "Совместимость" }, false));
         sp.Children.Add(Group("Звук и управление", c3));
 
         // ---- Окно и телефон ----
@@ -4110,7 +4128,7 @@ class SettingsWindow : Window
         // В режиме камеры эти настройки в команду вообще не попадают
         // (BuildFlags уходит по другой ветке) — гасим их, а не оставляем живыми.
         bool cam = Core.S["MODE"].StartsWith("CAM", StringComparison.Ordinal);
-        string[] dead = { "RES", "MOUSE", "AWAKE", "SCREENOFF", "TOUCHES", "CTRLCOPY" };
+        string[] dead = { "RES", "MOUSE", "KEYBOARD", "AWAKE", "SCREENOFF", "TOUCHES" };
         foreach (string k in dead)
         {
             if (segs.ContainsKey(k)) segs[k].Enable(!cam);
@@ -6491,7 +6509,10 @@ class BotWindow : Window
     TextBox tokenBox;
     TextBlock state, pinTx, chatTx, keyErr, note, pairHead;
     StackPanel keyNew, keyDone, pairNew, pairDone;
-    Btn cancel, done;
+    Btn cancel, done, change, forget, localBtn, remoteBtn;
+    TextBlock kds, pds, hostInfo;
+    FrameworkElement hostLink, recoverLink;
+    StackPanel hosting;
     DispatcherTimer tmr;
     bool changing;
     int tick;
@@ -6622,11 +6643,11 @@ class BotWindow : Window
         kd.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         StackPanel kdl = new StackPanel();
         kdl.Children.Add(UI.Tx("Ключ бота сохранён", T.Body, T.Text, true));
-        TextBlock kds = UI.Tx("Хранится только на этом компьютере", T.Cap, T.SubText, false);
+        kds = UI.Tx("Хранится только на этом компьютере", T.Cap, T.SubText, false);
         kds.Margin = new Thickness(0, 3, 0, 0);
         kdl.Children.Add(kds);
         Grid.SetColumn(kdl, 0); kd.Children.Add(kdl);
-        Btn change = new Btn("Сменить бота", false);
+        change = new Btn("Сменить бота", false);
         change.VerticalAlignment = VerticalAlignment.Center;
         change.Clicked += delegate { changing = true; Refresh(); tokenBox.Focus(); };
         Grid.SetColumn(change, 1); kd.Children.Add(change);
@@ -6651,20 +6672,80 @@ class BotWindow : Window
         StackPanel pdl = new StackPanel();
         chatTx = UI.Tx("", T.Body, T.Text, true);
         pdl.Children.Add(chatTx);
-        TextBlock pds = UI.Tx("Бот отвечает только ему. Чтобы привязать другой — отвяжи этот " +
+        pds = UI.Tx("Бот отвечает только ему. Чтобы привязать другой — отвяжи этот " +
                               "и пришли код с нового", T.Cap, T.SubText, false);
         pds.TextWrapping = TextWrapping.Wrap;
         pds.Margin = new Thickness(0, 3, 16, 0);
         pdl.Children.Add(pds);
         Grid.SetColumn(pdl, 0); pd.Children.Add(pdl);
-        Btn forget = new Btn("Отвязать чат", false);
+        forget = new Btn("Отвязать чат", false);
         forget.VerticalAlignment = VerticalAlignment.Center;
         forget.Clicked += delegate { PhoneCast.Bot.Unpair(); Refresh(); };
         Grid.SetColumn(forget, 1); pd.Children.Add(forget);
         pairDone.Children.Add(pd);
         steps.Children.Add(pairDone);
 
+
+        hosting = new StackPanel { Margin = new Thickness(0, 14, 0, 0) };
+        hosting.Children.Add(UI.Tx("Где работает бот", T.Body, T.Text, true));
+        StackPanel places = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 7, 0, 5) };
+        localBtn = new Btn("На этом ПК", true);
+        remoteBtn = new Btn("На своём VPS", false) { Margin = new Thickness(8, 0, 0, 0) };
+        localBtn.Clicked += delegate { PickHost(false); };
+        remoteBtn.Clicked += delegate { PickHost(true); };
+        places.Children.Add(localBtn); places.Children.Add(remoteBtn);
+        hosting.Children.Add(places);
+        hostInfo = UI.Tx("", T.Cap, T.SubText, false);
+        hostInfo.TextWrapping = TextWrapping.Wrap;
+        hosting.Children.Add(hostInfo);
+        {
+            hostLink = UI.Link("Настроить или обновить VPS\u00A0›", T.Cap, delegate
+            {
+                if (!(Owner is MasterWindow) && !PhoneCast.Bot.Moving) MasterWindow.Open(this);
+            });
+            hosting.Children.Add(hostLink);
+        }
+        recoverLink = UI.Link("Потерял доступ к VPS\u00A0›", T.Cap, delegate
+        {
+            if (PhoneCast.Bot.Moving || !PhoneCast.Bot.Remote || Core.Shot) return;
+            var panel = new StackPanel { Margin = new Thickness(18) };
+            var modal = new Window { Title = "Возврат бота на ПК", Owner = this, Width = 470,
+                ResizeMode = ResizeMode.NoResize, SizeToContent = SizeToContent.Height,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner, Background = T.Bg, Content = panel };
+            var hint = UI.Tx("Если сервер окончательно недоступен, отзови старый ключ у @BotFather. Вставь новый ключ того же бота. Старые данные на VPS удалить отсюда не получится.", T.Body, T.Text, false);
+            hint.TextWrapping = TextWrapping.Wrap;
+            panel.Children.Add(hint);
+            var box = new PasswordBox { Margin = new Thickness(0, 12, 0, 12), Padding = new Thickness(6) };
+            panel.Children.Add(box);
+            var confirm = new Btn("Проверить ключ и вернуть на ПК", true);
+            confirm.Clicked += delegate
+            {
+                PhoneCast.Bot.RecoverHost(box.Password.Trim());
+                box.Clear();
+                modal.Close();
+            };
+            panel.Children.Add(confirm);
+            modal.ShowDialog();
+            Refresh();
+        });
+        hosting.Children.Add(recoverLink);
+        pairDone.Children.Add(new Border { Child = hosting });
         sp.Children.Add(steps);
+        CheckBox stay = new CheckBox { Content = "Не давать ПК засыпать при открытом доступе и питании от сети",
+            IsChecked = PhoneCast.Bot.Awake, Margin = new Thickness(0, 15, 0, 0), Foreground = T.Text, FontSize = T.Cap };
+        stay.Click += delegate
+        {
+            if (!Core.Shot && !PhoneCast.Bot.SetAwake(stay.IsChecked == true))
+            { stay.IsChecked = PhoneCast.Bot.Awake; MessageBox.Show(this, "Не удалось сохранить настройку сна."); }
+        };
+        sp.Children.Add(stay);
+        TextBlock sleepHint = UI.Tx("Ручной сон и закрытие крышки остаются под управлением Windows.", T.Cap, T.SubText, false);
+        sleepHint.TextWrapping = TextWrapping.Wrap;
+        sp.Children.Add(sleepHint);
+        sp.Children.Add(UI.Link("Диагностика компьютера\u00A0›", T.Body, delegate {
+            MessageBox.Show(this, PhoneCast.Bot.Diagnose(), "Диагностика", MessageBoxButton.OK, MessageBoxImage.Information);
+        }));
+
 
         note = UI.Tx("", T.Cap, T.SubText, false);
         note.TextWrapping = TextWrapping.Wrap;
@@ -6689,8 +6770,48 @@ class BotWindow : Window
         KeyDown += delegate(object s, KeyEventArgs e) { if (e.Key == Key.Escape) Close(); };
     }
 
+
+    void PickHost(bool remote)
+    {
+        if (Core.Shot || PhoneCast.Bot.Remote == remote || PhoneCast.Bot.Moving) return;
+        var v = PhoneCast.Vps.SavedBotHost();
+        if (v == null)
+        {
+            if (Owner is MasterWindow) MessageBox.Show(this, "Сначала заверши настройку VPS.");
+            else MasterWindow.Open(this);
+            return;
+        }
+        string desc = remote ? "Передать ключ этого бота и номер личного чата на " + v.ServerName +
+            "?\n\nВладелец VPS сможет использовать ключ бота. Выбирай только свой доверенный сервер. Копия ключа останется на ПК для управления и возврата.\n\nСервер будет получать состояние ПК и сообщать об обрывах. Доступ к экрану и действия с ПК останутся под контролем приложения."
+            : "Вернуть бота на этот ПК и удалить его ключ и историю связи с " + v.ServerName + "? Когда программа закрыта, бот не отвечает.";
+        if (MessageBox.Show(this, desc, "Размещение бота", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) == MessageBoxResult.Yes)
+            PhoneCast.Bot.SwitchHost(remote, v.ServerPin);
+        Refresh();
+    }
+
+
     void Refresh()
     {
+
+        bool remote = PhoneCast.Bot.Remote, busy = PhoneCast.Bot.Moving;
+        change.SetEnabled(!remote && !busy);
+        forget.SetEnabled(!remote && !busy);
+        kds.Text = remote ? "Ключ на ПК и на выбранном VPS" : "Ключ хранится на этом компьютере";
+        pds.Text = remote ? "Для смены бота или чата сначала верни его на ПК." : "Бот отвечает только этому чату.";
+        localBtn.SetPrimary(!remote);
+        remoteBtn.SetPrimary(remote);
+        localBtn.SetText(remote ? "На этом ПК" : "✓ На этом ПК");
+        remoteBtn.SetText(remote ? "✓ На своём VPS" : "На своём VPS");
+        localBtn.SetEnabled(!busy);
+        remoteBtn.SetEnabled(!busy);
+        recoverLink.Visibility = remote && !busy ? Visibility.Visible : Visibility.Collapsed;
+        hostInfo.Text = (remote ? "VPS сообщает об обрывах, даже если ПК выключен. Управление открывается в том же чате на 90 секунд."
+            : "Бот отвечает, пока программа на ПК запущена. Для уведомлений об отключении выбери VPS.") +
+            (PhoneCast.Bot.HostNote.Length > 0 ? "\n" + PhoneCast.Bot.HostNote : "");
+        if (hostLink != null) hostLink.Visibility = Owner is MasterWindow || remote || busy ? Visibility.Collapsed : Visibility.Visible;
+        note.Visibility = remote ? Visibility.Collapsed : Visibility.Visible;
+
+
         bool has = PhoneCast.Bot.HasToken, paired = PhoneCast.Bot.Paired;
         keyNew.Visibility = (!has || changing) ? Visibility.Visible : Visibility.Collapsed;
         keyDone.Visibility = (has && !changing) ? Visibility.Visible : Visibility.Collapsed;
@@ -9354,6 +9475,13 @@ partial class MasterWindow : Window
         probeBtn.HorizontalAlignment = HorizontalAlignment.Left;
         probeBtn.Margin = new Thickness(0, 14, 0, 0);
         v.Children.Add(probeBtn);
+#if !RYADOM_PRACTICE
+        if (!shot && !(Owner is BotWindow))
+            v.Children.Add(UI.Link("Телеграм-бот · выбрать ПК или VPS\u00A0›", T.Cap, delegate
+            {
+                if (!Checking && !Busy) new BotWindow { Owner = this }.ShowDialog();
+            }));
+#endif
         againLink = UI.Link("Изменить настройки VPS\u00A0›", T.Body, delegate
         {
             if (Checking || Busy) return;
@@ -14221,6 +14349,7 @@ static class Srv
             try { SetHandleInformation(l.Server.Handle, 1, 0); } catch { }
         }
         lis = l;
+        Bot.accessStamp = Guid.NewGuid().ToString("N");
         Run = true;
         Grab.Start();
         Thread t = new Thread(Accept);
@@ -14263,6 +14392,7 @@ static class Srv
     public static void Stop()
     {
         Master.Cancel("Доступ к компьютеру закрыт.");
+        Bot.accessStamp = Guid.NewGuid().ToString("N");
         Run = false;
         Ryadom.FindStop();   // доступ закрыт — и в домашней сети нас не видно
         Grab.Stop();
@@ -23831,6 +23961,334 @@ static class Pad
 
 static class Bot
 {
+
+    // У VPS нет командного канала к ПК. Он отвечает на запросы состояния и
+    // передаёт чтение того же чата на ограниченное время непосредственно ПК.
+    static string HostFile { get { return Path.Combine(Core.TxtDir, "bot-host.txt"); } }
+    static string AwakeFile { get { return Path.Combine(Core.TxtDir, "awake.on"); } }
+    internal static volatile bool Remote, Moving, Awake, Held;
+    internal static volatile string HostNote = "";
+    static string ownerId = "", pinned = "";
+    static volatile bool undo;
+    static int changingHost, leaseEnd, controlReader;
+    static bool Granted { get { return Remote && unchecked(leaseEnd - Tk.Now) > 0 && leaseEnd != 0; } }
+    static volatile int lastReply, lastOnline;
+    static readonly AutoResetEvent pulse = new AutoResetEvent(false);
+
+    [DllImport("kernel32.dll")] static extern uint SetThreadExecutionState(uint flags);
+    internal static bool KeepAwake(bool wanted, bool access, bool plugged)
+    { return wanted && access && plugged; }
+
+    internal static void PowerStart()
+    {
+        Awake = File.Exists(AwakeFile);
+        try
+        {
+            Microsoft.Win32.SystemEvents.PowerModeChanged += delegate(object sender, Microsoft.Win32.PowerModeChangedEventArgs e)
+            {
+                if (e.Mode == Microsoft.Win32.PowerModes.Resume)
+                {
+                    pulse.Set();
+                    Vps.Active.Resume();
+                    lock (pollLk) if (poll != null) try { poll.Abort(); } catch { }
+                }
+            };
+        }
+        catch { }
+        Thread worker = new Thread(delegate()
+        {
+            for (;;)
+            {
+                try
+                {
+                    bool want = KeepAwake(Awake, Srv.Run, System.Windows.Forms.SystemInformation.PowerStatus.PowerLineStatus ==
+                                          System.Windows.Forms.PowerLineStatus.Online);
+                    if (Held != want && SetThreadExecutionState(want ? 0x80000001U : 0x80000000U) != 0) Held = want;
+                }
+                catch { }
+                Thread.Sleep(3000);
+            }
+        });
+        worker.IsBackground = true;
+        worker.Start();
+    }
+    internal static bool SetAwake(bool want)
+    {
+        try
+        {
+            if (want) File.WriteAllText(AwakeFile, "1"); else File.Delete(AwakeFile);
+            Awake = want;
+            return true;
+        }
+        catch { return false; }
+    }
+
+    static void ReadHost()
+    {
+        if (!File.Exists(HostFile)) return;
+        Remote = true;
+        string[] h = File.ReadAllLines(HostFile);
+        if (h.Length != 3 || h[0].Length != 32 || h[1].Length != 43) return;
+        ownerId = h[0]; pinned = h[1]; undo = h[2] != "active";
+    }
+    static void SaveHost(bool pending)
+    {
+        string f = HostFile;
+        File.WriteAllLines(f + ".tmp", new string[] { ownerId, pinned, pending ? "undo" : "active" });
+        if (File.Exists(f)) File.Replace(f + ".tmp", f, null); else File.Move(f + ".tmp", f);
+        undo = pending;
+    }
+    static void LocalAgain()
+    {
+        File.Delete(HostFile);
+        Remote = undo = false;
+        accessStamp = Guid.NewGuid().ToString("N");
+        pinned = ownerId = "";
+        leaseEnd = 0;
+    }
+
+    static string AskHost(Stream s, object payload)
+    {
+        var js = new System.Web.Script.Serialization.JavaScriptSerializer();
+        byte[] b = Encoding.ASCII.GetBytes(Convert.ToBase64String(Encoding.UTF8.GetBytes(js.Serialize(payload))) + "\n");
+        s.Write(b, 0, b.Length);
+        s.Flush();
+        string response = Vps.Line(s, 80);
+        if (response == null) throw new EndOfStreamException();
+        return response;
+    }
+    static Stream HostStream(Vps v)
+    {
+        Stream s = v.BotLink();
+        if (s == null) throw new IOException();
+        try
+        {
+            s.ReadTimeout = 30000;
+            if (Vps.Line(s, 32) != "BOT 1") throw new IOException();
+            return s;
+        }
+        catch { s.Dispose(); throw; }
+    }
+    static void OffsetFrom(string value)
+    {
+        long n;
+        if (!long.TryParse(value, out n) || n < 0 || n > 2147483648L) throw new IOException();
+        if (n > offset) offset = n;
+    }
+    internal static void SwitchHost(bool toServer, string confirmedPin)
+    {
+        if (Core.Shot || !Paired || !HasToken || toServer == Remote ||
+            Interlocked.CompareExchange(ref changingHost, 1, 0) != 0) return;
+        Moving = true;
+        HostNote = "Проверяю связь…";
+        ThreadPool.QueueUserWorkItem(delegate
+        {
+            bool stopped = false;
+            try
+            {
+                Vps v = Vps.SavedBotHost();
+                if (v == null || v.ServerPin != confirmedPin || (!toServer && pinned != confirmedPin))
+                { HostNote = "Нет сохранённого VPS с этим ключом. Проверь настройки сервера."; return; }
+                if (!toServer && !undo)
+                {
+                    try { Api("getMe", "", 7000); }
+                    catch { HostNote = "ПК не смог связаться с Telegram. Оставил бота на VPS."; return; }
+                }
+                using (Stream s = HostStream(v))
+                {
+                    Stop();
+                    stopped = true;
+                    if (toServer)
+                    {
+                        accessStamp = Guid.NewGuid().ToString("N");
+                        pinned = confirmedPin; ownerId = Guid.NewGuid().ToString("N");
+                        // При потере ответа или аварии не начинаем конкурирующий опрос.
+                        SaveHost(true);
+                        Remote = true;
+                        string result = AskHost(s, new { op = "enable", owner = ownerId, key = token, chat = chat, offset = offset });
+                        if (result == "ACTIVE")
+                        {
+                            SaveHost(false);
+                            HostNote = "Бот на VPS. В чате открой /menu.";
+                        }
+                        else
+                        {
+                            LocalAgain();
+                            HostNote = result == "OCCUPIED" ? "У VPS уже есть другой бот. Этот остался на ПК."
+                                : "VPS не подтвердил связь с Telegram и чатом. Бот остался на ПК.";
+                        }
+                    }
+                    else
+                    {
+                        SaveHost(true);
+                        string result = AskHost(s, new { op = "off", owner = ownerId });
+                        if (!result.StartsWith("OFF ", StringComparison.Ordinal)) throw new IOException();
+                        OffsetFrom(result.Substring(4));
+                        LocalAgain();
+                        HostNote = "Ключ удалён с VPS. Бот работает на этом ПК.";
+                    }
+                }
+            }
+            catch
+            {
+                HostNote = undo && Remote ? "Проверяю отключение на VPS. Верну бота на ПК после ответа сервера."
+                    : "Связь не подтверждена. Проверь VPS и при необходимости обнови его в мастере.";
+            }
+            finally
+            {
+                if (stopped) Start();
+                Moving = false;
+                Interlocked.Exchange(ref changingHost, 0);
+            }
+        });
+    }
+
+    internal static void RecoverHost(string replacement)
+    {
+        if (!Remote || Moving || Core.Shot) return;
+        string id = token.Split(':')[0];
+        if (replacement == token || !replacement.StartsWith(id + ":", StringComparison.Ordinal) ||
+            !System.Text.RegularExpressions.Regex.IsMatch(replacement, @"^[0-9]{4,16}:[a-zA-Z0-9_-]{20,100}$"))
+        { HostNote = "Нужен новый ключ того же бота."; return; }
+        if (Interlocked.CompareExchange(ref changingHost, 1, 0) != 0) return;
+        Moving = true;
+        HostNote = "Проверяю новый ключ…";
+        ThreadPool.QueueUserWorkItem(delegate
+        {
+            bool stopped = false;
+            try
+            {
+                var js = new System.Web.Script.Serialization.JavaScriptSerializer();
+                var reply = js.DeserializeObject(Api("getMe", "", 7000, replacement)) as Dictionary<string, object>;
+                if (Str(Sub(reply, "result"), "id") != id || !Remote) throw new IOException();
+                // Старый ключ должен быть отозван. Потерю сети не принимаем за отзыв.
+                bool revoked = false;
+                try { Api("getMe", "", 7000); }
+                catch (WebException e)
+                {
+                    using (var r = e.Response as HttpWebResponse)
+                        revoked = r != null && (int)r.StatusCode == 401;
+                }
+                if (!revoked) { HostNote = "Сначала отзови старый ключ у @BotFather."; return; }
+                Stop(); stopped = true;
+                string f = File_ + ".tmp";
+                File.WriteAllText(f, replacement + "\r\n" + chat + "\r\n" + ChatName + "\r\n", new UTF8Encoding(false));
+                File.Replace(f, File_, null);
+                token = replacement;
+                LocalAgain();
+                accessStamp = Guid.NewGuid().ToString("N");
+                HostNote = "Новый ключ проверен. Бот на ПК. История на прежнем VPS не удалена.";
+            }
+            catch { HostNote = "Не удалось проверить ключ или сохранить настройки. Повтори проверку."; }
+            finally
+            {
+                if (stopped) Start();
+                Moving = false;
+                Interlocked.Exchange(ref changingHost, 0);
+            }
+        });
+    }
+
+    static void WatchLoop(int my)
+    {
+        string session = Guid.NewGuid().ToString("N");
+        while (gen == my && run && Remote)
+        {
+            try
+            {
+                Vps v = Vps.SavedBotHost();
+                if (v == null || pinned != v.ServerPin || ownerId.Length == 0)
+                { State = "не совпадает сохранённый VPS. Проверь настройки."; pulse.WaitOne(10000); continue; }
+                using (Stream s = HostStream(v))
+                {
+                    s.ReadTimeout = 10000;
+                    while (gen == my && Remote)
+                    {
+                        if (undo)
+                        {
+                            string result = AskHost(s, new { op = "off", owner = ownerId });
+                            if (gen != my) return;
+                            if (!result.StartsWith("OFF ", StringComparison.Ordinal)) throw new IOException();
+                            OffsetFrom(result.Substring(4));
+                            LocalAgain();
+                            HostNote = "Отключение на VPS подтверждено. Бот снова на ПК.";
+                            return;
+                        }
+                        int sentAt = Tk.Now;
+                        string reply = AskHost(s, new { op = "pulse", owner = ownerId, session = session,
+                            offset = offset, released = !Granted && Interlocked.CompareExchange(ref controlReader, 0, 0) == 0,
+                            access = Srv.Run, video = VideoSeen, link = Vps.Ok, awake = Held });
+                        if (gen != my) return;
+                        if (reply.StartsWith("CONTROL ", StringComparison.Ordinal))
+                        {
+                            if (Interlocked.CompareExchange(ref controlReader, 0, 0) == 0)
+                                OffsetFrom(reply.Substring(8));
+                            leaseEnd = unchecked(sentAt + 14000);
+                            if (Interlocked.CompareExchange(ref controlReader, 1, 0) == 0)
+                                ThreadPool.QueueUserWorkItem(delegate
+                                {
+                                    try { if (my == gen && Granted) Loop(my); }
+                                    finally { Interlocked.Exchange(ref controlReader, 0); }
+                                });
+                        }
+                        else
+                        {
+                            if (Granted) EndLease();
+                            if (reply == "MISSING")
+                            {
+                                LocalAgain();
+                                HostNote = "Сервер подтвердил отсутствие бота. Возобновил работу на ПК.";
+                                return;
+                            }
+                            if (reply != "OK" && reply != "DELAY") throw new IOException();
+                        }
+                        State = reply == "DELAY" ? "у VPS нет ответа от Telegram. Повторю автоматически." :
+                            "на связи · VPS" + (Granted ? " · управление на ПК" : "");
+                        lastOnline = Tk.Now;
+                        pulse.WaitOne(5000);
+                    }
+                }
+            }
+            catch
+            {
+                if (my != gen) return;
+                EndLease();
+                State = "нет связи ПК с ботом на VPS. Восстанавливаю…";
+                pulse.WaitOne(4000);
+            }
+        }
+    }
+    static void EndLease()
+    {
+        leaseEnd = 0;
+        lock (pollLk) if (poll != null) try { poll.Abort(); } catch { }
+    }
+
+    static bool VideoSeen { get { return Srv.Run && Grab.Clients + Enc.Clients > 0 && Grab.SentFps > 0; } }
+    internal static string Diagnose()
+    {
+        StringBuilder b = new StringBuilder();
+        b.AppendLine("Диагностика · ПК " + Upd.Version);
+        b.AppendLine("Доступ " + (Srv.Run ? "открыт · порт " + Srv.Port : "закрыт"));
+        if (!HasToken) b.AppendLine("Бот не настроен. Ключ не добавлен.");
+        else b.AppendLine("Бот " + (Remote ? "на VPS" : "на ПК") + (lastOnline == 0 ? " · жду ответа" : " · ответ " + ((uint)(Tk.Now - lastOnline) / 1000) + " с назад"));
+        if (HasToken && lastReply > 0) b.AppendLine("Последняя отправка в Telegram заняла " + lastReply + " мс.");
+        if (Vps.On && Srv.Run)
+        {
+            b.AppendLine("Канал ПК — VPS " + (Vps.Ok ? "на связи" +
+                (Vps.Active.RttMs >= 0 ? " · " + Vps.Active.RttMs + " мс" : "") : "недоступен. Проверяю повторно."));
+            b.AppendLine(Vps.Active.Verified ? "Проверка через клиентский порт прошла." : "Вход через VPS ещё не подтверждён. Запусти проверку в мастере VPS.");
+        }
+        if (Home.Url.Length > 0 && Srv.Run) b.AppendLine("Постоянный адрес · " + Home.Say());
+        if (!Vps.On && Home.Url.Length == 0 && Srv.Run) b.AppendLine("Внешний маршрут не настроен. Дома подключайся по Wi-Fi.");
+        b.AppendLine(VideoSeen ? "Видео · " + (Enc.Clients > 0 ? Enc.CodecName : "JPEG") + " · " + Grab.SentFps + " кадров/с"
+            : "Видео · нет свежих данных о кадрах");
+        b.AppendLine(Inp.Dry ? "Ввод в стенде отключён." : Inp.DrivenRemotely ? "Недавно получен ввод." : "Ввод сейчас не проверен.");
+        b.Append(Held ? "Автосон при питании от сети приостановлен." : "Сон по настройкам Windows.");
+        return b.ToString();
+    }
+
+
     public static volatile string State = "выключен";
     // Команды, которым нужно окно программы. Ставится при запуске.
     public static Action<string> Ui;
@@ -23924,6 +24382,7 @@ static class Bot
             if (l.Length > 0) token = l[0].Trim();
             if (l.Length > 1) chat = l[1].Trim();
             if (l.Length > 2) ChatName = l[2].Trim();
+            ReadHost();
         }
         catch { }
     }
@@ -23936,6 +24395,10 @@ static class Bot
 
     public static void SetToken(string t)
     {
+        if (Remote || Moving) return;
+        lastOnline = lastReply = 0;
+        HostNote = "";
+        accessStamp = Guid.NewGuid().ToString("N");
         Stop();
         token = (t ?? "").Trim();
         // Новый бот — новая привязка: старый чат к нему отношения не имеет.
@@ -23951,6 +24414,8 @@ static class Bot
 
     public static void Unpair()
     {
+        if (Remote || Moving) return;
+        accessStamp = Guid.NewGuid().ToString("N");
         chat = ""; ChatName = ""; replyError = ""; answeredStart = false; Save();
         if (State.StartsWith("на связи", StringComparison.Ordinal)) State = Waiting;
         Jr.Line("бот: чат отвязан в окне программы");
@@ -23970,7 +24435,11 @@ static class Bot
         State = "подключаюсь…";
         int my;
         lock (pollLk) my = ++gen;
-        th = new Thread(delegate() { Loop(my); });
+        th = new Thread(delegate()
+        {
+            if (Remote) WatchLoop(my);
+            if (gen == my && run && !Remote) Loop(my);
+        });
         th.IsBackground = true;
         th.Start();
     }
@@ -23989,7 +24458,7 @@ static class Bot
     public static void Stop()
     {
         HttpWebRequest r;
-        lock (pollLk) { gen++; r = poll; poll = null; }
+        lock (pollLk) { gen++; leaseEnd = 0; r = poll; poll = null; }
         run = false; th = null;
         if (r != null) try { r.Abort(); } catch { }
         State = "выключен";
@@ -24003,12 +24472,13 @@ static class Bot
             "https://api.telegram.org/bot" + token + "/getUpdates?" + query);
         Svc.Internet(r);
         r.Method = "GET";
-        r.Timeout = connected ? 45000 : 12000;
+        r.AllowAutoRedirect = false;
+        r.Timeout = Remote ? 6500 : connected ? 45000 : 12000;
         r.ReadWriteTimeout = r.Timeout;
         r.KeepAlive = true;
         lock (pollLk)
         {
-            if (gen != my) return null;
+            if (gen != my || (Remote && !Granted)) return null;
             poll = r;
         }
         try
@@ -24033,12 +24503,14 @@ static class Bot
 
     // ---- разговор с Телеграмом ----
 
-    static string Api(string method, string query, int timeoutMs)
+    static string Api(string method, string query, int timeoutMs, string key = null)
     {
         HttpWebRequest r = (HttpWebRequest)WebRequest.Create(
-            "https://api.telegram.org/bot" + token + "/" + method + (query.Length > 0 ? "?" + query : ""));
+            "https://api.telegram.org/bot" + (key ?? token) + "/" + method + (query.Length > 0 ? "?" + query : ""));
         Svc.Internet(r);
         r.Method = "GET";
+        r.ServicePoint.ConnectionLimit = Math.Max(8, r.ServicePoint.ConnectionLimit);
+        r.AllowAutoRedirect = false;
         r.Timeout = timeoutMs;
         r.ReadWriteTimeout = timeoutMs;
         r.KeepAlive = true;
@@ -24089,12 +24561,15 @@ static class Bot
     // собралось само сообщение) или Телеграм отверг его — 400 (неверный
     // запрос) и 403 (чат недоступен боту). Обрыв, прокси, 429, 5xx — не final.
     static string Send(string text, string markup, out bool final)
+    { return SendTo(chat, token, text, markup, out final); }
+
+    static string SendTo(string dest, string key, string text, string markup, out bool final)
     {
         final = false;
         try
         {
-            Api("sendMessage", "chat_id=" + Esc(chat) + "&disable_web_page_preview=true&text=" + Esc(text) +
-                (markup != null ? "&reply_markup=" + Esc(markup) : ""), 15000);
+            Api("sendMessage", "chat_id=" + Esc(dest) + "&disable_web_page_preview=true&text=" + Esc(text) +
+                (markup != null ? "&reply_markup=" + Esc(markup) : ""), 15000, key);
             return "";
         }
         catch (Exception ex)
@@ -24109,7 +24584,7 @@ static class Bot
                 return "Телеграм ответил " + code;
             }
             final = we == null;
-            return ex.GetType().Name + ": " + Jr.OneLine(ex.Message);
+            return ex.GetType().Name;
         }
     }
 
@@ -24349,13 +24824,41 @@ static class Bot
         SayMarkup(b.ToString(), k.Append("]}").ToString());
     }
 
+    static int pendingAcks, pendingReplies;
+    static void Ack(string id)
+    {
+        if (Interlocked.Increment(ref pendingAcks) > 6) { Interlocked.Decrement(ref pendingAcks); return; }
+        string key = token;
+        ThreadPool.QueueUserWorkItem(delegate
+        {
+            try { Api("answerCallbackQuery", "callback_query_id=" + Esc(id), 3500, key); }
+            catch (WebException ex) { if (ex.Response != null) ex.Response.Close(); }
+            catch { }
+            finally { Interlocked.Decrement(ref pendingAcks); }
+        });
+    }
+
     static void Say(string text, bool keys)
     {
         if (chat.Length == 0 || token.Length == 0) return;
         int my = gen;
-        string e = Send(text, keys ? Keyboard() : null);
-        if (my == gen) replyError = e.Length == 0 ? "" : "не удалось отправить ответ. Проверь связь и отправь /start своему боту ещё раз.";
-        if (e.Length > 0) Jr.Rare("бот:ответ", "бот: ответ в чат не ушёл (" + e + ")");
+        string dest = chat, key = token, markup = keys ? Keyboard() : null;
+        if (Interlocked.Increment(ref pendingReplies) > 12) { Interlocked.Decrement(ref pendingReplies); return; }
+        ThreadPool.QueueUserWorkItem(delegate
+        {
+          try
+          {
+            if (gen != my || chat != dest) return;
+            int started = Tk.Now;
+            bool final;
+            string e = SendTo(dest, key, text, markup, out final);
+            if (gen != my || chat != dest) return;
+            lastReply = Math.Max(1, Tk.Now - started);
+            replyError = e.Length == 0 ? "" : "не удалось отправить ответ. Проверь связь и отправь /start своему боту ещё раз.";
+            if (e.Length > 0) Jr.Rare("бот:ответ", "бот: ответ в чат не ушёл (" + e + ")");
+          }
+          finally { Interlocked.Decrement(ref pendingReplies); }
+        });
     }
 
     // Кнопки под сообщением. Подписи меняются по состоянию, чтобы не гадать,
@@ -24371,7 +24874,8 @@ static class Bot
                "[{\"text\":\"Адреса\",\"callback_data\":\"addr\"}," +
                 "{\"text\":\"Приложения\",\"callback_data\":\"app\"}]," +
                "[{\"text\":\"Состояние\",\"callback_data\":\"stat\"}," +
-                "{\"text\":\"" + show + "\",\"callback_data\":\"show\"}]," +
+                "{\"text\":\"" + show + "\",\"callback_data\":\"" + AccessKey(show == "Открыть доступ") + "\"}]," +
+               "[{\"text\":\"Диагностика\",\"callback_data\":\"diag\"}]," +
                // Кто вошёл и «Выгнать» — только с аутентификатором: до него
                // пропуск у всех общий, и выгнать одного нельзя.
                (Gate.PerDev ? "[{\"text\":\"Устройства\",\"callback_data\":\"devs\"}]," : "") +
@@ -24502,9 +25006,19 @@ static class Bot
 
     // ---- действия ----
 
-    static string DoShow()
+    internal static volatile string accessStamp = Guid.NewGuid().ToString("N");
+    internal static string AccessKey(bool open)
+    { return "access:" + (open ? "open:" : "close:") + accessStamp + ":" + Tk.Now; }
+
+    internal static string Access(string data)
     {
-        if (Srv.Run) { Srv.Stop(); return "Доступ закрыт."; }
+        string[] p = data.Split(':');
+        int at;
+        if (p.Length != 4 || p[0] != "access" || (p[1] != "close" && p[1] != "open") ||
+            p[2] != accessStamp || !int.TryParse(p[3], out at) || (uint)(Tk.Now - at) > 300000)
+            return "Кнопка устарела. Доступ не изменился. Используй новое меню.";
+        if (p[1] == "close") { if (Srv.Run) Srv.Stop(); return "Доступ закрыт."; }
+        if (Srv.Run) return "Доступ уже открыт.";
         try { Srv.MakePin(Core.TxtDir); Srv.Start(); }
         catch { return "Не вышло: порт " + Srv.Port + " занят другой программой."; }
         return "Доступ открыт.\n\n" + Addresses();
@@ -24723,14 +25237,15 @@ static class Bot
     {
         Dictionary<string, object> d;
         bool connected = false;
-        while (run && gen == my)
+        bool sentMenu = false;
+        while (run && gen == my && (!Remote || Granted))
         {
             try
             {
-                string js = Poll(my, connected, (connected ? "timeout=25" : "timeout=0") + "&offset=" + offset +
+                string js = Poll(my, connected, (connected ? (Remote ? "timeout=3" : "timeout=25") : "timeout=0") + "&offset=" + offset +
                                  "&allowed_updates=%5B%22message%22%2C%22callback_query%22%5D");
                 // Пока ждали ответа, бота сменили или выключили — ответ не наш.
-                if (js == null || gen != my) return;
+                if (js == null || gen != my || (Remote && !Granted)) return;
                 object o = new System.Web.Script.Serialization.JavaScriptSerializer().DeserializeObject(js);
                 d = o as Dictionary<string, object>;
                 if (d == null || !d.ContainsKey("ok") || !object.Equals(d["ok"], true) || !d.ContainsKey("result"))
@@ -24739,6 +25254,8 @@ static class Bot
                 if (ups == null) throw new InvalidDataException();
                 if (gen != my) return;
                 connected = true;
+                lastOnline = Tk.Now;
+                if (Remote && !sentMenu) { sentMenu = true; Say("Управление на ПК · 90 секунд. Выбери действие."); }
                 State = Paired ? "на связи · чат: " + (ChatName.Length > 0 ? ChatName : "привязан") : Waiting;
                 Note("на связи");
                 foreach (object u in ups)
@@ -24746,21 +25263,24 @@ static class Bot
                     if (gen != my) return;
                     Dictionary<string, object> up = u as Dictionary<string, object>;
                     if (up == null) continue;
-                    if (up.ContainsKey("update_id")) offset = Convert.ToInt64(up["update_id"]) + 1;
+                    if (!up.ContainsKey("update_id") || (Remote && !Granted)) continue;
+                    long number = Convert.ToInt64(up["update_id"]);
+                    if (number < offset) continue;
+                    offset = number + 1;
                     try { Handle(up); }
                     catch (Exception ex) { Jr.CrashRare("бот: разбор сообщения из чата", ex); }
                 }
             }
             catch (Exception ex)
             {
-                if (gen != my) return;     // оборвал Stop — это не сбой связи
+                if (gen != my || (Remote && !Granted)) return;     // оборвал Stop — это не сбой связи
                 connected = false;
                 WebException we = ex as WebException;
                 HttpWebResponse hr = we != null ? we.Response as HttpWebResponse : null;
                 int code = hr != null ? (int)hr.StatusCode : 0;
                 if (hr != null) hr.Close();
                 State = code == 0 && we != null ? ConnectionError(we.Status) : PollError(code);
-                if (code == 401 || code == 404) { Note("Телеграм не принял ключ (" + code + "), опрос остановлен"); run = false; return; }
+                if (code == 401 || code == 404) { Note("Телеграм не принял ключ (" + code + "), опрос остановлен"); if (!Remote) run = false; return; }
                 // 409 — этого же бота опрашивает кто-то ещё: другая копия
                 // программы или другой компьютер с тем же ключом.
                 if (code == 409)
@@ -24768,6 +25288,7 @@ static class Bot
                     Note("Телеграм ответил 409: бот уже занят");
                 }
                 else Note("нет связи с Телеграмом (" + (code > 0 ? "ответ " + code : we != null ? we.Status.ToString() : ex.GetType().Name) + ")");
+                if (Remote && !Granted) return;
                 Thread.Sleep(code == 429 ? 60000 : 3000);
             }
         }
@@ -24794,13 +25315,15 @@ static class Bot
             Dictionary<string, object> m = Sub(cb, "message");
             string from = Str(Sub(m, "chat"), "id");
             string data = Str(cb, "data");
-            try { Api("answerCallbackQuery", "callback_query_id=" + Esc(Str(cb, "id")), 10000); }
-            catch { }
-            if (from != chat || chat.Length == 0) return;
+            if (from != chat || chat.Length == 0 || Str(Sub(m, "chat"), "type") != "private" ||
+                Str(Sub(cb, "from"), "id") != chat) return;
+            Ack(Str(cb, "id"));
             if (data == "addr") Say(Addresses());
             else if (data == "app") DoApp();
             else if (data == "stat") Say(Status());
-            else if (data == "show") Say(DoShow());
+            else if (data == "diag") Say(Diagnose());
+            else if (data == "show" || data.StartsWith("access:", StringComparison.Ordinal))
+                Say(Access(data));
             else if (data == "net") Say(NetSay());
             else if (data == "win_show") { if (Ui != null) Ui("win_show"); Say("Окно открыто на компьютере."); }
             else if (data == "win_hide") { if (Ui != null) Ui("win_hide"); Say("Окно спрятано к часам. Всё продолжает работать."); }
@@ -24874,7 +25397,8 @@ static class Bot
             return;
         }
 
-        if (cid != chat) return;   // чужим не отвечаем вовсе
+        if (cid != chat || Str(Sub(msg, "chat"), "type") != "private" || Str(Sub(msg, "from"), "id") != chat) return;
+        if (text == "/diag") { Say(Diagnose()); return; }
 
         if (text == "/start" || text == "/menu") { Say("Что делаем?\n\n" + Status()); return; }
         if (text == "/addr" || text.ToLowerInvariant() == "адреса") { Say(Addresses()); return; }
@@ -25638,6 +26162,48 @@ sealed class Vps
     static volatile Vps active = new Vps();
     static Vps trial;
     bool resumePrevious;
+
+    internal string ServerPin { get { return pinSrv; } }
+    internal string ServerName { get { return host + ":" + port; } }
+    internal static Vps SavedBotHost()
+    {
+        Vps v = new Vps();
+        return v.Load(Path.Combine(Core.TxtDir, "vps.txt")).Length == 0 ? v : null;
+    }
+    internal Stream BotLink()
+    {
+        Socket so; string why;
+        Stream s = Open(gen, "BOT", out so, out why);
+        if (s == null) return null;
+        return new OwnedStream(s, so);
+    }
+    // NetworkStream в Open не владеет сокетом, освобождаем оба и при ошибке чтения.
+    sealed class OwnedStream : Stream
+    {
+        readonly Stream inner; readonly Socket socket;
+        internal OwnedStream(Stream s, Socket k) { inner = s; socket = k; }
+        public override int Read(byte[] b, int o, int n) { return inner.Read(b, o, n); }
+        public override void Write(byte[] b, int o, int n) { inner.Write(b, o, n); }
+        public override void Flush() { inner.Flush(); }
+        public override bool CanRead { get { return true; } }
+        public override bool CanWrite { get { return true; } }
+        public override bool CanSeek { get { return false; } }
+        public override int ReadTimeout { get { return inner.ReadTimeout; } set { inner.ReadTimeout = value; } }
+        public override long Length { get { throw new NotSupportedException(); } }
+        public override long Position { get { throw new NotSupportedException(); } set { throw new NotSupportedException(); } }
+        public override void SetLength(long n) { throw new NotSupportedException(); }
+        public override long Seek(long n, SeekOrigin o) { throw new NotSupportedException(); }
+        protected override void Dispose(bool disposing) { if (disposing) Shut(inner, socket); base.Dispose(disposing); }
+    }
+    internal void Resume()
+    {
+        Socket s;
+        lock (lk) s = ctlSo;
+        if (s != null) try { s.Close(); } catch { }
+        wake.Set();
+    }
+
+
     static bool netHooked;
     public static Vps Active { get { return active; } }
     Vps() { }
@@ -26391,7 +26957,7 @@ sealed class Vps
     }
 
     /// Строка до \n (без \r\n) не длиннее max; null — соединение закрылось.
-    static string Line(System.IO.Stream s, int max)
+    internal static string Line(System.IO.Stream s, int max)
     {
         StringBuilder b = new StringBuilder();
         while (true)
@@ -26836,7 +27402,7 @@ static class Master
         b.Append("owner=").Append(id).Append("\nrequested=").Append(requested)
             .Append("\napproved_fw=").Append(firewall).Append("\napproved_present=").Append(present)
             .Append("\napproved_packages=").Append(packages).Append('\n');
-        if (requested != "check" && present == "no")
+        if (requested != "check" && (present == "no" || present == "upgrade"))
         {
             byte[] data = Payload("relay.py");
             if (data == null) throw new IOException("Отсутствует служба VPS. Обнови программу.");
@@ -26924,18 +27490,19 @@ static class Master
         int port;
         if (!int.TryParse(number, out port) || number != port.ToString() ||
             (port != 7443 && port != 9443 && port != 10443 && port != 17443 && port != 27443) ||
-            !((present == "yes" || present == "stopped") ? fw == "keep" : present == "no" && (fw == "ufw" || fw == "manual")))
+            !((present == "yes" || present == "stopped" || present == "upgrade") ? fw == "keep" : present == "no" && (fw == "ufw" || fw == "manual")))
         { Fail(0, "VPS вернул неполный результат проверки. Настройка остановлена.", ""); return; }
-        bool restart = present == "stopped", recover = present == "yes" || restart;
+        bool upgrade = present == "upgrade", restart = present == "stopped", recover = present == "yes" || restart || upgrade;
         Step(0, "ok", host + " · TCP " + port);
-        string plan = restart ? "Служба этого ПК остановлена. Мастер запустит её на прежнем порту. Файлы и правила сети останутся прежними."
+        string plan = upgrade ? "Мастер обновит программу на VPS для поддержки бота. Связь через VPS кратко прервётся. Адрес, ключи и правила сети сохранятся. Перенос бота включается отдельно."
+            : restart ? "Служба этого ПК остановлена. Мастер запустит её на прежнем порту. Файлы и правила сети останутся прежними."
             : recover ? "На этом сервере уже есть служба для твоего ПК. Повторная установка не нужна."
             : "Программа установит отдельную службу с автозапуском. Сайты и настройки SSH останутся как есть.";
         if (fw == "ufw") plan += "\n\nВ UFW откроется TCP " + port + " для всех сетей IPv4. Для входа на ПК по-прежнему нужна авторизация.";
         if (fw == "manual") plan += "\n\nБрандмауэр не изменится. Если хостер блокирует подключения, разреши входящий TCP " + port + " в его панели.";
         if (mayOpen) plan += "\n\nНа этом ПК включится удалённый доступ.";
         if (Vps.On) plan += "\n\nПосле проверки текущий маршрут через VPS будет заменён.";
-        if (!Confirm(1, host + " · TCP " + port, plan, restart ? "Запустить службу" : recover ? "Подключить ПК" : "Установить", installed)) return;
+        if (!Confirm(1, host + " · TCP " + port, plan, upgrade ? "Обновить VPS" : restart ? "Запустить службу" : recover ? "Подключить ПК" : "Установить", installed)) return;
         Step(1, "run", recover ? "Проверяю текущую службу…" : "Повторно проверяю порт и передаю файлы…");
         r = Ssh(user, host, cmd, WizardScript(id, number, fw, present), pass, pass != null, 120000, delegate(string line)
         {
@@ -27085,6 +27652,8 @@ static class Master
         string text = "# Труба через свой сервер — записал мастер «Свой сервер». secret= — пароль трубы, никому не показывать.\r\n" +
                       "host=" + host + "\r\nport=" + pcPort + "\r\npin=" + pin + "\r\nsecret=" + sec + "\r\n" +
                       "client_port=" + clientPort + "\r\nbrowser=0\r\n";
+        if ((Bot.Remote || Bot.Moving) && text != old)
+            return "Перед сменой сервера верни телеграм-бота на ПК.";
         string portHelp = pcPort == clientPort
             ? " Проверь входящий TCP " + pcPort + " в брандмауэре VPS и панели хостера. Затем повтори проверку с этого ПК."
             : " Проверь правила для TCP 443 и 8443 в панели VPS.";
@@ -28314,7 +28883,7 @@ static class UserSetup
     static readonly string[] Settings = {
         "config.txt", "state.txt", "wifi.txt", "wifi-device.txt", "wifi-links.txt",
         "castenc.txt", "pin.txt", "totp.txt", "parol.txt", "devices.txt", "home.txt",
-        "pokaz.txt", "bot.txt", "auto-update.off", Upd.LocalFile, "vps.txt", "vps-apps.txt", @"vps\pc.pfx"
+        "pokaz.txt", "bot.txt", "bot-host.txt", "awake.on", "auto-update.off", Upd.LocalFile, "vps.txt", "vps-apps.txt", @"vps\pc.pfx"
     };
 
     public static void NoLinks(string path)
@@ -30031,7 +30600,7 @@ static class Upd
 
     // Номер этой версии. Поднимать при каждой выкладке: tools\podpisat.ps1 берёт
     // его отсюда и номер не больше прошлого подписанного не подписывает.
-    public const int Version = 43;
+    public const int Version = 46;
 
     static bool Verify(byte[] data, byte[] sg, string pub)
     {

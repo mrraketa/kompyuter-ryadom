@@ -601,6 +601,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
             else if (downAt == 0) downAt = System.currentTimeMillis();
             if (up) {
                 everUp = true;
+                if (!training) store.connected(token);
                 ui.removeCallbacks(lostLater);
                 // Связь есть, а декодер картинку не собирает — об этом и говорим (Т-4).
                 if (decMsg != null) showPlaque(decMsg, true);
@@ -1684,7 +1685,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
                     try {
                         Map<String, Object> st = Api.stat(u, token);
                         lastStat = st;
-                        readdr(st);
+                        readdr(u, st);
                         atHome = Json.num(st, "athome", 0) == 1;
                         maxFps = (int) Math.max(30, Json.num(st, "maxfps", 60));
                         homeKnown = true;
@@ -3252,6 +3253,8 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
             if (!everUp && connectAt > 0 && now - connectAt > 10000 && plaque.getVisibility() == View.VISIBLE) {
                 String m = training
                         ? "Учебный VPS не отвечает. Проверь Wi-Fi и окно «Проверка VPS» на ПК. Пробую снова…"
+                        : session != null && !session.url().key.isEmpty()
+                        ? "Нет ответа от «" + pcName + "» через VPS. Повторяю подключение…"
                         : "Компьютер «" + pcName + "» не отвечает. Проверь, что программа на нём открыта. Пробую снова…";
                 // Каждую секунду заново не ставим — иначе стиралась бы строка причины под плашкой.
                 if (!m.equals(plaqueMain)) showPlaque(m, true);
@@ -3268,8 +3271,8 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
      * Ответ /stat пришёл с пропуском — отсюда, а не из поиска, берутся свежие адреса
      * компьютера (docs/poisk.md). Прежняя программа их не даёт — ничего не меняется.
      */
-    private void readdr(Map<String, Object> st) {
-        Pc p = store.readdr(token, Json.str(st, "lanurl", ""), Json.str(st, "homeurl", ""));
+    private void readdr(Url via, Map<String, Object> st) {
+        Pc p = store.readdr(token, Pc.confirmedLan(via, Json.str(st, "lanurl", "")), Json.str(st, "homeurl", ""));
         if (p == null) return;
         ui.post(() -> {
             lan = p.lan;

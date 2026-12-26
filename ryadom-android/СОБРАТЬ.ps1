@@ -25,7 +25,7 @@ if (!(Test-Path -LiteralPath $QrLicense) -or !(Test-Path -LiteralPath $QrCore) -
     throw 'Проверь ZXing Core 3.5.3 и его лицензию в libs'
 }
 $Keystore   = "$Proekt\keystore.jks"
-$KsPassFile = "$Proekt\..\.keys\android_ks_pass.txt"
+$KsPassFile = "$Proekt\..\.keys\android_ks_pass.dpapi"
 
 # aapt2 и zipalign не открывают пути с русскими буквами («Телефон на экране»), поэтому
 # промежуточная сборка идёт во временной папке с латинским путём, а готовый apk — в out\.
@@ -45,31 +45,16 @@ function Proverka([string]$imya) {
 
 $chasy = [System.Diagnostics.Stopwatch]::StartNew()
 
-# 0. Чистим прошлую сборку
-Shag 'очистка'
-if (Test-Path $Build) { Remove-Item -Recurse -Force $Build }
-New-Item -ItemType Directory -Force "$Build\gen", "$Build\classes", "$Build\dex", $Out | Out-Null
-if (Test-Path $Apk)  { Remove-Item -Force $Apk }
-if (Test-Path $Json) { Remove-Item -Force $Json }
-
-# Пароль keystore — не в этом файле (он в git): из переменной окружения RYADOM_KS_PASS,
-# а нет её — из .keys\android_ks_pass.txt (вне git). В keytool и apksigner он идёт
-# через ту же переменную (env:), а не строкой в команде — так его не видно в списке процессов.
-if (-not $env:RYADOM_KS_PASS) {
-    if (-not (Test-Path -LiteralPath $KsPassFile)) {
-        Write-Host "ОШИБКА: нет пароля keystore — задай RYADOM_KS_PASS или положи его в $KsPassFile" -ForegroundColor Red; exit 1
-    }
-    $env:RYADOM_KS_PASS = [IO.File]::ReadAllText($KsPassFile).Trim()
+# Выпуск должен устанавливаться поверх прежних версий. Никогда не создаём ключ при сборке.
+if (!(Test-Path -LiteralPath $Keystore -PathType Leaf)) {
+    throw 'Нет keystore.jks. Восстанови ключ из резервной копии. Новый ключ для обновлений не подходит.'
 }
-
-# Ключ подписи. Один и тот же на все версии: другим ключом обновление поверх не встанет.
-if (-not (Test-Path $Keystore)) {
-    Shag 'keytool: новый ключ подписи'
-    & "$Jdk\bin\keytool.exe" -genkeypair -keystore $Keystore -storepass:env RYADOM_KS_PASS -keypass:env RYADOM_KS_PASS -alias ryadom `
-        -keyalg RSA -keysize 2048 -validity 20000 -dname "CN=Ryadom, O=raketo4ka"
-    Proverka 'keytool'
+if (!$env:RYADOM_KS_PASS -and !(Test-Path -LiteralPath $KsPassFile -PathType Leaf)) {
+    throw 'Восстанови защищённый пароль Android или задай RYADOM_KS_PASS.'
 }
-
+# Отдельная папка для каждого запуска. Оставляем рабочий APK до успешной проверки.
+$Build = $Build + '-' + [Guid]::NewGuid().ToString('N')
+New-Item -ItemType Directory -Force "$Build\gen", "$Build\classes", "$Build\dex", $Out -ErrorAction Stop | Out-Null
 # 1. Ресурсы: compile -> link (base.apk с манифестом и resources.arsc, плюс R.java)
 Shag 'aapt2 compile'
 Copy-Item -Recurse -Force "$Proekt\res" "$Build\res"
@@ -114,18 +99,30 @@ Shag 'zipalign'
 Proverka 'zipalign'
 
 Shag 'apksigner'
-# apksigner — это .bat, а cmd путает русские буквы в путях: подписываем в латинской папке.
-Copy-Item -Force $Keystore "$Build\keystore.jks"
-& "$Bt\apksigner.bat" sign --ks "$Build\keystore.jks" --ks-key-alias ryadom --ks-pass env:RYADOM_KS_PASS --key-pass env:RYADOM_KS_PASS --out "$Build\ryadom.apk" "$Build\aligned.apk"
-$kod = $LASTEXITCODE
-# Копию ключа из временной папки убираем сразу — и при неудаче тоже.
-Remove-Item -Force "$Build\keystore.jks"
-$global:LASTEXITCODE = $kod
-Proverka 'apksigner'
-& "$Bt\apksigner.bat" verify "$Build\ryadom.apk"
+$signer = "$Bt\lib\apksigner.jar"
+$prev = $env:RYADOM_KS_PASS
+try {
+    if (!$prev) {
+        Add-Type -AssemblyName System.Security -ErrorAction Stop
+        $entropy = [Text.Encoding]::UTF8.GetBytes('ryadom-android-pass')
+        $env:RYADOM_KS_PASS = [Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect(
+            [IO.File]::ReadAllBytes($KsPassFile), $entropy, 'CurrentUser'))
+    }
+    & "$Jdk\bin\java.exe" -jar $signer sign --ks $Keystore --ks-key-alias ryadom --ks-pass env:RYADOM_KS_PASS --key-pass env:RYADOM_KS_PASS --out "$Build\ryadom.apk" "$Build\aligned.apk"
+    if ($LASTEXITCODE -ne 0) { throw 'Ошибка подписи APK' }
+} finally { $env:RYADOM_KS_PASS = $prev }
+$cert = & "$Jdk\bin\java.exe" -jar $signer verify --print-certs "$Build\ryadom.apk"
 Proverka 'apksigner verify'
-Copy-Item -Force "$Build\ryadom.apk" $Apk
-
+$expected = 'e60597ce67533d779513a27459fd37295be5a65f7984c775bd7f4a13ad7849b6'
+if (@($cert -match '^Signer #\d+ certificate SHA-256 digest:').Count -ne 1 -or
+    $cert -notcontains "Signer #1 certificate SHA-256 digest: $expected") {
+    throw 'Сертификат Android отличается от опубликованного. Проверь keystore.jks.'
+}
+Copy-Item -LiteralPath "$Build\ryadom.apk" -Destination $Apk -Force -ErrorAction Stop
+if ((Resolve-Path -LiteralPath $Build).Path -eq $Build -and $Build -match '\\ryadom-build-[a-f0-9]{32}$' -and
+    !((Get-Item -LiteralPath $Build).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    Remove-Item -LiteralPath $Build -Recurse -Force
+}
 # 6. Номер версии для программы на компьютере: по нему приложение узнаёт, что пора обновиться
 Shag 'ryadom.json'
 $man = Get-Content -Raw -Encoding UTF8 "$Proekt\AndroidManifest.xml"

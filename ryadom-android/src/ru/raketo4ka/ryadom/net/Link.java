@@ -228,6 +228,8 @@ public abstract class Link {
         // Ключ ПК не тот, что в QR (адрес своего сервера): текст уже для человека — целиком,
         // не обрезая и не путая с «сертификатом» ниже.
         if (err.startsWith(KeyMismatchException.TEXT)) return KeyMismatchException.TEXT;
+        if (err.contains("Соединение с портом VPS есть")) return "Порт VPS ответил. Проверь связь ПК с VPS в диагностике бота.";
+        if (err.contains("Ключ ПК проверен")) return "ПК ответил, но не завершил проверку приложения.";
         String e = err.toLowerCase(java.util.Locale.ROOT);
         if (e.contains("нужен код")) return "компьютер не принял пропуск";
         if (e.contains("отказал (403)")) return "компьютер отказал (403) — возможно, мешает роутер или прокси";

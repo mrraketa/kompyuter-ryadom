@@ -44,6 +44,8 @@ SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged
 UMask=0077
+StateDirectory=ryadom-relay
+StateDirectoryMode=0700
 
 # Пределы: 512 клиентов × 2 сокета + запасные — нужно больше 1024 дескрипторов.
 LimitNOFILE=4096

@@ -1,0 +1,72 @@
+// Временный экземпляр с подставным Telegram и настоящим каналом ПК — VPS.
+using System;
+using System.Threading;
+using System.IO;
+using System.Diagnostics;
+using PhoneCast;
+
+class BotCheck
+{
+    static void Check(bool condition, string name)
+    {
+        if (!condition) throw new Exception(name);
+        Console.WriteLine("OK " + name);
+    }
+    static void Await(Func<bool> condition, string name)
+    {
+        for (int i=0; i<180 && !condition(); ++i) Thread.Sleep(100);
+        Check(condition(), name);
+    }
+    public static int Main(string[] args)
+    {
+        try
+        {
+            Core.Test = true;
+            Core.Root = Path.GetDirectoryName(typeof(BotCheck).Assembly.Location);
+            Core.TxtDir = Path.Combine(Core.Root,"txt");
+            Inp.Dry = true;
+            Srv.Port = 8796;
+            string empty = Bot.Diagnose();
+            Check(empty.Contains("Бот не настроен") && !empty.Contains("жду ответа"), "no key diagnostics");
+            Bot.Load();
+            Check(Bot.Paired && !Bot.Remote, "initial local");
+            Check(Bot.Access("show").Contains("устарела") && !Srv.Run, "old toggle ignored");
+            string close = Bot.AccessKey(false);
+            Check(Bot.Access(close).Contains("закрыт") && !Srv.Run, "double close");
+            Bot.accessStamp = Guid.NewGuid().ToString("N");
+            Check(Bot.Access(close).Contains("устарела") && !Srv.Run, "stale keyboard");
+            Check(!Bot.KeepAwake(true,true,false) && Bot.KeepAwake(true,true,true) &&
+                !Bot.KeepAwake(true,false,true) && !Bot.KeepAwake(false,true,true), "power");
+            Check(Bot.Diagnose().Contains("закрыт") && Bot.Diagnose().Contains("не проверен") == false &&
+                Bot.Diagnose().Contains("отключён"), "offline diagnostics");
+            Bot.Start();
+            Await(delegate { return Bot.State.StartsWith("на связи"); }, "local poll");
+            Vps v = Vps.SavedBotHost();
+            Bot.SwitchHost(true, "wrong");
+            Await(delegate { return !Bot.Moving; }, "changed host");
+            Check(!Bot.Remote, "confirmed host bound");
+            Bot.SwitchHost(true, v.ServerPin);
+            Await(delegate { return !Bot.Moving; }, "activation completed");
+            if (args[0] == "reject")
+            {
+                Check(!Bot.Remote && !File.Exists(Path.Combine(Core.TxtDir,"bot-host.txt")), "failed activation rolls back");
+                Await(delegate { return Bot.State.StartsWith("на связи"); }, "local after rollback");
+                return 0;
+            }
+            Check(Bot.Remote, "activated");
+            Bot.Unpair();
+            Check(Bot.Paired, "cannot orphan bot");
+            Await(delegate { return Bot.State.Contains("VPS"); }, "heartbeat with access closed");
+            Console.WriteLine("READY");
+            string action = Console.ReadLine();
+            if (action != "off") return 2;
+            Bot.SwitchHost(false, v.ServerPin);
+            Await(delegate { return !Bot.Moving; }, "switch back");
+            Check(!Bot.Remote && !File.Exists(Path.Combine(Core.TxtDir,"bot-host.txt")), "local restored");
+            Await(delegate { return Bot.State.StartsWith("на связи"); }, "local poll restored");
+            return 0;
+        }
+        catch (Exception e) { Console.WriteLine("FAIL " + e.GetType().Name + " " + Bot.HostNote); return 1; }
+        finally { Bot.Stop(); }
+    }
+}

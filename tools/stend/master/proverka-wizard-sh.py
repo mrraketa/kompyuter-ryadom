@@ -67,6 +67,7 @@ systemctl() {
             elif [[ $* = *DropInPaths* ]]; then if [[ $case_name = stoppedmodified ]]; then echo dropin; fi
             else echo 415; fi ;;
       is-active) [[ $case_name != stopped* ]] ;;
+      restart) echo "$*" >> services; [[ $case_name != upgradefail ]] ;;
       start) echo "$*" >> services; [[ $case_name != stoppedfail ]] ;;
       enable) echo "$*" >> services; [ "$case_name" != servicefail ] ;;
       daemon-reload|disable) echo "$*" >> services ;;
@@ -93,7 +94,7 @@ def run(mode="check", case="normal", fw="ufw", present="no", error=None, owner="
         text = body.split("# INSTALL_ONLY\n")[0]
         assert "systemctl enable" not in text and "mkdir " not in text
     else:
-        text = (files if present == "no" else "") + body
+        text = (files if present in ("no", "upgrade") else "") + body
     env = dict(os.environ, MSYS2_ARG_CONV_EXCL="/CN=")
     data = subprocess.run([bash, "--noprofile", "--norc", "-s"], cwd=work, env=env,
                           input=(header + mock + text).encode(), capture_output=True, timeout=20)
@@ -162,3 +163,17 @@ if __name__ == "__main__":
         run("9443", "stoppedfail", fw="keep", present="stopped", error="service")
         assert run("9443", fw="keep", present="yes") == data
         print("OK restart")
+        # Моделируем прежний экземпляр с теми же ключами.
+        oldunit = "\n".join(l for l in unit.splitlines() if not l.startswith("StateDirectory")) + "\n"
+        for file in (work/"files/unit",work/"unit.service"):
+            file.write_bytes(oldunit.encode())
+        (work/"files/relay.py").write_bytes(b"# old")
+        assert run()["RYADOM_PRESENT"] == "upgrade"
+        run("9443", "upgradefail", fw="keep", present="upgrade", error="service")
+        assert (work/"files/relay.py").read_bytes() == b"# old"
+        assert (work/"unit.service").read_bytes() == oldunit.encode()
+        assert run("9443", fw="keep", present="upgrade") == data
+        assert (work/"files/relay.py").read_bytes() == relay
+        assert run()["RYADOM_PRESENT"] == "yes"
+        assert before[1] == (work/"fw-actions").read_bytes()
+        print("OK upgrade and rollback")

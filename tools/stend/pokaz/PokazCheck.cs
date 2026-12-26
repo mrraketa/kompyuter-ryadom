@@ -58,10 +58,70 @@ static class PokazCheck
         return Mdns.Parse(bytes.ToArray(), bytes.Count, Ip, "_adb-tls-pairing", Name);
     }
 
+    static void Keyboard()
+    {
+        Core.Defaults();
+        Core.StFile = Path.Combine(Core.TxtDir, "state.txt");
+        Core.CfgFile = Path.Combine(Core.TxtDir, "config.txt");
+        File.WriteAllText(Core.StFile, "MOUSE=NORMAL\r\nCTRLCOPY=ON\r\n");
+        Core.Load();
+        string usb = Core.MirrorFlags("-d", true);
+        Check(usb.Contains(" --keyboard=uhid") && !usb.Contains(" --mouse="), "physical keyboard with touch mouse by default");
+        Check(usb.Contains(" --shortcut-mod=lalt") && !usb.Contains("lctrl"), "Ctrl stays with Android");
+        string wifi = Core.MirrorFlags("-s " + Ip + ":5555", false);
+        Check(wifi.Contains(" --keyboard=uhid") && wifi.Contains("--video-bit-rate=16M") &&
+              !wifi.Contains("--window-borderless"), "Wi-Fi and native window");
+        string target = "-s " + Ip + ":5555";
+        int queries = 0;
+        string withoutHid = Core.PhoneKeyboard(wifi, target, delegate(string command)
+        {
+            queries++;
+            Check(command.StartsWith(target + " shell ") && command.Contains("/dev/uhid"), "probe only selected phone");
+            return "sdk\r\n";
+        });
+        Check(queries == 1 && withoutHid == wifi.Replace("--keyboard=uhid", "--keyboard=sdk"),
+              "old Android only changes the keyboard");
+        Check(Core.S["KEYBOARD"] == "AUTO" && Core.MirrorFlags(target, false) == wifi, "fallback does not stick");
+        Check(Core.PhoneKeyboard(usb, "-d", delegate(string command)
+        {
+            Check(command.StartsWith("-d shell "), "USB probe uses USB");
+            return "uhid\n";
+        }) == usb, "USB accepts HID");
+        Func<string, string> noProbe = delegate { throw new Exception("unexpected keyboard probe"); };
+        Core.S["MOUSE"] = "HID";
+        Core.S["KEYBOARD"] = "SDK";
+        string sdk = Core.BuildFlags();
+        Check(sdk.Contains(" --mouse=uhid") && sdk.Contains(" --keyboard=sdk") &&
+              !sdk.Contains(" --keyboard=uhid"), "compatibility keyboard independent of mouse");
+        Check(Core.PhoneKeyboard(sdk, target, noProbe) == sdk, "manual compatibility bypasses probe");
+        foreach (string key in Core.Order)
+            if (!Core.S.ContainsKey(key)) Core.S[key] = "";
+        Core.Save();
+        Core.Defaults();
+        Core.Load();
+        Check(Core.BuildFlags() == sdk && Core.S["KEYBOARD"] == "SDK", "manual choice survives restart");
+        Core.S["KEYBOARD"] = "AUTO";
+        Core.S["MODE"] = "NEWDISP";
+        string app = Core.BuildFlags();
+        Check(app.Contains(" --new-display=") && app.Contains(" --keyboard=uhid") &&
+              app.IndexOf("--keyboard=") == app.LastIndexOf("--keyboard="), "separate display, only one keyboard");
+        foreach (string mode in new string[] { "CAMBACK", "CAMFRONT" })
+        {
+            Core.S["MODE"] = mode;
+            string camera = Core.BuildFlags();
+            Check(Core.PhoneKeyboard(camera, target, noProbe) == camera, "camera bypasses probe " + mode);
+            Check(!camera.Contains("--keyboard=") && !camera.Contains("--mouse=") && !camera.Contains("--shortcut-mod="),
+                  "no keyboard for " + mode);
+        }
+        Core.Defaults();
+        Check(Core.S["KEYBOARD"] == "AUTO" && Core.MirrorFlags("-d", true) == usb, "reset restores keyboard");
+    }
+
     static int Main()
     {
         Core.TxtDir = Path.GetFullPath("txt");
         Jr.Dir = Core.TxtDir;
+        Keyboard();
         string pair = Name + " _adb-tls-pairing._tcp " + Ip + ":43210\n";
         Check(Pokaz.PairAddr(pair, Name) == Ip + ":43210", "pair");
         Check(Pokaz.PairAddr(pair, Name + "x") == "", "pair name");

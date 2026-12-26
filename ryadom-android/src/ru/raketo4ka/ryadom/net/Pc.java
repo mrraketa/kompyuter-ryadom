@@ -24,6 +24,7 @@ public final class Pc {
     // Шлём его при новом входе: компьютер обновит ту же запись об этом телефоне.
     public String prev = "";
     public long last;
+    public long lastConnection; // Только подтверждённая связь. last меняется и при неудачной попытке.
     // Этот компьютер хоть раз подтвердил себя подписью при поиске: значит, на нём
     // новая программа, и ответ без подписи от его адреса — уже не он (docs/poisk.md).
     public boolean sig;
@@ -47,6 +48,14 @@ public final class Pc {
             if (u.tls && !u.key.isEmpty()) return new String[] { u.toString() };
         } catch (IOException ignored) { }
         return new String[0];
+    }
+
+    // У ПК с несколькими адаптерами адрес из /stat может быть недоступен
+    // с телефона. Сохраняем путь, по которому сам /stat уже ответил.
+    // Через VPS и HTTPS берём локальный адрес от ПК, как и раньше.
+    public static String confirmedLan(Url via, String reported) {
+        if (reported.isEmpty() || via.tls || !via.privateV4()) return reported;
+        return via.toString();
     }
 
     public Pc() { }
@@ -164,6 +173,7 @@ public final class Pc {
         m.put("token", token);
         m.put("prev", prev);
         m.put("last", (double) last);
+        if (lastConnection > 0) m.put("connected", (double) lastConnection);
         if (sig) m.put("sig", true);
         if (linked) m.put("linked", true);
         if (training) m.put("training", true);
@@ -176,6 +186,7 @@ public final class Pc {
         p.relay = Json.str(m, "relay", "");
         p.prev = Json.str(m, "prev", "");
         p.last = Json.num(m, "last", 0);
+        p.lastConnection = Json.num(m, "connected", 0);
         p.sig = Json.num(m, "sig", 0) != 0;
         p.linked = Json.num(m, "linked", 0) != 0;
         p.training = Boolean.TRUE.equals(m.get("training"));

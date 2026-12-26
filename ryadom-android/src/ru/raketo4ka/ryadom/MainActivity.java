@@ -410,7 +410,7 @@ public final class MainActivity extends Activity {
                 card(x.name.isEmpty() ? addr : x.name, addr, st, Ui.TEXT2, () -> {
                     if (x.token.isEmpty()) enter(Target.of(x), null);
                     else connect(x, null);
-                }, () -> askRemove(x), !x.training && !x.token.isEmpty() && far && wifiNow ? () -> showMine(x, null) : null);
+                }, () -> askRemove(x), !x.training && !x.token.isEmpty() && far && wifiNow ? () -> showMine(x, null) : null, x.training ? 0 : x.lastConnection);
             }
         }
 
@@ -573,6 +573,10 @@ public final class MainActivity extends Activity {
 
     /** show — «Показать мой экран» (docs/pokaz.md); null — кнопки нет. */
     private void card(String name, String addr, String status, int statusColor, Runnable go, Runnable longPress, Runnable show) {
+        card(name, addr, status, statusColor, go, longPress, show, 0);
+    }
+
+    private void card(String name, String addr, String status, int statusColor, Runnable go, Runnable longPress, Runnable show, long connected) {
         FrameLayout c = new FrameLayout(this);
         // Скругление карточки = скругление квадрата значка + отступ (12 + 16): углы вложены
         // друг в друга с ровным просветом, как у Apple и Windows 11. При 18dp просвет в углу
@@ -670,6 +674,10 @@ public final class MainActivity extends Activity {
         // Зазор, чтобы длинное имя, что проходит над кнопкой, не легло на неё вплотную.
         llp.topMargin = Ui.dp(this, 4);
         txt.addView(low, llp);
+        if (connected > 0 && connected <= System.currentTimeMillis()) {
+            String time = new java.text.SimpleDateFormat("dd.MM.yyyy HH:mm", java.util.Locale.getDefault()).format(new java.util.Date(connected));
+            txt.addView(Ui.text(this, "Последнее подключение · " + time, 12, Ui.TEXT2, false));
+        }
         if (show != null) {
             // Под строкой с «Подключиться», на всю ширину колонки: обратное направление —
             // экран телефона на этом компьютере. Тональная: главное действие карточки — «Подключиться».

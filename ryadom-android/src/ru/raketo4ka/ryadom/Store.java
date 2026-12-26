@@ -36,6 +36,16 @@ final class Store {
         return r;
     }
 
+    synchronized void connected(String token) {
+        if (token == null || token.isEmpty()) return;
+        List<Pc> all = pcs();
+        for (Pc p : all) if (token.equals(p.token)) {
+            p.lastConnection = System.currentTimeMillis();
+            savePcs(all);
+            return;
+        }
+    }
+
     synchronized Pc put(Pc n) { return put(n, null); }
 
     /**

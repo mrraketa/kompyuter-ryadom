@@ -34,6 +34,11 @@ if [ -e "$base" ] || [ -L "$base" ] || [ -e "$unit" ] || [ -L "$unit" ]; then
             [ -z "$(systemctl show -p DropInPaths --value "$service")" ] || fail occupied
         present=stopped
     fi
+    if ! grep -Fxq 'StateDirectory=ryadom-link' "$unit"; then
+        cmp -s "$base/unit" "$unit" && [ "$(systemctl show -p FragmentPath --value "$service")" = "$unit" ] &&
+            [ -z "$(systemctl show -p DropInPaths --value "$service")" ] || fail occupied
+        present=upgrade
+    fi
     fw=keep
 else
     load=$(systemctl show -p LoadState --value "$service" || :)
@@ -65,7 +70,7 @@ if (( ${#need[@]} )); then
     if [ "$requested" = check ]; then printf 'RYADOM_PACKAGES=%s\n' "$list"; exit 0; fi
     [ "$requested" = packages ] && [ "${approved_packages:-}" = "$list" ] || fail changed
 elif [ "$requested" = packages ]; then fail changed
-elif [ "$present" = stopped ]; then
+elif [ "$present" = stopped ] || { [ "$present" = upgrade ] && ! systemctl is-active --quiet "$service"; }; then
     inuse=$(ss -H -ltn "sport = :$port") || fail check
     [ -z "$inuse" ] || fail port-taken
 elif [ "$present" = no ]; then
@@ -127,6 +132,43 @@ wait_listener() {
     done
     fail service
 }
+if [ "$present" = upgrade ]; then
+    # Только установленный мастером экземпляр того же ПК, после отдельного подтверждения.
+    declare -F ryadom_files >/dev/null || fail badcopy
+    step files
+    tmpdir=$(mktemp -d "$base/update.XXXXXXXX") || fail files
+    cleanup_update() { rm -f -- "$tmpdir"/{relay.py,old,unit,oldunit}; rmdir -- "$tmpdir" || :; }
+    trap cleanup_update EXIT
+    (base="$tmpdir"; ryadom_files)
+    "$python" -IB "$tmpdir/relay.py" --config "$base/relay.json" --check </dev/null || fail config
+    [ -f "$base/relay.py" ] && [ ! -L "$base/relay.py" ] && [ ! -L "$base/unit" ] || fail occupied
+    cp -p "$base/relay.py" "$tmpdir/old"
+    cp -p "$unit" "$tmpdir/oldunit"
+    cat "$unit" > "$tmpdir/unit"
+    printf '\n[Service]\nStateDirectory=ryadom-link\nStateDirectoryMode=0700\n' >> "$tmpdir/unit"
+    running=0
+    if systemctl is-active --quiet "$service"; then running=1; fi
+    restore_update() {
+        cp -p "$tmpdir/old" "$base/relay.py"
+        cp "$tmpdir/oldunit" "$base/unit"
+        cp -p "$tmpdir/oldunit" "$unit"
+        systemctl daemon-reload || :
+        if [ "$running" = 1 ]; then systemctl restart "$service" || :; else systemctl stop "$service" || :; fi
+        cleanup_update
+    }
+    trap restore_update EXIT
+    trap 'exit 1' HUP INT TERM
+    mv "$tmpdir/relay.py" "$base/relay.py"
+    cp "$tmpdir/unit" "$base/unit"
+    cp "$tmpdir/unit" "$unit"
+    step service
+    systemctl daemon-reload && systemctl restart "$service" </dev/null || fail service
+    wait_listener
+    report
+    trap - EXIT HUP INT TERM
+    cleanup_update
+    exit 0
+fi
 if [ "$present" = stopped ]; then
     step service
     systemctl start "$service" </dev/null || fail service
@@ -187,6 +229,8 @@ ProtectControlGroups=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictSUIDSGID=yes
 UMask=0077
+StateDirectory=ryadom-link
+StateDirectoryMode=0700
 MemoryMax=256M
 TasksMax=64
 LimitNOFILE=4096

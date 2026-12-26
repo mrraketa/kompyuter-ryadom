@@ -21,7 +21,7 @@ import ssl
 import sys
 import time
 
-VERSION = "1.0"
+VERSION = "1.1"
 DEFAULT_CONFIG = "/etc/ryadom-relay/relay.json"
 CHUNK = 32 * 1024          # кусок перекладки; читатель встаёт на паузу при 2×CHUNK в буфере
 TLS_BUF = 64 * 1024        # потолок буферов одного TLS-соединения с ПК
@@ -170,9 +170,275 @@ class Spare:
         self.reader, self.writer, self.watch = reader, writer, None
 
 
+
+# Бот наблюдает только за одним ПК. Команд управления в протоколе нет.
+# Для управления владелец передаёт чтение чата самому ПК на короткое время.
+import base64
+import datetime
+import http.client
+import re
+import tempfile
+
+
+def telegram(key, method, params):
+    # Без прокси из окружения, переходов по ссылкам и записи URL в исключениях.
+    con = http.client.HTTPSConnection("api.telegram.org", timeout=7)
+    try:
+        con.request("POST", "/bot" + key + "/" + method, json.dumps(params).encode(),
+                    {"Content-Type": "application/json"})
+        res = con.getresponse()
+        data = json.loads(res.read(1024 * 1024))
+        if res.status != 200 or not data.get("ok"):
+            raise ValueError("telegram")
+        return data["result"]
+    finally:
+        con.close()
+
+
+class WatchBot:
+    def __init__(self, directory, api=telegram):
+        self.file = os.path.join(directory, "bot.json") if directory else None
+        self.api = api
+        self.lock = asyncio.Lock()
+        self.data = None
+        self.grant = self.until = self.last = 0
+        self.health = {}
+        self.errors = 0
+        self.session = ""
+        self.sent = 0
+        self.next_retry = 0
+        self.polling = asyncio.Lock()
+        if self.file and os.path.isfile(self.file):
+            with open(self.file, encoding="utf-8") as f:
+                self.data = json.load(f)
+            if not isinstance(self.data, dict) or not all(k in self.data for k in ("key","chat","owner","offset","history","lost","notice","seen")):
+                raise ValueError("invalid watch state")
+            # Дать завершиться краткому опросу ПК после перезапуска VPS.
+            self.grant = time.monotonic() + 22
+            self.last = time.monotonic() - min(30, max(0, time.time() - self.data["seen"]))
+
+    def save(self, data):
+        fd, path = tempfile.mkstemp(dir=os.path.dirname(self.file))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(path, self.file)
+        finally:
+            if os.path.exists(path):
+                os.unlink(path)
+        self.sent = time.monotonic()
+
+    @staticmethod
+    def stamp(t):
+        return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%d.%m %H:%M UTC")
+
+    def status(self, history=False):
+        d = self.data
+        rows = ["VPS на связи."]
+        if d["lost"]:
+            rows.append("Нет связи с программой на ПК уже %d с. Последний ответ %s." %
+                        (max(0, int(time.time() - d["seen"])), self.stamp(d["seen"])))
+            rows.append("Возможны сон, остановка программы или обрыв сети. Включить ПК через бота нельзя.")
+        elif self.health:
+            rows.append("ПК на связи. Последний ответ %d с назад." % max(0, int(time.time() - d["seen"])))
+            h = self.health
+            rows.append("Доступ " + ("открыт." if h.get("access") else "закрыт на ПК."))
+            if h.get("access"):
+                rows.append("Канал трансляции до VPS " + ("подключён." if h.get("link") else "не подключён. Проверяю повторно."))
+            rows.append("Видео передаётся." if h.get("video") else "Нет подтверждения передачи видео.")
+            if h.get("awake"):
+                rows.append("Автосон от сети приостановлен.")
+        else:
+            rows.append("Жду свежего ответа ПК.")
+        if history:
+            rows.append("Последние перерывы связи с ПК")
+            rows.extend("%s · %d с" % (self.stamp(t), seconds) for t, seconds in reversed(d["history"]))
+            if not d["history"]:
+                rows.append("Завершённых перерывов пока нет.")
+        return "\n".join(rows)
+
+    async def call(self, d, method, **params):
+        return await asyncio.to_thread(self.api, d["key"], method, params)
+
+    async def send(self, d, text):
+        if d is not self.data:
+            return
+        keys = [[dict(text="Диагностика", callback_data="diag"), dict(text="История", callback_data="history")]]
+        if not d["lost"]:
+            keys.append([dict(text="Управление на ПК", callback_data="controls")])
+        await self.call(d, "sendMessage", chat_id=d["chat"], text=text, reply_markup=dict(inline_keyboard=keys))
+
+    async def route(self, d, u):
+        cb = u.get("callback_query", {})
+        m = cb.get("message") or u.get("message") or {}
+        if (m.get("chat", {}).get("type") != "private" or str(m["chat"]["id"]) != d["chat"]
+                or str((cb or m).get("from", {}).get("id")) != d["chat"]):
+            return
+        cmd = cb.get("data") or m.get("text", "")
+        if cb.get("id"):
+            # Подтверждение не задерживает ответ.
+            asyncio.create_task(self.ack(d, cb["id"]))
+        if cmd in ("controls", "/control") and not d["lost"] and self.health:
+            self.until = time.monotonic() + 90
+            await self.send(d, "Передаю меню на ПК на 90 секунд. Дождись кнопок управления. Если они не появились, проверь связь ПК с Telegram.")
+        else:
+            await self.send(d, self.status(cmd in ("history", "/history")))
+
+    async def ack(self, d, q):
+        try:
+            await self.call(d, "answerCallbackQuery", callback_query_id=q)
+        except Exception:
+            pass
+
+    async def request(self, req):
+        async with self.lock:
+            op = req.get("op")
+            owner = req.get("owner", "")
+            if not self.file or not re.fullmatch("[a-f0-9]{32}", owner):
+                return "UNAVAILABLE"
+            d = self.data
+            if d and not hmac.compare_digest(owner, d["owner"]):
+                return "OCCUPIED"
+            if op == "off":
+                if d:
+                    async with self.polling:
+                        os.unlink(self.file)
+                        self.data = None
+                        self.until = self.grant = 0
+                        self.health = {}
+                        self.session = ""
+                    return "OFF " + str(d["offset"])
+                return "OFF 0"
+            if op == "enable":
+                if d:
+                    return "ACTIVE" if d["key"] == req.get("key") and d["chat"] == req.get("chat") else "OCCUPIED"
+                key, chat = req["key"], req["chat"]
+                if not re.fullmatch(r"[0-9]{4,16}:[a-zA-Z0-9_-]{20,100}", key) or not re.fullmatch("[1-9][0-9]{0,18}", chat):
+                    return "INVALID"
+                d = dict(owner=owner, key=key, chat=chat, seen=int(time.time()), offset=int(req["offset"]),
+                         lost=False, history=[], notice="")
+                try:
+                    me = await self.call(d, "getMe")
+                    contact = await self.call(d, "getChat", chat_id=chat)
+                    if str(me["id"]) != key.split(":")[0] or str(contact["id"]) != chat or contact["type"] != "private":
+                        return "INVALID"
+                    await self.call(d, "getUpdates", timeout=0, offset=d["offset"], limit=1,
+                                    allowed_updates=["message", "callback_query"])
+                except Exception:
+                    return "TELEGRAM"
+                self.save(d)
+                self.last = time.monotonic()
+                self.data, self.errors = d, 0
+                self.next_retry = 0
+                return "ACTIVE"
+            if not d:
+                return "MISSING"
+            if op != "pulse":
+                return "INVALID"
+            now = time.monotonic()
+            self.last = now
+            self.health = {k: req.get(k) is True for k in ("access", "video", "link", "awake")}
+            if d["lost"]:
+                duration = max(0, int(time.time() - d["seen"]))
+                d["history"] = (d["history"] + [[d["seen"], duration]])[-10:]
+                d["notice"] = "Связь с ПК восстановлена после %d с." % duration
+                d["lost"] = False
+                self.sent = 0
+            d["seen"] = int(time.time())
+            if self.session and self.session == req.get("session") and now < self.grant:
+                d["offset"] = max(d["offset"], int(req.get("offset", 0)))
+            if now - self.sent > 30:
+                self.save(d)
+            if self.session == req["session"] and req.get("released") and self.until <= now:
+                self.grant = 0
+                self.session = ""
+                self.save(d)
+            if self.until > now and (not self.session or self.session == req["session"]):
+                self.grant = now + 25
+                self.session = req["session"]
+                return "CONTROL " + str(d["offset"])
+            return "DELAY" if self.errors else "OK"
+
+    async def client(self, reader, writer):
+        try:
+            if not self.file:
+                return
+            writer.write(b"BOT 1\n")
+            await writer.drain()
+            while True:
+                line = await asyncio.wait_for(reader.readline(), 25)
+                if not line or len(line) > 2048:
+                    break
+                answer = await self.request(json.loads(base64.b64decode(line.strip(), validate=True)))
+                writer.write(answer.encode("ascii") + b"\n")
+                await writer.drain()
+        except Exception:
+            pass   # Ошибка возвращается закрытием соединения. Никогда не пишем пакет в журнал.
+        finally:
+            shut(writer)
+
+    async def step(self, d):
+        now = time.monotonic()
+        if not d["lost"] and now - self.last > 30:
+            d["lost"] = True
+            self.until = 0
+            d["notice"] = self.status()
+            self.save(d)
+        if d["notice"] and time.monotonic() >= self.next_retry:
+            notice = d["notice"]
+            try:
+                await self.send(d, notice)
+            except Exception:
+                self.next_retry = time.monotonic() + 30
+                raise
+            if d is self.data and d["notice"] == notice:
+                d["notice"] = ""
+                self.save(d)
+        if self.until > now or self.grant > now:
+            await asyncio.sleep(0.5)
+            return
+        self.session = ""
+        async with self.polling:
+            if d is not self.data:
+                return
+            batch = await self.call(d, "getUpdates", timeout=3, offset=d["offset"], limit=10,
+                                    allowed_updates=["message", "callback_query"])
+            for u in batch:
+                if d is not self.data:
+                    return
+                if u["update_id"] < d["offset"]:
+                    continue
+                d["offset"] = u["update_id"] + 1
+                self.save(d)
+                await self.route(d, u)
+                if self.until > time.monotonic():
+                    break
+
+    async def run(self):
+        while True:
+            try:
+                if self.data:
+                    await self.step(self.data)
+                    self.errors = 0
+                else:
+                    await asyncio.sleep(1)
+            except Exception:
+                self.errors += 1
+                await asyncio.sleep(min(10, 2 * self.errors))
+
+
+
+
 class Relay:
     def __init__(self, cfg):
         self.cfg = cfg
+        try:
+            self.watch = WatchBot(os.environ.get("STATE_DIRECTORY"))
+        except (OSError, KeyError, ValueError, TypeError):
+            log.warning("Состояние бота не читается. Основная трансляция продолжит работать.")
+            self.watch = WatchBot(None)
         self.secret = cfg["secret"].encode("ascii")
         self.started = time.monotonic()
         self.ctrl = None                      # writer управляющего соединения
@@ -223,6 +489,8 @@ class Relay:
             if line is not None or why.startswith("первая строка"):
                 await asyncio.sleep(self.cfg["bad_delay"])
             shut(writer, hard=True)
+        elif kind == b"BOT":
+            await self.watch.client(reader, writer)
         elif kind == b"CTRL":
             await self.run_ctrl(reader, writer)
         else:
@@ -231,7 +499,7 @@ class Relay:
     def check_hello(self, line):
         """(b"CTRL" | b"SPARE" | None, причина). Секрет сравнивается за постоянное время."""
         parts = line.split(b" ")
-        if len(parts) != 3 or parts[0] != b"RYADOM1" or parts[1] not in (b"CTRL", b"SPARE"):
+        if len(parts) != 3 or parts[0] != b"RYADOM1" or parts[1] not in (b"CTRL", b"SPARE", b"BOT"):
             return None, "неверная первая строка"
         if not hmac.compare_digest(parts[2].lower(), self.secret):
             return None, "неверный секрет"
@@ -532,6 +800,7 @@ class Relay:
             await self.listen(self.on_pc, self.cfg["pc_port"], ctx)
             for p in ports:
                 await self.listen(self.on_client, p)
+        monitor = asyncio.create_task(self.watch.run())
         hk = asyncio.ensure_future(self.housekeeping())
         log.info("труба %s запущена: ПК — порт %d (TLS), клиенты — %s", VERSION, self.cfg["pc_port"],
                  ", ".join(map(str, ports)))
@@ -539,6 +808,7 @@ class Relay:
             await stop.wait()
         finally:
             hk.cancel()
+            monitor.cancel()
             tasks = self.acceptors + list(self.handshakes)
             for task in tasks:
                 task.cancel()
