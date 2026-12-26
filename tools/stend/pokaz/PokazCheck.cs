@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using PhoneCast;
+using System.Windows.Input;
 
 // Ни сервер adb, ни GUI не запускаем. Все адреса и ответы вымышленные.
 static class PokazCheck
@@ -122,6 +123,11 @@ static class PokazCheck
         Core.TxtDir = Path.GetFullPath("txt");
         Jr.Dir = Core.TxtDir;
         Keyboard();
+        Check(PhoneTyping.AndroidKey(Key.Enter, 0) == 66 && PhoneTyping.AndroidKey(Key.Back, 0) == 67, "editor controls");
+        Check(PhoneTyping.AndroidKey(Key.Left, ModifierKeys.Shift) == (21 | 256), "select left");
+        Check(PhoneTyping.AndroidKey(Key.A, ModifierKeys.Control) == (29 | (4096 << 8)), "select all");
+        Check(PhoneTyping.AndroidKey(Key.A, 0) == 0 && PhoneTyping.AndroidKey(Key.OemPeriod, 0) == 0, "letters and punctuation via text only");
+        Check(PhoneTyping.AndroidKey(Key.Q, ModifierKeys.Alt | ModifierKeys.Control) == 0, "AltGr preserved");
         string pair = Name + " _adb-tls-pairing._tcp " + Ip + ":43210\n";
         Check(Pokaz.PairAddr(pair, Name) == Ip + ":43210", "pair");
         Check(Pokaz.PairAddr(pair, Name + "x") == "", "pair name");

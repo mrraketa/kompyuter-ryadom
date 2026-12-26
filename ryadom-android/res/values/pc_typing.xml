@@ -1,0 +1,4 @@
+<resources>
+    <bool name="pc_typing">false</bool>
+    <string name="pc_typing_info">Ввод с клавиатуры Windows при показе телефона на доверенном ПК по USB или Wi-Fi. Текст передаётся в активное поле напрямую. Программа не запрашивает содержимое экрана и не сохраняет набранный текст.</string>
+</resources>

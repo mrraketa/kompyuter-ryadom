@@ -538,7 +538,7 @@ static class Core
         if (S["RES"] != "NATIVE") q += " --max-size=" + S["RES"];
         if (S["SOUND"] == "OFF") q += " --no-audio";
         if (S["MOUSE"] == "HID") q += " --mouse=uhid";
-        // Раскладки физической клавиатуры выбирает Android. Левый Ctrl нужен
+        // Без связи с редактором действует физическая клавиатура Android. Левый Ctrl нужен
         // приложениям и смене языка, поэтому команды окна оставляем на левом Alt.
         q += S["KEYBOARD"] == "SDK" ? " --keyboard=sdk" : " --keyboard=uhid";
         q += " --shortcut-mod=lalt";
@@ -813,7 +813,7 @@ static class Core
         {
             // Фон вокруг телефона — своё окно, а scrcpy в нём без рамки (MirrorFlags).
             string mode = S["BACKDROP"];
-            bool host = mode != "OFF";
+            bool host = mode != "OFF" || (S["KEYBOARD"] == "AUTO" && S["MODE"] == "SCREEN");
             string flags = MirrorFlags(sel, host);
             Process p = LaunchScrcpy(flags, sel, requested);
             if (host && p != null) new PhoneFrame(p, mode, sel, flags, requested);
@@ -824,6 +824,137 @@ static class Core
             MessageBox.Show("Не удалось запустить: " + ex.Message, "Ошибка");
             return false;
         }
+    }
+}
+
+// Пишем только в редактор, который Android подтвердил для этого сеанса показа.
+// Текст не попадает ни в аргументы adb, ни в журнал, ни в буфер обмена.
+sealed class PhoneTyping : IDisposable
+{
+    readonly System.Net.Sockets.TcpClient socket = new System.Net.Sockets.TcpClient();
+    readonly Queue<string> pending = new Queue<string>();
+    readonly Action<int> focus;
+    readonly string selector;
+    volatile bool stopped;
+
+    public PhoneTyping(string sel, Action<int> changed)
+    {
+        selector = sel;
+        focus = changed;
+        System.Threading.Thread thread = new System.Threading.Thread(Connect);
+        thread.IsBackground = true;
+        thread.Start();
+    }
+
+    public void Dispose()
+    {
+        lock (pending) { stopped = true; pending.Clear(); System.Threading.Monitor.PulseAll(pending); }
+        try { socket.Close(); } catch { }
+    }
+
+    public void Send(string command)
+    {
+        lock (pending)
+        {
+            if (stopped) return;
+            if (pending.Count >= 128) { Dispose(); return; }
+            pending.Enqueue(command);
+            System.Threading.Monitor.Pulse(pending);
+        }
+    }
+
+    static void Write(Stream link, string message)
+    {
+        byte[] data = Encoding.ASCII.GetBytes(message);
+        link.Write(data, 0, data.Length);
+    }
+    static void Request(Stream link, string service)
+    {
+        Write(link, service.Length.ToString("x4") + service);
+        foreach (char c in "OKAY") if (link.ReadByte() != c) throw new IOException();
+    }
+
+    void Connect()
+    {
+        try
+        {
+            if (selector != "-d" && !System.Text.RegularExpressions.Regex.IsMatch(selector, @"\A-s [A-Za-z0-9.:%_\-\[\]]{1,240}\z")) return;
+            string result = Core.Run(Core.Adb, selector +
+                @" shell am broadcast -n ru.raketo4ka.ryadom/.PcTyping\$Start -a ru.raketo4ka.ryadom.TYPE", 4000);
+            var m = System.Text.RegularExpressions.Regex.Match(result, "data=\"(ryadom\\.keys\\.[0-9a-f-]{36})\"");
+            if (stopped || !m.Success) return;
+            // Одноразовое имя вернул сам телефон. Не создаём проброс портов.
+            socket.NoDelay = true;
+            socket.ReceiveTimeout = 4500;
+            socket.SendTimeout = 1800;
+            socket.Connect(System.Net.IPAddress.Loopback, 5037);
+            var link = socket.GetStream();
+            Request(link, selector == "-d" ? "host:transport-usb" : "host:transport:" + selector.Substring(3));
+            Request(link, "localabstract:" + m.Groups[1].Value);
+            if (stopped) return;
+            System.Threading.Thread writer = new System.Threading.Thread(delegate() { Pump(link); });
+            writer.IsBackground = true;
+            writer.Start();
+            using (var input = new StreamReader(link, Encoding.ASCII))
+            {
+                string line;
+                while (!stopped && (line = input.ReadLine()) != null)
+                {
+                    int id;
+                    if (line.StartsWith("E") && int.TryParse(line.Substring(1), out id) && id >= 0) focus(id);
+                }
+            }
+        }
+        catch (Exception) { } // Старый телефон или adb отключился — остаётся ввод scrcpy.
+        finally { Dispose(); focus(-1); }
+    }
+    void Pump(Stream link)
+    {
+        try
+        {
+            while (!stopped)
+            {
+                string command;
+                lock (pending)
+                {
+                    if (!stopped && pending.Count == 0) System.Threading.Monitor.Wait(pending, 1000);
+                    if (stopped) return;
+                    command = pending.Count == 0 ? "?" : pending.Dequeue();
+                }
+                Write(link, command + "\n");
+            }
+        }
+        catch (Exception) { Dispose(); }
+    }
+
+    internal static int AndroidKey(Key key, ModifierKeys mods)
+    {
+        int code;
+        switch (key)
+        {
+            case Key.Enter: code = 66; break;
+            case Key.Back: code = 67; break;
+            case Key.Delete: code = 112; break;
+            case Key.Tab: code = 61; break;
+            case Key.Escape: code = 4; break;
+            case Key.Left: code = 21; break;
+            case Key.Right: code = 22; break;
+            case Key.Up: code = 19; break;
+            case Key.Down: code = 20; break;
+            case Key.Home: code = 122; break;
+            case Key.End: code = 123; break;
+            case Key.PageUp: code = 92; break;
+            case Key.PageDown: code = 93; break;
+            default:
+                if ((mods & (ModifierKeys.Control | ModifierKeys.Alt)) != ModifierKeys.Control ||
+                    key < Key.A || key > Key.Z) return 0;
+                code = 29 + (key - Key.A);
+                break;
+        }
+        if ((mods & ModifierKeys.Control) != 0) code |= 4096 << 8;
+        if ((mods & ModifierKeys.Shift) != 0) code |= 1 << 8;
+        if ((mods & ModifierKeys.Alt) != 0) code |= 2 << 8;
+        return code;
     }
 }
 
@@ -985,8 +1116,12 @@ class PhoneFrame : Window
         {
             Layout();
         };
-        Activated += delegate { FocusPhone(); caption.Opacity = 1; };
-        Deactivated += delegate { caption.Opacity = 0.55; };
+        Focusable = true;
+        PreviewTextInput += SendLetters;
+        PreviewKeyDown += SendPhoneKey;
+        Activated += delegate { ActiveTyping(); FocusPhone(); caption.Opacity = 1; };
+        Deactivated += delegate { ActiveTyping(); caption.Opacity = 0.55; };
+        StateChanged += delegate { ActiveTyping(); };
         Closing += delegate { Release(); };
         Closed += delegate
         {
@@ -1079,10 +1214,99 @@ class PhoneFrame : Window
         }));
     }
 
+    PhoneTyping typing;
+    int editor;
+    bool clickedInMirror;
+    [DllImport("user32.dll")] static extern IntPtr ActivateKeyboardLayout(IntPtr keyboard, uint flags);
+    [DllImport("user32.dll")] static extern IntPtr GetFocus();
+
+    void StopTyping()
+    {
+        PhoneTyping old = typing;
+        typing = null;
+        clickedInMirror = false;
+        editor = 0;
+        if (old != null) old.Dispose();
+    }
+
+    void BeginTyping()
+    {
+        StopTyping();
+        if (demo || !runKey.Contains(" --keyboard=uhid") || runKey.Contains(" --new-display")) return;
+        PhoneTyping owner = null;
+        owner = new PhoneTyping(sel, delegate(int id)
+        {
+            if (Dispatcher.HasShutdownStarted) return;
+            Dispatcher.BeginInvoke(new Action(delegate
+            {
+                if (typing != owner || closing) return;
+                int previous = editor;
+                if (id < 0) StopTyping();
+                else editor = Math.Max(0, id);
+                if ((previous == 0) != (editor == 0)) FocusPhone();
+            }));
+        });
+        typing = owner;
+        ActiveTyping();
+    }
+
+    void ActiveTyping()
+    {
+        if (typing == null) return;
+        bool active = IsActive && !panelOpen && !closing && WindowState != WindowState.Minimized;
+        if (!active) { editor = 0; clickedInMirror = false; }
+        typing.Send(active ? "+" : "-");
+    }
+
+    IntPtr PhoneClick(IntPtr h, int msg, IntPtr w, IntPtr l, ref bool handled)
+    {
+        // WM_PARENTNOTIFY приходит от дочернего окна до передачи касания.
+        if (msg == 0x210 && (w.ToInt64() & 65535) == 0x201 &&
+            typing != null && !panelOpen && IsActive)
+        {
+            if (clickedInMirror && editor > 0) typing.Send("A " + editor);
+            clickedInMirror = true;
+            if (editor > 0) Dispatcher.BeginInvoke(new Action(FocusPhone), DispatcherPriority.Input);
+        }
+        return IntPtr.Zero;
+    }
+
+    bool CanType()
+    {
+        return typing != null && editor > 0 && IsActive && !panelOpen && !closing &&
+               WindowState != WindowState.Minimized && GetFocus() == me;
+    }
+    void SendLetters(object sender, TextCompositionEventArgs e)
+    {
+        if (!CanType() || string.IsNullOrEmpty(e.Text)) return;
+        if (!char.IsControl(e.Text[0]) && e.Text.Length <= 2048)
+            typing.Send("T " + editor + " " + Convert.ToBase64String(Encoding.UTF8.GetBytes(e.Text)));
+        e.Handled = true;
+    }
+    void SendPhoneKey(object sender, KeyEventArgs e)
+    {
+        if (!CanType()) return;
+        ModifierKeys mods = Keyboard.Modifiers;
+        if ((mods & ModifierKeys.Windows) != 0 || e.Key == Key.System) return;
+        if (mods == ModifierKeys.Control && e.Key == Key.Space)
+        {
+            if (!e.IsRepeat) ActivateKeyboardLayout(new IntPtr(1), 0);
+            e.Handled = true;
+            return;
+        }
+        int code = PhoneTyping.AndroidKey(e.Key, mods);
+        if (code == 0) return; // Windows передаст готовую букву в PreviewTextInput.
+        typing.Send("K " + editor + " " + code);
+        e.Handled = true;
+    }
+
     void FocusPhone()
     {
         if (IsActive && !closing && !panelOpen && kid != IntPtr.Zero && IsWindow(kid))
-            SetFocus(kid);
+        {
+            if (editor > 0) { SetFocus(me); Keyboard.Focus(this); }
+            else SetFocus(kid);
+        }
     }
 
     void Adopt(IntPtr h)
@@ -1113,10 +1337,11 @@ class PhoneFrame : Window
         st = (st & ~(WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINMAX)) | WS_CHILD | WS_VISIBLE;
         SetWindowLong(kid, GWL_STYLE, st);
         int ex = GetWindowLong(kid, GWL_EXSTYLE);
-        SetWindowLong(kid, GWL_EXSTYLE, ex & ~(WS_EX_TOPMOST | WS_EX_APPWINDOW));
+        SetWindowLong(kid, GWL_EXSTYLE, ex & ~(WS_EX_TOPMOST | WS_EX_APPWINDOW | 4));
         if (SetParent(kid, me) == IntPtr.Zero) PhoneCast.Jr.Line("окно телефона: не удалось взять окно scrcpy внутрь");
         Layout();
         FocusPhone();
+        BeginTyping();
 
         // scrcpy сам меняет размер своего окна, когда телефон поворачивают, —
         // ловим это и раскладываем заново под новые пропорции.
@@ -1124,6 +1349,7 @@ class PhoneFrame : Window
         watch.Interval = TimeSpan.FromMilliseconds(200);
         watch.Tick += delegate
         {
+            if (editor > 0 && GetFocus() == kid) FocusPhone();
             if (!IsWindow(kid))
             {
                 watch.Stop();
@@ -1166,6 +1392,7 @@ class PhoneFrame : Window
     void Prepare()
     {
         me = new WindowInteropHelper(this).Handle;
+        HwndSource.FromHwnd(me).AddHook(PhoneClick);
         int st = GetWindowLong(me, GWL_STYLE);
         SetWindowLong(me, GWL_STYLE, st | WS_CLIPCHILDREN);
         try
@@ -1703,6 +1930,7 @@ class PhoneFrame : Window
             panel.Child = body;
         }
         panelOpen = true;
+        ActiveTyping();
         panel.Visibility = Visibility.Visible;
         grew = 0;
         if (WindowState == WindowState.Normal && shown)
@@ -1722,6 +1950,7 @@ class PhoneFrame : Window
     {
         if (!panelOpen) return;
         panelOpen = false;
+        ActiveTyping();
         panel.Visibility = Visibility.Collapsed;
         if (grew > 0 && WindowState == WindowState.Normal) Width = Math.Max(320, ActualWidth - grew);
         grew = 0;
@@ -1783,6 +2012,7 @@ class PhoneFrame : Window
         applyTmr.Stop();
         if (demo || closing || swapping) return;
         swapping = true;
+        StopTyping();
         Say("Применяю настройки…", 0);
         if (watch != null) watch.Stop();
         IntPtr k = kid;
@@ -1855,6 +2085,7 @@ class PhoneFrame : Window
     void Release()
     {
         closing = true;
+        StopTyping();
         alive = false;
         if (watch != null) watch.Stop();
         IntPtr k = kid;
@@ -2033,6 +2264,7 @@ class ValIcon : Panel
 // с кодом виднелись только мелкой строкой.
 class MainWindow : Window
 {
+    const double MainWidth = 660;
     ScrollViewer mainScroll;
     FrameworkElement viewer;
     bool watching;
@@ -2143,7 +2375,10 @@ class MainWindow : Window
 
     public MainWindow()
     {
-        UI.Setup(this, "Компьютер рядом", 660, 700);
+        UI.Setup(this, "Компьютер рядом", MainWidth, 700);
+        // Windows может вернуть ширину свёрнутой кнопки вместо размера окна.
+        // Ограничение нужно до создания HWND, в том числе при запуске --cast-on.
+        MinWidth = Math.Min(MainWidth, SystemParameters.WorkArea.Width);
         SizeToContent = SizeToContent.Height;
         ResizeMode = ResizeMode.CanMinimize;
         // Встраивание в оболочку по её сообщениям (необязательно, Vstraivanie.cs).
@@ -2635,8 +2870,8 @@ class MainWindow : Window
         tmr.Tick += delegate { Refresh(); };
         tmr.Start();
         Closed += delegate { tmr.Stop(); };
-        IsVisibleChanged += delegate { if (IsVisible) Refresh(); };
-        StateChanged += delegate { if (WindowState != WindowState.Minimized) Refresh(); };
+        IsVisibleChanged += delegate { if (IsVisible) OnRestored(); };
+        StateChanged += delegate { if (WindowState != WindowState.Minimized) OnRestored(); };
 
         // Крестик больше не убивает программу, а прячет её к часам. Иначе
         // вместе с окном умирал и телеграм-бот — а он живёт внутри, и включить
@@ -3017,18 +3252,26 @@ class MainWindow : Window
         return gr;
     }
 
-    // Однострочный блок: название и пояснение слева, действие справа.
-    // Окно, созданное свёрнутым (--cast-on), при первом разворачивании Windows
-    // отдавала в ширину 160 точек: запомненного обычного размера у него ещё не
-    // было. Ширину возвращаем сами.
+    // Панель задач восстанавливает окно в обход Reveal. У списка компьютеров
+    // своя высота, а у встроенной вкладки и ширину, и высоту задаёт оболочка.
+    void OnRestored()
+    {
+        if (WindowState == WindowState.Normal && !Vstraivanie.Docked)
+        {
+            MinWidth = Math.Min(MainWidth, SystemParameters.WorkArea.Width);
+            Width = MinWidth;
+            if (Content == mainScroll) SizeToContent = SizeToContent.Height;
+        }
+        Refresh();
+    }
+
     public void Reveal()
     {
         // Во вкладке оболочки размер и место задаёт она — попросить её открыть вкладку.
         if (Vstraivanie.Docked) { Vstraivanie.Pokazat(); return; }
         Show();
         WindowState = WindowState.Normal;
-        Width = 660;
-        if (Content == mainScroll) SizeToContent = SizeToContent.Height;
+        OnRestored();
         Activate();
     }
 
@@ -3899,8 +4142,8 @@ class SettingsWindow : Window
         c3.Children.Add(SegRow("MOUSE", "Мышь", "Если нажатия не доходят до телефона — выбери «Физическая»",
             new string[] { "NORMAL", "HID" }, new string[] { "Обычная", "Физическая" }, false));
         c3.Children.Add(SegRow("KEYBOARD", "Клавиатура компьютера",
-            "Нажми на поле в окне телефона и печатай. В режиме «Авто» левый Alt + K открывает настройку раскладок Android. " +
-            "Меняй язык через Ctrl + пробел. Если клавиши не работают, выбери «Совместимость».",
+            "На Android 13 и новее включи «Ввод с клавиатуры ПК» в приложении телефона. В «Авто» язык меняется через Win + пробел или Ctrl + пробел. " +
+            "Повторный щелчок в поле открывает клавиатуру телефона. Без разрешения язык выбирает Android (левый Alt + K).",
             new string[] { "AUTO", "SDK" }, new string[] { "Авто", "Совместимость" }, false));
         sp.Children.Add(Group("Звук и управление", c3));
 
@@ -30600,7 +30843,7 @@ static class Upd
 
     // Номер этой версии. Поднимать при каждой выкладке: tools\podpisat.ps1 берёт
     // его отсюда и номер не больше прошлого подписанного не подписывает.
-    public const int Version = 46;
+    public const int Version = 48;
 
     static bool Verify(byte[] data, byte[] sg, string pub)
     {

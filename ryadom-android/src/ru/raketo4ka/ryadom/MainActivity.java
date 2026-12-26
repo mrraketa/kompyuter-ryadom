@@ -477,6 +477,20 @@ public final class MainActivity extends Activity {
         drawVer();
         vr.setOnClickListener(v -> checkNow());
         list.addView(vr, new LinearLayout.LayoutParams(-1, -2));
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            TextView keys = Ui.text(this, "Ввод с клавиатуры ПК", 13, Ui.ACCENT_TEXT, false);
+            keys.setGravity(Gravity.CENTER);
+            keys.setMinHeight(Ui.dp(this, 48));
+            keys.setOnClickListener(v -> new android.app.AlertDialog.Builder(this)
+                .setTitle("Ввод с клавиатуры ПК")
+                .setMessage(getString(R.string.pc_typing_info) + "\n\nВ специальных возможностях включи «Рядом · ввод с ПК» и заново открой показ телефона на компьютере. Кнопка быстрого доступа не нужна. Отключить ввод можно там же.")
+                .setNegativeButton("Назад", null)
+                .setPositiveButton("Открыть настройки", (d, w) -> {
+                    try { startActivity(new android.content.Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)); }
+                    catch (android.content.ActivityNotFoundException ignored) { }
+                }).show());
+            list.addView(keys, new LinearLayout.LayoutParams(-1, -2));
+        }
         // Журнал (Т-6) — неброско, под версией: нужен, когда просят прислать, что случилось.
         TextView log = Ui.text(this, "Журнал", 13, Ui.TEXT2, false);
         log.setGravity(Gravity.CENTER);
