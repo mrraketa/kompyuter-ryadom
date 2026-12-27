@@ -1,9 +1,6 @@
 package ru.raketo4ka.ryadom;
 
-import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.Context;
-import android.content.ContextWrapper;
 import android.content.res.ColorStateList;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
@@ -142,23 +139,6 @@ final class Ui {
         l.addView(t, lp);
         l.setContentDescription(label);
         return l;
-    }
-
-    /**
-     * Показать диалог. Вид (поверхность, скругление, кнопки) задаёт тема Dialog.Ryadom,
-     * а пояснение — только так: в диалоге Material оно берёт textColorPrimary, как заголовок.
-     */
-    static AlertDialog show(AlertDialog.Builder b) {
-        // Т-16: диалог часто показывается из ответа фонового потока (ui.post) — окно к этому
-        // времени могли закрыть, и show() у закрытого окна роняет приложение
-        // (BadTokenException). Окно уходит — диалог не нужен, вызывающие проверяют null.
-        Context c = b.getContext();
-        while (c instanceof ContextWrapper && !(c instanceof Activity)) c = ((ContextWrapper) c).getBaseContext();
-        if (c instanceof Activity && (((Activity) c).isFinishing() || ((Activity) c).isDestroyed())) return null;
-        AlertDialog d = b.show();
-        TextView m = d.findViewById(android.R.id.message);
-        if (m != null) m.setTextColor(TEXT2);
-        return d;
     }
 
     static void buzz(Context c) {

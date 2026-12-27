@@ -11633,7 +11633,10 @@ sealed class ViewWin : Window, ISessionListener
         Window w = new Window();
         w.Owner = this;
         w.Title = "Качество — расширенные";
-        w.Width = 500;
+        // На небольшом экране при крупном масштабе все параметры должны оставаться доступны.
+        Rect work = SystemParameters.WorkArea;
+        w.Width = Math.Min(500, Math.Max(240, work.Width - 16));
+        w.MaxHeight = Math.Max(200, work.Height - 16);
         w.SizeToContent = SizeToContent.Height;
         w.ResizeMode = ResizeMode.NoResize;
         w.WindowStartupLocation = WindowStartupLocation.CenterOwner;
@@ -11644,6 +11647,7 @@ sealed class ViewWin : Window, ISessionListener
         v.Margin = new Thickness(22, 16, 22, 20);
 
         TextBlock where = UI.Tx("", T.Cap, T.SubText, false);
+        where.TextWrapping = TextWrapping.Wrap; where.TextTrimming = TextTrimming.None;
         v.Children.Add(where);
         TextBlock now = UI.Tx("Сейчас: …", T.Body, T.Text, false);
         now.TextWrapping = TextWrapping.Wrap; now.TextTrimming = TextTrimming.None;
@@ -11654,6 +11658,7 @@ sealed class ViewWin : Window, ISessionListener
         Func<string, TextBlock> head = delegate(string t)
         {
             TextBlock h = UI.Tx(t, T.Body, T.Text, true);
+            h.TextWrapping = TextWrapping.Wrap; h.TextTrimming = TextTrimming.None;
             h.Margin = new Thickness(0, 14, 0, 6);
             v.Children.Add(h);
             return h;
@@ -11714,7 +11719,12 @@ sealed class ViewWin : Window, ISessionListener
         hint.TextWrapping = TextWrapping.Wrap; hint.TextTrimming = TextTrimming.None; hint.LineHeight = 18;
         hint.Margin = new Thickness(0, 14, 0, 0);
         v.Children.Add(hint);
-        w.Content = v;
+        ScrollViewer scroll = new ScrollViewer();
+        scroll.Resources[typeof(System.Windows.Controls.Primitives.ScrollBar)] = UI.ThinScroll();
+        scroll.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+        scroll.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
+        scroll.Content = v;
+        w.Content = scroll;
 
         Action drawNow = delegate
         {
@@ -12731,7 +12741,7 @@ static class Program
 {
     // Номер версии живёт только здесь: СОБРАТЬ.bat берёт его отсюда для
     // ryadom-pc.json, а по json программа на ноутбуке узнаёт, что пора обновиться.
-    public const int Version = 35;
+    public const int Version = 36;
     internal static bool InHost;
 
     /// Куда класть записку о подмене (Upd) и журнал окна просмотра. null — к настройкам.

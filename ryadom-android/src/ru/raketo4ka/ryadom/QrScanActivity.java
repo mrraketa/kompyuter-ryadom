@@ -41,7 +41,9 @@ public final class QrScanActivity extends Activity implements TextureView.Surfac
     private static final String RESULT = "connection";
     private final Handler main = new Handler(Looper.getMainLooper());
     private TextureView preview;
-    private TextView message, retry;
+    static final int RESULT_MANUAL = Activity.RESULT_FIRST_USER;
+    private TextView message, errorTitle, errorText, retry;
+    private android.widget.ScrollView problem;
     private CameraDevice camera;
     private ImageReader frames;
     private Surface surface;
@@ -59,18 +61,19 @@ public final class QrScanActivity extends Activity implements TextureView.Surfac
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON | WindowManager.LayoutParams.FLAG_SECURE);
-        LinearLayout page = new LinearLayout(this);
-        page.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout page = MenuUi.column(this);
         page.setBackgroundColor(Ui.BG);
-        int p = Ui.dp(this, 20);
-        page.setPadding(p, p, p, p);
-        Insets.listen(page, (l, t, r, b, ime) -> page.setPadding(l + p, t + p, r + p, b + p));
-        TextView title = Ui.text(this, "Сканировать QR-код", 22, Ui.TEXT, true);
-        title.setGravity(Gravity.CENTER);
-        page.addView(title, new LinearLayout.LayoutParams(-1, -2));
-
+        int p = Ui.dp(this, 16);
+        int top = Ui.dp(this, 8);
+        page.setPadding(p, top, p, p);
+        Insets.listen(page, (l, t, r, b, ime) -> page.setPadding(l + p, t + top, r + p, b + p));
+        MenuUi.title(page, "Сканировать QR-код", this::finish, null);
+        FrameLayout area = new FrameLayout(this);
+        page.addView(area, new LinearLayout.LayoutParams(-1, 0, 1));
+        LinearLayout live = MenuUi.column(this);
+        area.addView(live, new FrameLayout.LayoutParams(-1, -1));
         FrameLayout box = new FrameLayout(this);
-        page.addView(box, new LinearLayout.LayoutParams(-1, 0, 1));
+        live.addView(box, new LinearLayout.LayoutParams(-1, 0, 1));
         FrameLayout square = new FrameLayout(this);
         square.setBackground(Ui.roundStroke(Ui.SURFACE, Ui.ACCENT, Ui.dp(this, 2), Ui.dp(this, 18)));
         square.setClipToOutline(true);
@@ -89,15 +92,41 @@ public final class QrScanActivity extends Activity implements TextureView.Surfac
         message = Ui.text(this, "", 15, Ui.TEXT2, false);
         message.setGravity(Gravity.CENTER);
         message.setPadding(0, 0, 0, p);
-        page.addView(message, new LinearLayout.LayoutParams(-1, -2));
+        message.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        live.addView(message, MenuUi.lp(-1, -2));
+
+        // Оставляем TextureView подключённым для повторного запуска после выдачи разрешения.
+        problem = new android.widget.ScrollView(this);
+        problem.setBackgroundColor(Ui.BG);
+        problem.setFillViewport(true);
+        problem.setVisibility(View.GONE);
+        LinearLayout error = MenuUi.column(this);
+        error.setGravity(Gravity.CENTER_VERTICAL);
+        MenuUi.gap(error, 12);
+        LinearLayout card = MenuUi.card(error);
+        card.setPadding(p, p, p, p);
+        errorTitle = Ui.text(this, "", 18, Ui.TEXT, true);
+        errorTitle.setCompoundDrawablePadding(Ui.dp(this, 10));
+        errorTitle.setCompoundDrawablesRelative(Ui.icon(this, R.drawable.ic_scan_qr, Ui.ACCENT_TEXT, Ui.dp(this, 24)), null, null, null);
+        errorTitle.setGravity(Gravity.CENTER_VERTICAL);
+        card.addView(errorTitle, MenuUi.lp(-1, -2));
+        MenuUi.gap(card, 10);
+        errorText = Ui.text(this, "", 15, Ui.TEXT2, false);
+        errorText.setLineSpacing(0, 1.12f);
+        errorText.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        card.addView(errorText, MenuUi.lp(-1, -2));
+        MenuUi.gap(card, 16);
         retry = Ui.button(this, "Повторить", true);
-        retry.setVisibility(View.GONE);
-        LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(-1, -2);
-        rp.bottomMargin = Ui.dp(this, 10);
-        page.addView(retry, rp);
-        TextView cancel = Ui.button(this, "Отмена", false);
-        cancel.setOnClickListener(v -> finish());
-        page.addView(cancel, new LinearLayout.LayoutParams(-1, -2));
+        card.addView(retry, MenuUi.lp(-1, -2));
+        MenuUi.gap(error, 12);
+        problem.addView(error);
+        area.addView(problem, new FrameLayout.LayoutParams(-1, -1));
+        TextView manual = Ui.button(this, "Ввести адрес вручную", false);
+        manual.setOnClickListener(v -> {
+            setResult(RESULT_MANUAL);
+            finish();
+        });
+        page.addView(manual, MenuUi.lp(-1, -2));
         setContentView(page);
         if (state == null && !permission()) ask();
     }
@@ -141,10 +170,8 @@ public final class QrScanActivity extends Activity implements TextureView.Surfac
     private void fail(int id) {
         if (id != generation) return;
         closeCamera();
-        message.setText("Не удалось включить камеру. Закрой другие приложения с камерой или введи адрес вручную на главном экране.");
-        retry.setText("Повторить");
-        retry.setVisibility(View.VISIBLE);
-        retry.setOnClickListener(v -> startPreview());
+        problem("Камера недоступна", "Закрой другие приложения, которые используют камеру, и попробуй снова.",
+                "Повторить", this::startPreview);
     }
 
     private static Size choose(StreamConfigurationMap map) {
@@ -172,20 +199,35 @@ public final class QrScanActivity extends Activity implements TextureView.Surfac
         preview.setTransform(m);
     }
 
+    private void problem(String title, String detail, String action, Runnable run) {
+        errorTitle.setText(title);
+        errorText.setText(detail);
+        retry.setText(action);
+        retry.setOnClickListener(v -> run.run());
+        problem.setVisibility(View.VISIBLE);
+        problem.scrollTo(0, 0);
+        message.setVisibility(View.GONE);
+    }
+
     private void startPreview() {
-        if (!resumed || asking || !preview.isAvailable() || worker != null || isFinishing()) return;
+        if (!resumed || asking || worker != null || isFinishing()) return;
         if (!permission()) {
             boolean again = shouldShowRequestPermissionRationale(Manifest.permission.CAMERA);
-            message.setText("Для сканирования разреши доступ к камере. Адрес можно ввести вручную без камеры.");
-            retry.setText(again ? "Разрешить доступ" : "Настройки приложения");
-            retry.setVisibility(View.VISIBLE);
-            retry.setOnClickListener(v -> {
+            problem("Нужен доступ к камере",
+                    "Разреши доступ, чтобы считать QR-код с экрана ПК. Без камеры можно ввести адрес вручную.",
+                    again ? "Разрешить доступ" : "Настройки приложения", () -> {
                 if (again) ask();
-                else startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName())));
+                else try {
+                    startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName())));
+                } catch (RuntimeException unavailable) {
+                    errorText.setText("В настройках телефона открой «Приложения» → «Компьютер рядом» → «Разрешения» → «Камера».");
+                }
             });
             return;
         }
-        retry.setVisibility(View.GONE);
+        if (!preview.isAvailable()) return;
+        problem.setVisibility(View.GONE);
+        message.setVisibility(View.VISIBLE);
         message.setText("Помести QR-код из окна «Компьютер рядом» в рамку целиком.");
         int id = ++generation;
         try {

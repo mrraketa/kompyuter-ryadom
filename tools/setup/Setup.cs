@@ -238,41 +238,30 @@ internal sealed class SetupWindow : Window
         return new TextBlock { Text = text, FontSize = size, Foreground = color, TextWrapping = TextWrapping.Wrap,
             FontWeight = bold ? FontWeights.SemiBold : FontWeights.Normal };
     }
-    static void StyleButton(Button b, string label, bool primary)
+    // Остаются настоящие RadioButton. Подпись переносится, а всю строку можно выбрать мышью.
+    static ControlTemplate ChoiceTemplate()
     {
-        b.Content = label; b.FontSize = 14; b.MinWidth = primary ? 134 : 92; b.Height = 40;
-        b.Padding = new Thickness(18, 0, 18, 0); b.Cursor = System.Windows.Input.Cursors.Hand;
-        b.Background = primary ? T.Link : T.Card; b.Foreground = primary ? T.Card : T.Text;
-        b.BorderBrush = primary ? T.Link : T.Outline;
-        var border = new FrameworkElementFactory(typeof(Border));
-        border.SetValue(Border.CornerRadiusProperty, new CornerRadius(8));
-        border.SetValue(Border.BorderThicknessProperty, new Thickness(1));
-        border.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
-        border.SetValue(Border.BorderBrushProperty, new TemplateBindingExtension(Control.BorderBrushProperty));
-        border.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Control.PaddingProperty));
-        var content = new FrameworkElementFactory(typeof(ContentPresenter));
-        content.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
-        content.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
-        border.AppendChild(content);
-        var template = new ControlTemplate(typeof(Button)) { VisualTree = border };
-        foreach (var prop in new[] { Button.IsMouseOverProperty, Button.IsKeyboardFocusedProperty })
-        {
-            var hover = new Trigger { Property = prop, Value = true };
-            hover.Setters.Add(new Setter(Control.BackgroundProperty, primary ? (Brush)new SolidColorBrush(Color.FromRgb(17,85,153)) : T.Sel));
-            template.Triggers.Add(hover);
-        }
-        b.Template = template;
+        return (ControlTemplate)System.Windows.Markup.XamlReader.Parse(
+            "<ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='RadioButton'>" +
+            "<Border x:Name='row' Padding='7,7' BorderThickness='1' CornerRadius='8' Background='Transparent'><DockPanel>" +
+            // Один центр для кольца и точки. Вложенная рамка с дробной толщиной смещала точку после округления.
+            "<Grid Width='18' Height='18' Margin='0,0,10,0' VerticalAlignment='Center' UseLayoutRounding='False' SnapsToDevicePixels='False'>" +
+            "<Ellipse x:Name='ring' Stroke='{TemplateBinding BorderBrush}' StrokeThickness='2'/>" +
+            "<Ellipse x:Name='dot' Width='8' Height='8' HorizontalAlignment='Center' VerticalAlignment='Center' Fill='Transparent'/></Grid>" +
+            "<TextBlock Text='{TemplateBinding Content}' TextWrapping='Wrap'/></DockPanel></Border>" +
+            "<ControlTemplate.Triggers><Trigger Property='IsMouseOver' Value='True'><Setter TargetName='row' Property='Background' Value='#F5F7FA'/></Trigger>" +
+            "<Trigger Property='IsChecked' Value='True'><Setter TargetName='row' Property='Background' Value='#E6F1FD'/><Setter TargetName='ring' Property='Stroke' Value='#1D6BBE'/><Setter TargetName='dot' Property='Fill' Value='#1D6BBE'/></Trigger>" +
+            "<Trigger Property='IsKeyboardFocused' Value='True'><Setter TargetName='row' Property='BorderBrush' Value='#1D6BBE'/></Trigger>" +
+            "<Trigger Property='IsEnabled' Value='False'><Setter TargetName='row' Property='Opacity' Value='0.7'/></Trigger></ControlTemplate.Triggers></ControlTemplate>");
     }
-
     public SetupWindow(string target)
     {
         root = target;
         Title = "Установка · Компьютер рядом";
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         ResizeMode = ResizeMode.CanMinimize;
-        Width = 524; SizeToContent = SizeToContent.Height;
-        Background = T.Bg; FontFamily = T.UI; UseLayoutRounding = true;
-        var pane = new StackPanel { Margin = new Thickness(26, 21, 26, 23) };
+        UI.Setup(this, Title, 524, 460);
+        var pane = new StackPanel();
         var header = new DockPanel();
         var version = Text("ПК " + Upd.Version, 12, T.SubText, false);
         version.VerticalAlignment = VerticalAlignment.Center;
@@ -281,7 +270,7 @@ internal sealed class SetupWindow : Window
         pane.Children.Add(header);
         subtitle = Text("Выбери один вариант установки", 14, T.SubText, false);
         subtitle.Margin = new Thickness(0, 3, 0, 18); pane.Children.Add(subtitle);
-        var box = new Border { Background = T.Card, CornerRadius = new CornerRadius(13), Padding = new Thickness(19,17,19,18), Child = options };
+        var box = new Border { Background = T.Card, CornerRadius = new CornerRadius(13), Padding = new Thickness(14), Child = options };
         foreach (RadioButton choice in new[] { Normal, Full })
         {
             choice.GroupName = "InstallMode";
@@ -289,37 +278,40 @@ internal sealed class SetupWindow : Window
             choice.FontWeight = FontWeights.SemiBold;
             choice.VerticalContentAlignment = VerticalAlignment.Center;
             choice.Foreground = T.Text;
-            choice.Padding = new Thickness(7, 0, 0, 0);
+            choice.Cursor = System.Windows.Input.Cursors.Hand;
+            choice.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+            choice.Template = ChoiceTemplate();
+            choice.BorderBrush = T.Outline;
         }
         Normal.Content = "Обычная установка";
         Normal.IsChecked = true;
         options.Children.Add(Normal);
         var detail = Text("Без прав администратора. Подключаться к ПК можно после входа в Windows.", 14, T.SubText, false);
-        detail.Margin = new Thickness(23, 5, 0, 15);
+        detail.Margin = new Thickness(36, 4, 7, 13);
         options.Children.Add(detail);
         options.Children.Add(new Border { Background = T.Line, Height = 1 });
         Full.Content = "Полная установка с правами администратора";
-        Full.Margin = new Thickness(0, 15, 0, 0);
+        Full.Margin = new Thickness(0, 13, 0, 0);
         options.Children.Add(Full);
         modeDescription = Text("Доступ до входа в Windows. Брандмауэр разрешит поиск и вход из своей подсети в частных сетях.", 14, T.SubText, false);
-        modeDescription.Margin = new Thickness(23, 5, 0, 0);
+        modeDescription.Margin = new Thickness(36, 4, 7, 0);
         options.Children.Add(modeDescription);
         Normal.Checked += delegate { Choice(); };
         Full.Checked += delegate { Choice(); };
         pane.Children.Add(box);
-        status = Text("", 13, T.SubText, false); status.Margin = new Thickness(1,15,1,18);
+        status = Text("", 13, T.SubText, false); status.Margin = new Thickness(1,14,1,0);
         status.MinHeight = 36; pane.Children.Add(status);
-        progress.Height = 5; progress.Margin = new Thickness(0,0,0,17); progress.Foreground = T.Link;
+        progress.Height = 5; progress.Margin = new Thickness(0,12,0,0); progress.Foreground = T.Link;
         progress.Visibility = Visibility.Collapsed; pane.Children.Add(progress);
         var actions = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
-        StyleButton(cancel, "Отмена", false); cancel.Margin = new Thickness(0,0,10,0);
-        StyleButton(Next, "Установить", true);
+        PcDialog.StyleButton(cancel, "Отмена", false); cancel.Margin = new Thickness(0,0,10,0);
+        PcDialog.StyleButton(Next, "Установить", true);
         Next.IsDefault = true; cancel.IsCancel = true;
         cancel.Click += delegate { var current = job; if (current != null) current.Cancel(); else if (!busy) Close(); };
         Next.Click += delegate { if (!busy) { if (finished) OpenApp(); else Begin(); } };
-        actions.Children.Add(cancel); actions.Children.Add(Next); pane.Children.Add(actions);
+        actions.Children.Add(cancel); actions.Children.Add(Next);
         Closing += delegate(object s, CancelEventArgs e) { if (busy) { e.Cancel = true; var current = job; if (current != null) current.Cancel(); } };
-        Content = pane;
+        PcDialog.Frame(this, pane, actions);
         Choice();
     }
 
@@ -389,7 +381,7 @@ internal sealed class SetupWindow : Window
             try
             {
                 if (MainInstance.Exists() || Svc.AgentAlive() || Svc.Installed())
-                    throw new InvalidOperationException("Программа уже работает или настроен полный доступ. Изменить режим можно в главном окне в разделе «Полный доступ».");
+                    throw new InvalidOperationException("Программа уже работает или настроен полный доступ. Сменить режим можно в «Настройки» → «Запуск с Windows».");
                 message = SetupFiles.Run(full, delegate
                 {
                     SetupFiles.Install(root, delegate(string exe)
@@ -423,7 +415,7 @@ internal sealed class SetupWindow : Window
             subtitle.Text = "Установка завершена";
             options.Children.Add(Text(enabled ? (message.Length == 0 ? "Полная установка завершена" : "Проверь полный доступ") : "Обычная версия установлена", 18, T.Text, true));
             var info = Text(enabled ? "Программа будет запускаться до входа в Windows. Для подключения потребуется войти в программу." :
-                "Чтобы подключаться до входа в Windows, открой раздел «Полный доступ» в главном окне программы.", 14, T.SubText, false);
+                "Для доступа до входа в Windows открой «Настройки» → «Запуск с Windows» → «Полный доступ».", 14, T.SubText, false);
             info.Margin = new Thickness(0,6,0,0); options.Children.Add(info);
         }
         status.Text = message.Length > 0 ? message : "Программу можно открыть из меню «Пуск».";
@@ -447,8 +439,8 @@ internal sealed class SetupWindow : Window
         bool own;
         using (var gate = new Mutex(true, @"Local\Ryadom.Setup", out own))
         {
-            if (!own) { MessageBox.Show("Установщик уже открыт.", UserSetup.Product); return; }
             T.Init();
+            if (!own) { PcDialog.Info(null, "Продолжи установку в уже открытом окне.", "Установщик уже открыт"); return; }
             var app = new Application();
             app.Run(new SetupWindow(UserSetup.Folder(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData))));
         }

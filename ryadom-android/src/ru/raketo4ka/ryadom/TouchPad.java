@@ -1039,28 +1039,34 @@ final class TouchPad extends View {
     // Куда от обведённого искать место подписи.
     private static final int H_LEFT = 0, H_RIGHT = 1, H_ABOVE = 2, H_BELOW = 3, H_INSIDE = 4;
 
-    /**
-     * Расставить подписи. Каждой — первое из мест по порядку (у газа — слева, у тормоза —
-     * справа, у дуги и шестерёнки — снизу), которое не ложится на обведённое и на другие
-     * подписи. Ни одно не подошло — первое: подпись важнее того, что под ней.
-     */
+    // Сначала пробуем полные подписи рядом с кнопками. Для тесной раскладки
+    // есть короткие подписи, а если и они пересекаются — отдельная памятка.
+    private boolean compactCoach;
+    private float guideScale = 1f;
+
     private void placeCoach() {
+        guideScale = 1f;
+        if (!placeLabels(false) && !placeLabels(true)) coachGrid();
+    }
+
+    private boolean placeLabels(boolean compact) {
+        compactCoach = compact;
         hints.clear();
         Ctl gear = byId("ACT:SETTINGS"), ind = byId("ACT:INDICATOR");
         if (steerMode == TILT) {
-            addHint("Руль — наклон телефона", "Коснись дуги, чтобы выровнять",
+            addHint(compact ? "Руль" : "Руль — наклон телефона", compact ? "Наклоняй телефон" : "Коснись дуги, чтобы выровнять",
                     new int[] { H_LEFT, H_BELOW, H_RIGHT }, ind);
         } else if (steerMode == SLIDE) {
-            addHint("Руль — веди пальцем", "Влево и вправо, в любом месте поля",
+            addHint(compact ? "Руль" : "Руль — веди пальцем", compact ? "Веди влево и вправо" : "Влево и вправо, в любом месте поля",
                     new int[] { H_INSIDE, H_RIGHT, H_ABOVE }, byId("STEER:SLIDER"));
         } else {
-            addHint("Руль — кнопки ‹ ›", "Держи, чтобы повернуть",
+            addHint(compact ? "Руль" : "Руль — кнопки ‹ ›", compact ? "Удерживай ‹ или ›" : "Держи, чтобы повернуть",
                     new int[] { H_RIGHT, H_ABOVE }, byId("STEER:LEFT"), byId("STEER:RIGHT"));
         }
-        addHint("Газ", pedalFull ? "Нажми и держи" : "Выше палец — сильнее",
+        addHint("Газ", pedalFull ? "Нажми и держи" : compact ? "Выше — сильнее" : "Выше палец — сильнее",
                 new int[] { H_LEFT, H_ABOVE }, byId("PEDAL:RT"));
-        addHint("Тормоз", "Он же задний ход", new int[] { H_RIGHT, H_ABOVE, H_BELOW }, byId("PEDAL:LT"));
-        addHint("Настройки", "Руль, педали и расположение кнопок", new int[] { H_RIGHT, H_BELOW, H_LEFT }, gear);
+        addHint("Тормоз", compact ? "И задний ход" : "Он же задний ход", new int[] { H_RIGHT, H_ABOVE, H_BELOW }, byId("PEDAL:LT"));
+        addHint("Настройки", compact ? "Руль и кнопки" : "Руль, педали и расположение кнопок", new int[] { H_RIGHT, H_BELOW, H_LEFT }, gear);
 
         float pad = dp * 14, gap = dp * 18;
         List<RectF> taken = new ArrayList<>();
@@ -1077,6 +1083,7 @@ final class TouchPad extends View {
                 taken.add(new RectF(zx - u * 70, zy - u * 30, zx + u * 70, zy + u * 30));
             }
         }
+        boolean fits = true;
         for (int i = 0; i < hints.size(); i++) {
             Hint h = hints.get(i);
             float bw = Math.max(hTitle.measureText(h.title), hSub.measureText(h.sub)) + pad * 2;
@@ -1104,15 +1111,19 @@ final class TouchPad extends View {
                     break;
                 }
             }
+            if (ok == null || bw + dp * 16 > room.r - room.l || bh + dp * 16 > room.b - room.t) fits = false;
             h.box.set(ok != null ? ok : first);
             h.inside = okDir == H_INSIDE && ok != null;
-            taken.add(new RectF(h.box));
+            RectF occupied = new RectF(h.box);
+            occupied.inset(-dp * 4, -dp * 4);
+            taken.add(occupied);
         }
         // «Коснись экрана…» — посередине, на ближайшей к середине свободной полосе.
         String foot = footText();
-        float fw = uiText.measureText(foot) + dp * 40, fh = dp * 44;
+        float fw = uiText.measureText(foot) + dp * 40, fh = Math.max(dp * 44, lineH(uiText) + dp * 12);
         float cx = (room.l + room.r) / 2, cy = (room.t + room.b) / 2;
         coachFoot.set(cx - fw / 2, cy - fh / 2, cx + fw / 2, cy + fh / 2);
+        if (!fits || fw + dp * 16 > room.r - room.l) return false;
         for (int k = 0; k < 60; k++) {
             float y = cy + (k % 2 == 0 ? 1 : -1) * ((k + 1) / 2) * dp * 8 - fh / 2;
             if (y < room.t + dp * 8 || y + fh > room.b - dp * 8) continue;
@@ -1121,12 +1132,40 @@ final class TouchPad extends View {
             for (RectF r : taken) if (RectF.intersects(tmp, r)) { bad = true; break; }
             if (!bad) {
                 coachFoot.set(tmp);
-                break;
+                return true;
             }
         }
+        return false;
     }
 
-    private static String footText() { return "Коснись экрана, чтобы закрыть"; }
+    private String footText() {
+        return compactCoach ? "Коснись, чтобы закрыть" : "Коснись экрана, чтобы закрыть";
+    }
+
+    // При крупном шрифте или нестандартной раскладке не закрываем одну подсказку другой.
+    private void coachGrid() {
+        if (hints.isEmpty()) return;
+        float gap = dp * 8, cellW = 0, cellH = 0;
+        for (Hint h : hints) {
+            cellW = Math.max(cellW, h.box.width());
+            cellH = Math.max(cellH, h.box.height());
+        }
+        int cols = room.r - room.l > room.b - room.t ? 2 : 1;
+        int rows = (hints.size() + cols - 1) / cols;
+        float width = cols * (cellW + gap) - gap;
+        float height = rows * (cellH + gap) + coachFoot.height();
+        float cx = (room.l + room.r) * .5f, y = (room.t + room.b - height) * .5f;
+        for (int i = 0; i < hints.size(); i++) {
+            Hint h = hints.get(i);
+            float left = cx - width * .5f + (i % cols) * (cellW + gap);
+            float top = y + (i / cols) * (cellH + gap);
+            h.box.set(left, top, left + cellW, top + cellH);
+            h.inside = true;
+        }
+        coachFoot.offsetTo(cx - coachFoot.width() * .5f, y + rows * (cellH + gap));
+        guideScale = Math.min(1f, Math.min((room.r - room.l) / (Math.max(width, coachFoot.width()) + 2 * gap),
+                (room.b - room.t) / (height + 2 * gap)));
+    }
 
     private RectF spot(RectF t, int dir, float bw, float bh, float gap) {
         float x, y;
@@ -1628,6 +1667,9 @@ final class TouchPad extends View {
                 cv.drawRoundRect(tmp, rad, rad, mark);
             }
         }
+        cv.save();
+        if (guideScale < 1f)
+            cv.scale(guideScale, guideScale, (room.l + room.r) * .5f, (room.t + room.b) * .5f);
         float rad = dp * 14;
         for (Hint h : hints) {
             if (!h.inside) {
@@ -1661,6 +1703,7 @@ final class TouchPad extends View {
         cv.drawRoundRect(coachFoot, fr, fr, fill);
         uiText.setColor(0xFFFFFFFF);
         center(cv, footText(), coachFoot.centerX(), coachFoot.centerY(), uiText);
+        cv.restore();
     }
 
     private float radOf(Ctl c) {

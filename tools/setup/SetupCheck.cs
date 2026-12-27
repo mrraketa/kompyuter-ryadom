@@ -486,22 +486,39 @@ class SetupCheck
                 && hint.Text.IndexOf("служб",StringComparison.OrdinalIgnoreCase)<0,"mode describes features and privileges");
             var update=(FrameworkElement)main.GetField("updateBtn",ui).GetValue(mw);
             Check(update.Visibility==Visibility.Collapsed && update.Focusable,"no update prompt in preview");
-            var updater=signed.GetType("PhoneCast.Upd",true);
-            int checks=0,asks=0,starts=0;
-            Func<bool> confirm=delegate {asks++;return true;};
-            Func<string> start=delegate {starts++;return "started";};
-            Func<bool> idle=delegate {return false;};
-            Func<bool> viewed=delegate {return true;};
-            Func<bool> late=delegate {return ++checks==2;};
-            Func<bool> decline=delegate {return false;};
-            Check(((string)Invoke(updater,"ConfirmLocal",viewed,confirm,start)).Length>0 && asks==0 && starts==0,"active session preserved");
-            Check(((string)Invoke(updater,"ConfirmLocal",idle,decline,start)).Length==0 && starts==0,"update declined");
-            Check(((string)Invoke(updater,"ConfirmLocal",late,confirm,start)).Length>0 && asks==1 && starts==0,"viewer arrived during confirmation");
-            Check((string)Invoke(updater,"ConfirmLocal",idle,confirm,start)=="started" && asks==2 && starts==1,"local approval starts one update");
+            var run=main.GetMethod("RunManualUpdate",ui);
+            var streamClients=signed.GetType("PhoneCast.Enc",true).GetField("Clients",flags);
+            var input=signed.GetType("PhoneCast.Inp",true).GetField("LastInput",flags);
+            var now=signed.GetType("Tk",true).GetProperty("Now",flags);
+            streamClients.SetValue(null,1);
+            input.SetValue(null,now.GetValue(null,null));
+            int starts=0;
+            Func<string> start=delegate {starts++;return "";};
+            try
+            {
+                Check((bool)main.GetMethod("UpdateInUse",ui).Invoke(mw,null),"stream blocks automatic updates");
+                main.GetField("instBusy",ui).SetValue(mw,true);
+                run.Invoke(mw,new object[]{start});
+                Check(starts==0 && ((TextBlock)main.GetField("updateFeedback",ui).GetValue(mw)).Visibility==Visibility.Visible,
+                    "installation protected, inline feedback");
+                main.GetField("instBusy",ui).SetValue(mw,false);
+                run.Invoke(mw,new object[]{new Func<string>(delegate { return "package error"; })});
+                Check(((TextBlock)main.GetField("updateFeedback",ui).GetValue(mw)).Text=="package error",
+                    "validation error inline, retry possible");
+                run.Invoke(mw,new object[]{start});
+                run.Invoke(mw,new object[]{start});
+                Check(starts==1,"one manual update during remote viewing and input, no confirmation");
+            }
+            finally {streamClients.SetValue(null,0);input.SetValue(null,0);}
             var scroll=mw.Content as ScrollViewer;
             Check(scroll!=null && scroll.VerticalScrollBarVisibility==ScrollBarVisibility.Auto && btn.Focusable,
                 "main window scrolls and upgrade button accepts keyboard focus");
-            var compact=new Size(650,650);
+            Action<string> openPage = delegate(string name) {
+                main.GetMethod("Navigate",ui).Invoke(mw,new object[] { main.GetField(name,ui).GetValue(mw) });
+                scroll.UpdateLayout();
+            };
+            openPage("startupPage");
+            var compact=new Size(650,180);
             scroll.Measure(compact);
             scroll.Arrange(new Rect(compact));
             scroll.UpdateLayout();
@@ -510,9 +527,16 @@ class SetupCheck
             var y=btn.TranslatePoint(new Point(),scroll).Y;
             Check(scroll.ScrollableHeight>0 && y>=0 && y+btn.ActualHeight<=compact.Height,
                 "upgrade button fits after scrolling on small desktop");
+            openPage("updatesPage");
+            // На стенде сетевой канал выключен. Раскрываем ту же карточку, что в рабочей версии.
+            var status=(FrameworkElement)main.GetField("updateStatus",ui).GetValue(mw);
+            ((FrameworkElement)((FrameworkElement)status.Parent).Parent).Visibility=Visibility.Visible;
             update.Visibility=Visibility.Visible;
+            scroll.InvalidateMeasure();
+            scroll.Measure(compact);
+            scroll.Arrange(new Rect(compact));
             scroll.UpdateLayout();
-            scroll.ScrollToBottom();
+            update.BringIntoView();
             scroll.UpdateLayout();
             var updatePos=update.TranslatePoint(new Point(),scroll);
             Check(update.ActualWidth>0 && updatePos.X>=0 && updatePos.X+update.ActualWidth<=compact.Width &&

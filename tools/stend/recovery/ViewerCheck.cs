@@ -35,6 +35,45 @@ class CheckPanel
         return a;
     }
     static void Drain() { Dispatcher.CurrentDispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate{})); }
+    // Настройки проверяем на своей странице с временным профилем, без настоящего телефона.
+    static void CheckQuality(SettingsWindow settings)
+    {
+        var fields=(System.Collections.IDictionary)Get(settings,"videoFields");
+        var rows=(System.Collections.IDictionary)Get(settings,"segs");
+        var preset=(Action<string>)Get(Get(settings,"preset"),"Picked");
+        preset("BAL");
+        preset("OWN");
+        Drain();
+        int i=0;
+        foreach (string key in new[]{"RES","BITRATE","FPS"})
+        {
+            var rail=(Seg)rows[key];
+            var pick=(Action<string>)Get(rail,"Picked");
+            var field=fields[key];
+            var input=(TextBox)Get(field,"Input");
+            var group=(StackPanel)rail.Child;
+            var own=(Border)group.Children[group.Children.Count-2];
+            Require(!input.IsVisible && ((TextBlock)own.Child).Text=="Своё","inline choice "+key);
+            double height=rail.ActualHeight;
+            pick("OWN");
+            Drain();
+            Point pt=input.TranslatePoint(new Point(),rail);
+            Require(input.IsVisible && pt.X>=own.TranslatePoint(new Point(),rail).X+own.ActualWidth
+                && pt.Y>=0 && pt.Y+input.ActualHeight<=height && height==rail.ActualHeight,"same row "+key);
+            string previous=Core.S[key];
+            input.Text="0";
+            settings.FinishNumbers();
+            Require(Core.S[key]==previous && !input.IsVisible,"invalid input restored "+key);
+            pick("OWN");
+            input.Text=new[]{"1744","21","75"}[i];
+            Require(Core.S[key]==previous,"not on each digit "+key);
+            settings.FinishNumbers();
+            Require(Core.S[key]==new[]{"1744","21M","75"}[i++] && input.Visibility==Visibility.Visible,"commit "+key);
+        }
+        Require(!Text(settings.Page).Contains("Применить"),"no extra apply button");
+        preset("BAL");
+        Drain();
+    }
     [STAThread] static int Main()
     {
         try
@@ -54,7 +93,80 @@ class CheckPanel
             w.ShowInTaskbar=false;w.ShowActivated=false;w.Left=-30000; w.Top=-30000; w.WindowStartupLocation=WindowStartupLocation.Manual;
             w.Show();Drain();
             FrameworkElement home=(FrameworkElement)w.Content; Paint(home,"home");
-            Require(Text(home).Contains("Подключиться к другому ПК"),"button when access closed");
+            Require(Text(home).Contains("Другой компьютер") && Text(home).Contains("Подключиться") &&
+                    Text(home).Contains("Настройки") && Text(home).Contains("Журнал программы"),"home actions when access closed");
+            var access = (StackPanel)Get(w,"castOn");
+            Require(!Text(home).Contains("Поставить на телефон") && !Text(access).Contains("Поставить на телефон")
+                && Text(access).Contains("Все способы подключения") && Text(access).Contains("Вход и устройства"),
+                "home keeps links without Android installation");
+            Call(w,"OpenSettings");Drain();
+            Call(w,"OpenDownload");Drain();
+            Require(Text(home).Contains("Установить с ПК") && Text(home).Contains("Скачать для Android"),
+                "Android download with inbound access closed");
+            Call(w,"OpenSettings");Drain();
+            int windows = app.Windows.Count;
+            var pages=(ContentControl)Get(w,"pages");
+            foreach(string method in new[]{"OpenPhoneSettings","OpenSound","OpenSound","OpenGate","OpenBot","OpenLog","OpenWays","OpenLan"})
+            {
+                Call(w,method);Drain();
+                var detail=(MenuWindow)Get(w,"detail");
+                Require(!detail.IsVisible && detail.Page.IsVisible && pages.Content==detail.Page,"embedded "+method);
+                if(method=="OpenPhoneSettings")
+                {
+                    Require(!Text(home).Contains("Установить с ПК") && Text(home).Contains("Проверить связь"),"phone options only");
+                    CheckQuality((SettingsWindow)detail);
+                }
+                w.BackFromDetail();Drain();
+                Require(pages.Content==Get(w,"settingsPage") && app.Windows.Count==windows,"clean return "+method);
+            }
+            Paint(home,"settings");
+            string options=Text(home);
+            foreach (string menu in new[]{"Вход и устройства","Сеть и подключение","Экран телефона на ПК","Звук и микрофон",
+                "Геймпад","Скачать на телефон","Телеграм-бот","Запуск с Windows","Обновления и журнал"})
+                Require(options.Contains(menu),"settings: "+menu);
+            foreach (string key in new[]{"netPage","padPage","startupPage","updatesPage"})
+            {
+                var page=(FrameworkElement)Get(w,key);
+                typeof(MainWindow).GetMethod("Navigate",BindingFlags.NonPublic|BindingFlags.Instance).Invoke(w,new object[]{page});
+                Drain();
+                Require(page.IsVisible && page.ActualWidth>0 && page.ActualHeight>0,"page "+key);
+                if (key=="netPage") {
+                    const string action="Телефон не видит ПК?";
+                    Require(Text(page).Contains(action) && options.Contains("Сеть и подключение") &&
+                        PhoneCast.PrivateLan.HelpPath.Contains("«Настройки» → «Сеть и подключение» → «"+action+"»"),"LAN hint matches settings path");
+                }
+                Call(w,"OpenSettings");Drain();
+            }
+            Require(Get(w,"autoUpdate") is Toggle,"GitHub switch");
+            Call(w,"Home");Drain();
+            Call(w,"OpenGate");Drain();w.BackFromDetail();Drain();
+            Require(pages.Content==Get(w,"homePage"),"devices back to original page");
+            var stats=(StreamStats)Get(w,"stats");
+            // Не запускаем между подстановкой и проверкой таймер главного окна. Без трансляции он закономерно скрывает тестовые числа.
+            stats.ShowValues(2,144,17,"H.264"); stats.UpdateLayout();
+            Require(stats.IsVisible && Text(stats).Contains("144") && Text(stats).Contains("17 мс"),"live metrics");
+            stats.Update(0); Require(!stats.IsVisible,"no stale metrics");
+            Require(Text(home).Contains("Другой компьютер"),"back to main menu");
+            string copied=null;
+            var log=new LogWindow(delegate(string value) {copied=value;});
+            var box=(TextBox)Get(log,"entries");
+            string logSample="Событие 1\r\nвход: логин и пароль заданы (логин «example_user», PBKDF2-SHA256, 123 итераций)\r\nhttps://example.test/?pin=123456";
+            string testlog=Path.Combine(Core.Root,"test-log");
+            string oldlog=PhoneCast.Jr.Dir;
+            try
+            {
+                Directory.CreateDirectory(testlog); PhoneCast.Jr.Dir=testlog;
+                File.WriteAllText(PhoneCast.Jr.StartFile,logSample);
+                Call(log,"Reload");
+                Action<bool> copy=delegate(bool part) {typeof(LogWindow).GetMethod("Copy",BindingFlags.NonPublic|BindingFlags.Instance).Invoke(log,new object[]{part});};
+                copy(false);
+                Require(copied==box.Text && copied.Contains("Событие 1") && !copied.Contains("example_user") &&
+                    !copied.Contains("123456"),"log copies only visible scrubbed text");
+                box.Select(0,7);copy(true); Require(copied=="Событие","copy only selected log text");
+                File.WriteAllText(PhoneCast.Jr.StartFile,"");Call(log,"Reload");copy(false);
+                Require(copied=="Событие" && !((Btn)Get(log,"copyAll")).Enabled,"empty log leaves clipboard unchanged");
+            }
+            finally {PhoneCast.Jr.Dir=oldlog;log.Close();}
             bool on=false;int back=0;
             var panel=PhoneCast.Ryadom.CreateViewer(w,delegate{back++;Call(w,"GoHome");},delegate{},delegate(bool active){on=active;});
             typeof(MainWindow).GetField("viewer",BindingFlags.NonPublic|BindingFlags.Instance).SetValue(w,panel);

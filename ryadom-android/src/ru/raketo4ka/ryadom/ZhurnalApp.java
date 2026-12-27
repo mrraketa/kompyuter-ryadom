@@ -1,13 +1,11 @@
 package ru.raketo4ka.ryadom;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Typeface;
 import android.os.Build;
-import android.widget.ScrollView;
 import android.widget.TextView;
 
 import java.io.File;
@@ -52,27 +50,16 @@ final class ZhurnalApp {
     static void show(Activity a) {
         Zhurnal.w("журнал открыт на экране");
         String txt = Zhurnal.text(SHOW_CHARS);
-        TextView t = Ui.text(a, txt.isEmpty() ? "Журнал пока пуст" : txt, 11, Ui.TEXT2, false);
+        TextView t = Ui.text(a, txt.isEmpty() ? "Журнал пока пуст" : txt, 12, Ui.TEXT, false);
         t.setTypeface(Typeface.MONOSPACE);
         t.setTextIsSelectable(true);
-        int p = Ui.dp(a, 16);
-        t.setPadding(p, Ui.dp(a, 8), p, Ui.dp(a, 8));
-        // Не выше половины экрана: в просмотре окно на весь экран, и длинный журнал
-        // выталкивал кнопки «Закрыть» и «Поделиться» за нижний край.
-        ScrollView sv = new ScrollView(a) {
-            @Override protected void onMeasure(int w, int h) {
-                int max = getResources().getDisplayMetrics().heightPixels / 2;
-                super.onMeasure(w, MeasureSpec.makeMeasureSpec(max, MeasureSpec.AT_MOST));
-            }
-        };
-        sv.addView(t);
-        // Свежее — внизу: сразу к концу.
-        sv.post(() -> sv.fullScroll(ScrollView.FOCUS_DOWN));
-        Ui.show(new AlertDialog.Builder(a)
-                .setTitle("Журнал")
-                .setView(sv)
-                .setPositiveButton("Поделиться", (d, w) -> share(a))
-                .setNegativeButton("Закрыть", null));
+        t.setLineSpacing(0, 1.12f);
+        int p = Ui.dp(a, 12);
+        t.setPadding(p, p, p, p);
+        t.setBackground(Ui.round(Ui.BG, Ui.dp(a, 14)));
+        MenuDialog dialog = new MenuDialog(a, R.drawable.ic_file_text, "Журнал")
+                .content(t).primary("Поделиться", () -> share(a)).close("Закрыть").open();
+        if (dialog != null) dialog.scrollToEnd();
     }
 
     /**

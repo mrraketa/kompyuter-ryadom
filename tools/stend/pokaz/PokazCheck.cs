@@ -142,6 +142,41 @@ static class PokazCheck
         string wifi = Core.MirrorFlags("-s " + Ip + ":5555", false);
         Check(wifi.Contains(" --keyboard=uhid") && wifi.Contains("--video-bit-rate=16M") &&
               !wifi.Contains("--window-borderless"), "Wi-Fi and native window");
+        string parsed;
+        Check(SettingsWindow.ParseVideoNumber("RES","1744",out parsed) && parsed=="1744","own size");
+        Check(SettingsWindow.ParseVideoNumber("BITRATE"," 21 ",out parsed) && parsed=="21M","own bitrate");
+        Check(SettingsWindow.ParseVideoNumber("FPS","075",out parsed) && parsed=="75","own fps");
+        Check(!SettingsWindow.ParseVideoNumber("RES","1280 --arg",out parsed) && parsed==null,"video input digits only");
+        Check(!SettingsWindow.ParseVideoNumber("RES","127",out parsed) &&
+              !SettingsWindow.ParseVideoNumber("RES","8193",out parsed) &&
+              !SettingsWindow.ParseVideoNumber("BITRATE","0",out parsed) &&
+              !SettingsWindow.ParseVideoNumber("BITRATE","201",out parsed) &&
+              !SettingsWindow.ParseVideoNumber("FPS","241",out parsed),"reject out of range settings");
+        Core.S["CODEC"]="h265";Core.S["FPS"]="120";Core.S["BITRATE"]="80M";
+        Core.SelectVideo("FPS","94");
+        string partial=Core.MirrorFlags("-s "+Ip+":5555",true);
+        Check(partial.Contains("--video-bit-rate=16M") && partial.Contains("--max-fps=94"),"own fps keeps auto bitrate limit");
+        Core.SelectVideo("BITRATE","23M");
+        string exact=Core.MirrorFlags("-s "+Ip+":5555",true);
+        Check(exact.Contains("--video-bit-rate=23M") && exact.Contains("--max-fps=94"),"manual video settings over Wi-Fi");
+        Core.S["VIDEOEXACT"]="OFF";
+        Core.SelectVideo("BITRATE","21M");
+        Check(Core.SlowDecode() && !Core.LimitWifi(true),"own bitrate keeps decoder limit");
+        Core.SelectVideo("RES","1752");
+        Check(!Core.LimitWifi(true) && !Core.ExactVideo("FPS"),"resolution keeps other overrides");
+        Core.Defaults();
+        string slow="192.168.1.2:40001", fast="192.168.1.3:40001";
+        string peers=slow+"\tdevice\n"+fast+"\tdevice\n";
+        string dual="NetworkAgentInfo InterfaceName: wlan0 LinkAddresses: [ fe80::1/64,192.168.1.3/24 ] Frequency: 5785MHz, IsPrimary: 1\n"+
+                    "NetworkAgentInfo InterfaceName: wlan1 LinkAddresses: [ 192.168.1.2/24 ] Frequency: 2427MHz, IsPrimary: 0";
+        Func<string,string> same=delegate(string s){return s==fast?"known":"unknown";};
+        Func<string,bool> lan=delegate(string s){return s.StartsWith("192.168.1.");};
+        Check(Pokaz.PrimaryLink(slow,"known",peers,dual,lan,same)==fast,"dual WiFi prefers primary on same phone");
+        Check(Pokaz.PrimaryLink(slow,"different",peers,dual,lan,same)==slow,"no other phone");
+        Check(Pokaz.PrimaryLink(slow,"known",peers,"",lan,same)==slow,"unsupported Android unchanged");
+        Check(Pokaz.PrimaryLink(slow,"known",peers.Replace(fast,""),dual,lan,same)==slow,"no unconnected endpoints");
+        Check(Pokaz.PrimaryLink(slow,"known",peers,dual,delegate{return false;},same)==slow,"no external addresses");
+        Check(Pokaz.PrimaryLink(fast,"known",peers,dual,lan,same)==fast,"keep primary when already selected");
         string target = "-s " + Ip + ":5555";
         Func<string,string> present = delegate(string cmd) { return cmd == "-d get-serialno" ? "ABC123" : "ready"; };
         Check(Core.KeyDevice("PHONE",usb,"-d",present) == "-s ABC123", "USB sticks to selected phone");

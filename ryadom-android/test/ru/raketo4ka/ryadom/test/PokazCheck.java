@@ -18,6 +18,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import ru.raketo4ka.ryadom.net.Api;
 import ru.raketo4ka.ryadom.net.AuthException;
+import ru.raketo4ka.ryadom.net.Discovery;
+import ru.raketo4ka.ryadom.net.MirrorChoices;
 import ru.raketo4ka.ryadom.net.Url;
 import ru.raketo4ka.ryadom.net.Zhurnal;
 
@@ -209,7 +211,32 @@ public final class PokazCheck {
         }
     }
 
+    static void mirrorChoices() {
+        var home = new ru.raketo4ka.ryadom.net.Pc("ПК","http://192.168.1.5:8787","","home");
+        var laptop = new ru.raketo4ka.ryadom.net.Pc("ПК","http://192.168.1.6:8787","","laptop");
+        var saved = Arrays.asList(home, laptop);
+        var a = Discovery.parse("192.168.1.5", "{\"name\":\"ПК\",\"port\":8787}");
+        var b = Discovery.parse("192.168.1.6", "{\"name\":\"ПК\",\"port\":8787}");
+        var c = Discovery.parse("192.168.1.7", "{\"name\":\"ПК\",\"port\":8787}");
+        var hits = Arrays.asList(a,b,c);
+        a.sigAt = b.sigAt = 999;
+        c.sigAt = 1000;
+        b.signed.add("other");
+        ok(MirrorChoices.current(saved,hits,1000,100).isEmpty(), "Показ экрана не выбирает ПК по имени или совпадению IP");
+        a.signed.add(home.token);
+        c.signed.add(home.token);
+        var one = MirrorChoices.current(saved,hits,1000,100);
+        ok(one.size()==1 && one.get(0).pc==home && one.get(0).hit==c, "Для одного ПК с двумя адресами выбираем свежий ответ");
+        b.signed.add(laptop.token);
+        ok(MirrorChoices.current(saved,hits,1000,100).size()==2, "Два связанных ПК с одинаковым именем требуют выбора");
+        laptop.training = true;
+        ok(MirrorChoices.current(saved,hits,1000,100).size()==1, "Учебный VPS исключён из показа по Wi-Fi");
+        laptop.training = false;
+        ok(MirrorChoices.current(saved,hits,1100,100).isEmpty(), "После истечения срока ответа не запрашиваем показ");
+    }
+
     public static void main(String[] a) throws Exception {
+        mirrorChoices();
         Zhurnal.open(java.nio.file.Files.createTempDirectory("ryadom-pokaz").toFile());
 
         System.out.println("== ответ компьютера доходит до телефона");

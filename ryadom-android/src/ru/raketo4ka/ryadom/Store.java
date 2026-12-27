@@ -199,6 +199,8 @@ final class Store {
     String str(String k) { return sp.getString(k, ""); }
 
     /** Пустая строка — убрать ключ. commit, а не apply: пишет приёмник, после которого процесс могут сразу убить. */
+    // Ползунок качества обновляется много раз за кадр. Запись на диск — вне UI.
+    void putProfile(String key,QSet q) { sp.edit().putString(key,q.save()).apply(); }
     void putStr(String k, String v) {
         if (v == null || v.isEmpty()) sp.edit().remove(k).commit();
         else sp.edit().putString(k, v).commit();

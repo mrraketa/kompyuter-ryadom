@@ -129,13 +129,15 @@ public final class AdbWifi extends JobService {
         } catch (PackageManager.NameNotFoundException e) {
             return false;
         }
-        st.commitLong(HINTED, boot);
-        Zhurnal.w("отладка по Wi-Fi: после включения телефона приложение само не запустилось (BOOT_COMPLETED не пришёл, "
-                + Build.MANUFACTURER + ") — прошивка не даёт автозапуск, подсказываю");
         return true;
     }
 
-    /** Экран автозапуска своей прошивки; нет такого — сведения о приложении (там «Батарея» и автозапуск). */
+    static void markHintShown(Context c) {
+        long boot = bootCount(c);
+        if (boot >= 0) new Store(c).commitLong(HINTED, boot);
+        Zhurnal.w("отладка по Wi-Fi: показана подсказка про автозапуск после перезагрузки");
+    }
+
     static void openAutostart(Activity a) {
         String[][] ways = {
                 { "com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity" },

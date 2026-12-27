@@ -25,14 +25,14 @@ static class T
     public static Brush Bg, Card, CardHover, Text, SubText, Line, Accent, AccentHover, AccentText, Sel, MonoBg, Press, Track, Outline, Err, Link, Disabled;
     public static FontFamily UI, Icons, Mono;
 
-    // Шкала кеглей — шесть ступеней. Раньше их было четырнадцать, соседние
+    // Шкала кеглей. Note — пояснение под заголовком строки. Раньше их было четырнадцать, соседние
     // отличались на полпикселя: глаз такой разницы не видит, и иерархия
     // держалась только на цвете. Ступени — как в Windows 11 (12/14/18/20),
     // но для значений есть 16: адрес в 18 полужирным не влезал в колонку.
     // Cap — подписи и пояснения, Body — основной текст и кнопки, Value —
     // адреса и состояния, Large — заголовки карточек, Subtitle — заголовки
     // окон, Title — название программы и коды доступа.
-    public const double Cap = 12, Body = 14, Value = 16, Large = 18, Subtitle = 20, Title = 26;
+    public const double Cap = 12, Note = 13, Body = 14, Value = 16, Large = 18, Subtitle = 20, Title = 26;
 
     static SolidColorBrush B(int rgb)
     {
@@ -130,6 +130,12 @@ class Btn : Border
         };
     }
 
+    public void UseKeys()
+    {
+        PcMenu.Keys(this, tb.Text, delegate { if (Enabled && Clicked != null) Clicked(this, EventArgs.Empty); });
+        GotKeyboardFocus += delegate { BorderBrush = T.Accent; BringIntoView(); };
+        LostKeyboardFocus += delegate { Paint(Enabled && IsMouseOver); };
+    }
     public void SetGlyph(string glyph, double size)
     {
         tb.Text = glyph; tb.FontFamily = T.Icons; tb.FontSize = size;
@@ -138,6 +144,7 @@ class Btn : Border
     public void SetText(string s)
     {
         tb.Text = s; tb.FontFamily = T.UI; tb.FontSize = T.Body;
+        if (Focusable) System.Windows.Automation.AutomationProperties.SetName(this, s);
     }
 
     // Синей делаем только ту кнопку, которая сейчас сработает. Если телефона
@@ -339,7 +346,7 @@ static class Core
 {
     public static string Root, ProgDir, TxtDir, CfgFile, StFile, WfFile, Adb, Scr;
     public static Dictionary<string, string> S = new Dictionary<string, string>();
-    public static readonly string[] Order = { "MODE","APP","APPNAME","RES","BITRATE","CODEC","FPS","SOUND","MOUSE","KEYBOARD","AWAKE","SCREENOFF","ONTOP","FULLSCR","TOUCHES","CONN","BACKDROP","SND","SNDQ","MICBOTH","PADLOCAL","PADSPEED","PADSCROLL","PADFINE","PADDZ","VDD","CODECV","BTNHIDE" };
+    public static readonly string[] Order = { "MODE","APP","APPNAME","RES","BITRATE","CODEC","FPS","SOUND","MOUSE","KEYBOARD","AWAKE","SCREENOFF","ONTOP","FULLSCR","TOUCHES","CONN","BACKDROP","SND","SNDQ","MICBOTH","PADLOCAL","PADSPEED","PADSCROLL","PADFINE","PADDZ","VDD","CODECV","BTNHIDE","VIDEOEXACT" };
 
     public static void Init()
     {
@@ -474,7 +481,7 @@ static class Core
 
     public static void Defaults()
     {
-        S["MODE"]="SCREEN"; S["APP"]=""; S["APPNAME"]=""; S["RES"]="NATIVE"; S["BITRATE"]="32M";
+        S["VIDEOEXACT"]="OFF"; S["MODE"]="SCREEN"; S["APP"]=""; S["APPNAME"]=""; S["RES"]="NATIVE"; S["BITRATE"]="32M";
         S["CODEC"]="h264"; S["FPS"]="120"; S["SOUND"]="ON"; S["MOUSE"]="NORMAL"; S["AWAKE"]="ON";
         S["SCREENOFF"]="OFF"; S["ONTOP"]="OFF"; S["FULLSCR"]="OFF"; S["TOUCHES"]="OFF";
         S["KEYBOARD"]="PHONE"; S["CONN"]="USB"; S["BACKDROP"]="GLOWGLASS"; S["BTNHIDE"]="ON";
@@ -515,10 +522,22 @@ static class Core
     // разрешении идёт не быстрее 60 кадров (13,4 мс укладываются в 16,7).
     // AV1 не предлагаем: аппаратно телефоны его почти не сжимают, программно
     // тот же vivo дал 30 кадров и сам уменьшил картинку до 884x1920.
+    // Свой FPS не снимает ограничение потока и наоборот. ON означает оба.
+    public static bool ExactVideo(string key)
+    {
+        return S["VIDEOEXACT"] == "ON" || S["VIDEOEXACT"] == key;
+    }
+    public static void SelectVideo(string key, string value)
+    {
+        S[key] = value;
+        if (key == "FPS" || key == "BITRATE")
+            S["VIDEOEXACT"] = ExactVideo(key == "FPS" ? "BITRATE" : "FPS") ? "ON" : key;
+    }
+
     public static bool SlowDecode()
     {
         int f;
-        return S["CODEC"] == "h265" && S["RES"] == "NATIVE" && S["MODE"] == "SCREEN" &&
+        return !ExactVideo("FPS") && S["CODEC"] == "h265" && S["RES"] == "NATIVE" && S["MODE"] == "SCREEN" &&
                int.TryParse(S["FPS"], out f) && f > 60;
     }
 
@@ -727,13 +746,16 @@ static class Core
 
     // Ключи scrcpy для этого канала. Окно с фоном (host) — своё: scrcpy в нём без
     // рамки, поверх всех и весь экран умеет наше окно, а сам scrcpy открывается за
-    // краем экрана, чтобы не мелькнуть до переезда. По Wi-Fi поток не больше
-    // 16 Мбит/с: 80 — это под кабель, даже быстрый домашний Wi-Fi телефона даёт
-    // через adb около 100 Мбит/с с провалами, и лишнее копится очередью.
+    // краем экрана, чтобы не мелькнуть до переезда. Старые настройки и готовые
+    // профили сохраняют защиту от очереди по Wi-Fi. Ручные значения передаём как есть.
+    public static bool LimitWifi(bool wifi)
+    {
+        return wifi && !ExactVideo("BITRATE") && Mbit(S["BITRATE"]) > 16;
+    }
     public static string MirrorFlags(string sel, bool host)
     {
         string flags = BuildFlags();
-        if (sel != "-d" && Mbit(S["BITRATE"]) > 16)
+        if (LimitWifi(sel != "-d"))
             flags = flags.Replace("--video-bit-rate=" + S["BITRATE"], "--video-bit-rate=16M");
         if (host) flags = flags.Replace(" --always-on-top", "").Replace(" --fullscreen", "") +
                           " --window-borderless --window-x=-30000 --window-y=-30000";
@@ -819,10 +841,10 @@ static class Core
         {
             // Окно загрузки закрыли или отменили — предлагаем ещё раз.
             if (PhoneCast.Chasti.Offer(true)) return false;
-            MessageBox.Show("В папке program не хватает файла " +
+            PcDialog.Info(null, "В папке program не хватает файла " +
                 (File.Exists(Scr) ? "adb.exe" : "scrcpy.exe") +
                 ".\n\nПереустанови программу: распакуй папку целиком, а не отдельные файлы.",
-                "Не хватает файла", MessageBoxButton.OK, MessageBoxImage.Warning);
+                "Не хватает файла", true);
             return false;
         }
         // Просьбу с телефона уже приняли и проверили в фоне. Повторный выбор
@@ -839,8 +861,8 @@ static class Core
                       "Воткни кабель и переключи «Как подключаться» — адрес запишется сам.")
                 : "Проверь: воткнут ли кабель и включена ли на телефоне отладка по USB.\n\n" +
                   "На телефоне при первом подключении надо разрешить отладку — там появляется окошко.";
-            MessageBox.Show("Телефон не найден.\n\n" + why,
-                "Нет телефона", MessageBoxButton.OK, MessageBoxImage.Warning);
+            PcDialog.Info(null, "Телефон не найден.\n\n" + why,
+                "Нет телефона", true);
             return false;
         }
         try
@@ -855,7 +877,7 @@ static class Core
         }
         catch (Exception ex)
         {
-            MessageBox.Show("Не удалось запустить: " + ex.Message, "Ошибка");
+            PcDialog.Info(null, "Не удалось запустить: " + ex.Message, "Ошибка");
             return false;
         }
     }
@@ -2560,6 +2582,7 @@ class PhoneFrame : Window
         panel.SnapsToDevicePixels = true;
     }
 
+    internal bool ByWifi { get { return sel != "-d"; } }
     void TogglePanel() { if (panelOpen) ClosePanel(); else OpenPanel(); }
 
     void OpenPanel()
@@ -2573,6 +2596,7 @@ class PhoneFrame : Window
             setw.Content = null;
             panel.Child = body;
         }
+        setw.SyncQuality();
         panelOpen = true;
         UpdateBar();
         keyBtn.IsEnabled = false;
@@ -2595,6 +2619,7 @@ class PhoneFrame : Window
     public void ClosePanel()
     {
         if (!panelOpen) return;
+        if (setw != null) setw.FinishNumbers();
         panelOpen = false;
         UpdateBar();
         keyBtn.IsEnabled = true;
@@ -2915,17 +2940,442 @@ class ValIcon : Panel
     }
 }
 
-// Главное окно. Устроено по образцу зрелых программ удалённого доступа
-// (AnyDesk, TeamViewer, Chrome Remote Desktop, «Связь с телефоном»): то, что
-// нужно чаще всего — «как ко мне подключиться», — лежит на первом экране
-// крупно, с QR-кодом и кнопками «Копировать»; открыть и закрыть доступ —
-// переключатель там же, с подписью состояния; настройки — отдельной кнопкой.
-//
-// Раньше здесь было четыре одинаковые плитки, и каждая при нажатии делала
-// своё: первая сразу запускала зеркало, вторая и третья открывали окна,
-// четвёртая — настройки. «Компьютер → телефон» и «Ноутбук → пульт» при этом
-// были одним и тем же доступом, разложенным на две плитки и два окна, а адрес
-// с кодом виднелись только мелкой строкой.
+// Общие пропорции главной страницы и настроек. Все значки в сетке 24×24,
+// в том числе на компьютерах без Segoe Fluent Icons.
+static class PcMenu
+{
+    public enum Icon { Phone, Desktop, Lock, Network, Audio, Pad, Telegram, Power, Update, Back, Next, Eye, Hidden, Log, Download, Warning, Info, Search }
+    static string Drawing(Icon kind)
+    {
+        switch (kind)
+        {
+            case Icon.Warning: return "M10 4Q12 .5 14 4L22 18Q23.5 21 20 21H4Q.5 21 2 18ZM12 9V13.5M12 17V17.2";
+            case Icon.Info: return "M12 2A10 10 0 1 1 11.99 2ZM12 11V17M12 7V7.25";
+            case Icon.Search: return "M10 3A7 7 0 1 1 9.99 3ZM15.5 15.5L21 21";
+            case Icon.Download: return "M12 3V15M6.8 9.9L12 15.2L17.2 9.9M3 15V19Q3 21 5 21H19Q21 21 21 19V15";
+            case Icon.Phone: return "M8 2H16Q18.5 2 18.5 4.5V19.5Q18.5 22 16 22H8Q5.5 22 5.5 19.5V4.5Q5.5 2 8 2ZM10.5 18.8H13.5";
+            case Icon.Desktop: return "M4 4H20Q22 4 22 6V15Q22 17 20 17H4Q2 17 2 15V6Q2 4 4 4ZM12 17V20.5M7.5 20.5H16.5";
+            case Icon.Lock: return "M5 11Q5 9 7 9H17Q19 9 19 11V19Q19 21 17 21H7Q5 21 5 19ZM8 9V6.5A4 4 0 1 1 16 6.5V9M12 14V16";
+            case Icon.Network: return "M2 12A10 10 0 1 0 22 12A10 10 0 1 0 2 12ZM12 2C6.5 6 6.5 18 12 22C17.5 18 17.5 6 12 2M3 8.5H21M3 15.5H21";
+            case Icon.Audio: return "M3 9H7L12 4.5V19.5L7 15H3ZM16 8.5Q19 12 16 15.5M19 5.5Q24.5 12 19 18.5";
+            case Icon.Pad: return "M9 5.3C5.8 4.3 3.8 5.9 2.9 9.6C2.1 12.9 .7 18.7 2.9 19.4Q4 20 5.5 18.4L8.5 15.1H15.5L18.5 18.4Q20 20 21.1 19.4C23.3 18.7 21.9 12.9 21.1 9.6C20.2 5.9 18.2 4.3 15 5.3Q12 6.2 9 5.3ZM5.4 10.4H9.5M7.45 8.35V12.45M15 11.5H15.45M17.5 9H17.95";
+            case Icon.Telegram: return "M2.3 10.7L20.8 3.3Q22.4 2.8 22 4.6L18.8 20Q18.5 21.6 17 20.7L10.9 16.2L8 18.8L7.8 13.7L2.3 12Q.5 11.5 2.3 10.7Z M7.8 13.7L17 7.5L10.9 14.5V16.2";
+            case Icon.Power: return "M12 2V12M7.4 5.3A8.7 8.7 0 1 0 16.6 5.3";
+            case Icon.Update: return "M3.5 10A9 9 0 0 1 20 7.8L21 9M21 4V9H16M20.5 14A9 9 0 0 1 4 16.2L3 15M3 20V15H8";
+            case Icon.Back: return "M20 12H4M11 5L4 12L11 19";
+            case Icon.Next: return "M9 5L16 12L9 19";
+            case Icon.Eye: return "M1.5 12Q12 -3 22.5 12Q12 27 1.5 12ZM9 12A3 3 0 1 0 15 12A3 3 0 1 0 9 12Z";
+            case Icon.Hidden: return "M3 3L21 21M9 5Q16 3 22.5 12L19.5 15.5M5 8Q3 9.5 1.5 12Q9 22.5 16.4 18M9 10.5A3.3 3.3 0 0 0 13.5 15";
+            case Icon.Log: return "M6 2.5H18Q20 2.5 20 4.5V19.5Q20 21.5 18 21.5H6Q4 21.5 4 19.5V4.5Q4 2.5 6 2.5ZM8 8H16M8 12H16M8 16H13";
+            default: throw new ArgumentOutOfRangeException("kind");
+        }
+    }
+    public static Viewbox Mark(Icon kind, Brush color, double size)
+    {
+        var path = new System.Windows.Shapes.Path {
+            Data = Geometry.Parse(Drawing(kind)), Stroke = color, StrokeThickness = kind == Icon.Next ? 2 : kind == Icon.Pad ? 1.55 : 1.75,
+            StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round, StrokeLineJoin = PenLineJoin.Round,
+            Width = 24, Height = 24 };
+        return new Viewbox { Width = size, Height = size, Child = path, IsHitTestVisible = false };
+    }
+    public static void Keys(FrameworkElement item, string label, Action run)
+    {
+        item.Focusable = true;
+        System.Windows.Automation.AutomationProperties.SetName(item, label);
+        item.KeyDown += delegate(object sender, KeyEventArgs e)
+        {
+            if (e.Key != Key.Enter && e.Key != Key.Space) return;
+            e.Handled = true;
+            if (!e.IsRepeat && item.IsEnabled) run();
+        };
+    }
+    public static TextBlock Link(string label, Action run)
+    {
+        var link = UI.Link(label, T.Body, run);
+        link.HorizontalAlignment = HorizontalAlignment.Left;
+        link.VerticalAlignment = VerticalAlignment.Center;
+        link.Padding = new Thickness(2, 6, 2, 6);
+        Keys(link, label, run);
+        return link;
+    }
+    public static Btn Button(string text, bool primary, Action run)
+    {
+        var b = new Btn(text, primary);
+        b.Clicked += delegate { run(); };
+        b.UseKeys();
+        return b;
+    }
+    public static Grid Pair(FrameworkElement left, FrameworkElement right)
+    {
+        var g = new Grid();
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        left.VerticalAlignment = right.VerticalAlignment = VerticalAlignment.Center;
+        Grid.SetColumn(right, 1);
+        g.Children.Add(left);
+        g.Children.Add(right);
+        return g;
+    }
+    public static StackPanel Page(string title, Action back)
+    {
+        var p = new StackPanel { Margin = new Thickness(24, 18, 24, 18) };
+        var h = new DockPanel();
+        if (back != null)
+        {
+            var b = Button("Назад", false, back);
+            b.Width = b.Height = 36;
+            b.Padding = new Thickness(0);
+            b.Child = Mark(Icon.Back, T.Text, 20);
+            b.ToolTip = "Назад (Esc)";
+            b.Margin = new Thickness(0, 0, 12, 0);
+            h.Children.Add(b);
+        }
+        var t = UI.Tx(title, T.Title, T.Text, true);
+        t.VerticalAlignment = VerticalAlignment.Center;
+        h.Children.Add(t);
+        p.Children.Add(h);
+        return p;
+    }
+    public static void Section(StackPanel page, string title, Border group)
+    {
+        var name = UI.Tx(title, T.Large, T.Text, true);
+        name.Margin = new Thickness(1, 16, 0, 8);
+        page.Children.Add(name);
+        page.Children.Add(group);
+    }
+    public static Border List(params FrameworkElement[] rows)
+    {
+        var p = new StackPanel();
+        foreach (var row in rows)
+        {
+            if (p.Children.Count != 0)
+                p.Children.Add(new Border { Height = 1, Background = T.Line, Margin = new Thickness(70, 0, 16, 0) });
+            p.Children.Add(row);
+        }
+        var card = MainWindow.Card(p);
+        card.Padding = new Thickness(3);
+        return card;
+    }
+    public static TextBlock Description(string text)
+    {
+        var t = UI.Tx(text, T.Body, T.SubText, false);
+        t.Margin = new Thickness(0, 2, 0, 0);
+        t.LineHeight = 20;
+        t.TextWrapping = TextWrapping.Wrap;
+        t.TextTrimming = TextTrimming.None;
+        return t;
+    }
+    public static Border Item(Icon kind, string title, string subtitle, Action open)
+    {
+        return Item(kind, title, Description(subtitle), null, open);
+    }
+    public static Border Item(Icon kind, string title, FrameworkElement desc, FrameworkElement button, Action open)
+    {
+        var content = new StackPanel();
+        content.Children.Add(UI.Tx(title, T.Value, T.Text, true));
+        content.Children.Add(desc);
+        content.Margin = new Thickness(12, 0, 12, 0);
+        var tile = new Border { Width = 42, Height = 42, CornerRadius = new CornerRadius(10),
+            Background = T.Sel, Child = Mark(kind, T.Link, kind == Icon.Pad ? 27 : 24), VerticalAlignment = VerticalAlignment.Center };
+        var line = new DockPanel();
+        line.Children.Add(tile);
+        line.Children.Add(Pair(content, button ?? Mark(Icon.Next, T.SubText, 16)));
+        var row = new Border { CornerRadius = new CornerRadius(10), Padding = new Thickness(12, 9, 12, 9),
+            Background = Brushes.Transparent, BorderThickness = new Thickness(1), Child = line };
+        if (open == null) return row;
+        row.Cursor = Cursors.Hand;
+        Keys(row, title, open);
+        row.GotKeyboardFocus += delegate { row.BorderBrush = T.Accent; row.BringIntoView(); };
+        row.LostKeyboardFocus += delegate { row.BorderBrush = null; };
+        bool pressed = false;
+        row.MouseEnter += delegate { row.Background = T.CardHover; };
+        row.MouseLeave += delegate { pressed = false; row.Background = Brushes.Transparent; };
+        row.MouseLeftButtonDown += delegate { pressed = true; row.Background = T.Press; };
+        row.MouseLeftButtonUp += delegate
+        {
+            if (!pressed) return;
+            pressed = false;
+            row.Background = Brushes.Transparent;
+            open();
+        };
+        return row;
+    }
+}
+
+// Главное окно и страницы настроек используют один ScrollViewer.
+// В основной программе раздел использует её заголовок, прокрутку и историю.
+// Самостоятельные окна остаются для отдельного запуска и мастеров.
+abstract class MenuWindow : Window
+{
+    readonly MainWindow parent;
+    internal StackPanel Page { get; private set; }
+    protected bool Embedded { get { return parent != null; } }
+    protected Window DialogOwner { get { return parent != null ? (Window)parent : this; } }
+    protected MenuWindow(MainWindow owner) { parent = owner; }
+    protected StackPanel MakePage(string title, Thickness margin)
+    {
+        if (Embedded) return Page = PcMenu.Page(title, parent.BackFromDetail);
+        var panel = new StackPanel { Margin = margin };
+        panel.Children.Add(UI.Tx(title, T.Title, T.Text, true));
+        return panel;
+    }
+}
+
+// Общая область для коротких окон. Прокручивается содержимое, действия
+// остаются на месте даже при крупном масштабе или длинной ошибке.
+static class PcDialog
+{
+    public static void Frame(Window window, StackPanel body, FrameworkElement actions)
+    {
+        var work = SystemParameters.WorkArea;
+        window.MaxWidth = work.Width;
+        window.MaxHeight = work.Height;
+        window.SizeToContent = SizeToContent.Height;
+        window.UseLayoutRounding = true;
+        window.Resources[typeof(System.Windows.Controls.Primitives.ScrollBar)] = UI.ThinScroll();
+        body.Margin = new Thickness(24, 20, 24, 18);
+        var root = new DockPanel();
+        actions.Margin = new Thickness(0);
+        actions.HorizontalAlignment = HorizontalAlignment.Right;
+        var bottom = new Border { Child = actions, Padding = new Thickness(20, 12, 24, 14),
+            Background = T.Card, BorderBrush = T.Line, BorderThickness = new Thickness(0, 1, 0, 0) };
+        DockPanel.SetDock(bottom, Dock.Bottom);
+        root.Children.Add(bottom);
+        root.Children.Add(new ScrollViewer { Content = body, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Focusable = false });
+        window.Content = root;
+    }
+
+
+    // В обычном окне — две прокручиваемые колонки. На узком экране шаг
+    // читается сверху вниз, а переходы остаются под содержимым.
+    public static void FitGuide(Window window, Grid root, double width)
+    {
+        window.MaxWidth = width;
+        window.MaxHeight = SystemParameters.WorkArea.Height;
+        if (width >= 920 || root.RowDefinitions.Count > 0) return;
+        var left = (Border)root.Children[0];
+        var right = (Grid)root.Children[1];
+        left.Padding = new Thickness(20, 16, 20, 16);
+        right.Margin = new Thickness(18, 16, 18, 16);
+        if (width >= 740)
+        {
+            root.ColumnDefinitions[0].Width = new GridLength(Math.Floor(width * .43));
+            return;
+        }
+        var bar = (StackPanel)right.Children[right.Children.Count - 1];
+        var actions = new WrapPanel { HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(16, 8, 16, 12) };
+        while (bar.Children.Count != 0)
+        {
+            var b = (FrameworkElement)bar.Children[0];
+            bar.Children.RemoveAt(0);
+            b.Margin = new Thickness(8, 4, 0, 0);
+            actions.Children.Add(b);
+        }
+        right.Children.Remove(bar);
+        root.Children.Clear();
+        root.ColumnDefinitions.Clear();
+        root.RowDefinitions.Add(new RowDefinition());
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        // Одна прокрутка для всей страницы. Вложенные области перехватывают колесо.
+        var leftScroll = left.Child as ScrollViewer;
+        if (leftScroll != null)
+        {
+            var content = (UIElement)leftScroll.Content;
+            leftScroll.Content = null;
+            left.Child = content;
+        }
+        if (right.Children.Count > 0 && right.Children[0] is ScrollViewer)
+        {
+            var inner = (ScrollViewer)right.Children[0];
+            var content = (Border)inner.Content;
+            inner.Content = null;
+            content.Margin = inner.Margin;
+            right.Children.RemoveAt(0);
+            right.Children.Add(content);
+        }
+        var page = new StackPanel();
+        page.Children.Add(left);
+        page.Children.Add(right);
+        var scroll = new ScrollViewer { Content = page, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Focusable = false };
+        root.Children.Add(scroll);
+        Grid.SetRow(actions, 1);
+        root.Children.Add(actions);
+    }
+
+    public static FrameworkElement Heading(PcMenu.Icon kind, string title, bool warning = false)
+    {
+        var head = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
+        head.Children.Add(new Border { Width = 38, Height = 38, Background = warning ? T.Card : T.Sel,
+            CornerRadius = new CornerRadius(10), Margin = new Thickness(0, 0, 11, 0),
+            Child = PcMenu.Mark(kind, warning ? T.Err : T.Link, 22) });
+        var name = UI.Tx(title, T.Subtitle, T.Text, true);
+        name.TextWrapping = TextWrapping.Wrap;
+        name.TextTrimming = TextTrimming.None;
+        name.VerticalAlignment = VerticalAlignment.Center;
+        head.Children.Add(name);
+        return head;
+    }
+
+    public static Border Field(Control input, string name)
+    {
+        System.Windows.Automation.AutomationProperties.SetName(input, name);
+        input.Foreground = T.Text;
+        input.Background = Brushes.Transparent;
+        input.BorderThickness = new Thickness(0);
+        input.Padding = new Thickness(10, 0, 10, 0);
+        input.VerticalContentAlignment = VerticalAlignment.Center;
+        var frame = new Border { CornerRadius = new CornerRadius(8), Background = T.Card,
+            Height = 40, BorderBrush = T.Outline, BorderThickness = new Thickness(1), Child = input };
+        input.GotKeyboardFocus += delegate { frame.BorderBrush = T.Link; };
+        input.LostKeyboardFocus += delegate { frame.BorderBrush = T.Outline; };
+        return frame;
+    }
+
+    // Сохраняем CheckBox с его поддержкой клавиатуры, озвучивания и щелчка по подписи.
+    static ControlTemplate switchStyle;
+    public static void Switch(CheckBox box, string name, FrameworkElement label)
+    {
+        if (switchStyle == null)
+            switchStyle = (ControlTemplate)System.Windows.Markup.XamlReader.Parse(
+                "<ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='CheckBox'>" +
+                "<DockPanel Background='Transparent'><Border DockPanel.Dock='Right' x:Name='ring' CornerRadius='16' Padding='2' BorderThickness='1' Margin='10,0,0,0' VerticalAlignment='Center'>" +
+                "<Border x:Name='rail' Background='{TemplateBinding Background}' BorderBrush='{TemplateBinding BorderBrush}' BorderThickness='1.5' CornerRadius='13' Width='46' Height='26'>" +
+                "<Border x:Name='dot' Background='{TemplateBinding BorderBrush}' Width='14' Height='14' CornerRadius='10' Margin='4,0' HorizontalAlignment='Left'/></Border></Border>" +
+                "<ContentPresenter VerticalAlignment='Center'/></DockPanel><ControlTemplate.Triggers>" +
+                "<Trigger Property='IsChecked' Value='True'><Setter TargetName='rail' Property='Background' Value='{Binding Foreground, RelativeSource={RelativeSource TemplatedParent}}'/>" +
+                "<Setter TargetName='rail' Property='BorderThickness' Value='0'/><Setter TargetName='dot' Property='HorizontalAlignment' Value='Right'/>" +
+                "<Setter TargetName='dot' Property='Width' Value='20'/><Setter TargetName='dot' Property='Height' Value='20'/><Setter TargetName='dot' Property='Margin' Value='3,0'/>" +
+                "<Setter TargetName='dot' Property='Background' Value='White'/></Trigger>" +
+                "<Trigger Property='IsKeyboardFocused' Value='True'><Setter TargetName='ring' Property='BorderBrush' Value='{Binding Foreground, RelativeSource={RelativeSource TemplatedParent}}'/></Trigger>" +
+                "</ControlTemplate.Triggers></ControlTemplate>");
+        box.Background = T.Card;
+        box.BorderBrush = T.Outline;
+        box.Foreground = T.Link;
+        box.Cursor = Cursors.Hand;
+        box.Content = label;
+        box.Template = switchStyle;
+        System.Windows.Automation.AutomationProperties.SetName(box, name);
+    }
+
+    public static void StyleButton(Button b, string label, bool primary)
+    {
+        b.Content = label; b.FontSize = T.Body; b.MinWidth = primary ? 112 : 92; b.Height = 40;
+        b.FontWeight = primary ? FontWeights.SemiBold : FontWeights.Normal;
+        b.Padding = new Thickness(16, 0, 16, 0); b.Cursor = Cursors.Hand;
+        b.Background = primary ? T.Link : T.Card; b.Foreground = primary ? T.Card : T.Text;
+        b.BorderBrush = primary ? T.Link : T.Outline;
+        var border = new FrameworkElementFactory(typeof(Border));
+        border.SetValue(Border.CornerRadiusProperty, new CornerRadius(8));
+        border.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+        border.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
+        border.SetValue(Border.BorderBrushProperty, new TemplateBindingExtension(Control.BorderBrushProperty));
+        border.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Control.PaddingProperty));
+        var content = new FrameworkElementFactory(typeof(ContentPresenter));
+        content.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+        content.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        border.AppendChild(content);
+        var template = new ControlTemplate(typeof(Button)) { VisualTree = border };
+        foreach (var prop in new[] { Button.IsMouseOverProperty, Button.IsKeyboardFocusedProperty })
+        {
+            var hover = new Trigger { Property = prop, Value = true };
+            hover.Setters.Add(new Setter(Control.BackgroundProperty, primary ? (Brush)new SolidColorBrush(Color.FromRgb(17,85,153)) : T.Sel));
+            hover.Setters.Add(new Setter(Control.BorderBrushProperty, primary ? T.Text : T.Link));
+            template.Triggers.Add(hover);
+        }
+        b.Template = template;
+    }
+
+    internal static Window Message(Window owner, string title, string text, string action, bool warning)
+    {
+        var dialog = new Window { ResizeMode = ResizeMode.NoResize };
+        UI.Setup(dialog, "Компьютер рядом", 492, 300);
+        if (owner != null && owner.IsVisible)
+        {
+            dialog.Owner = owner;
+            dialog.WindowStartupLocation = WindowStartupLocation.CenterOwner;
+            dialog.ShowInTaskbar = false;
+        }
+        var body = new StackPanel();
+        body.Children.Add(Heading(warning ? PcMenu.Icon.Warning : PcMenu.Icon.Info, title, warning));
+        var note = PcMenu.Description(text);
+        note.Foreground = T.Text;
+        body.Children.Add(note);
+        var buttons = new WrapPanel();
+        var dismiss = new Button { IsCancel = true };
+        StyleButton(dismiss, action == null ? "Закрыть" : "Отмена", action == null);
+        buttons.Children.Add(dismiss);
+        if (action != null)
+        {
+            var accept = new Button { Margin = new Thickness(10, 0, 0, 0) };
+            StyleButton(accept, action, true);
+            accept.Click += delegate { dialog.DialogResult = true; };
+            buttons.Children.Add(accept);
+        }
+        // Enter при открытии не должен менять доступ, удалять или передавать данные.
+        dialog.Loaded += delegate { dismiss.Focus(); };
+        Frame(dialog, body, buttons);
+        return dialog;
+    }
+    public static bool Ask(Window owner, string text, string title, string action, bool warning)
+    {
+        return Message(owner, title, text, action, warning).ShowDialog() == true;
+    }
+    public static void Info(Window owner, string text, string title, bool warning = false)
+    {
+        Message(owner, title, text, null, warning).ShowDialog();
+    }
+}
+
+class StreamStats : Border
+{
+    readonly TextBlock[] values = new TextBlock[4];
+    public StreamStats()
+    {
+        Visibility = Visibility.Collapsed;
+        Background = T.Sel;
+        CornerRadius = new CornerRadius(10);
+        Margin = new Thickness(0, 11, 0, 2);
+        Padding = new Thickness(0, 8, 0, 8);
+        var grid = new Grid();
+        var labels = new[] { "Подключено", "Кадров/с", "Задержка", "Видео" };
+        for (int i = 0; i < labels.Length; i++)
+        {
+            grid.ColumnDefinitions.Add(new ColumnDefinition());
+            var cell = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center };
+            var title = UI.Tx(labels[i], T.Note, T.SubText, false);
+            title.HorizontalAlignment = HorizontalAlignment.Center;
+            var value = values[i] = UI.Tx("", T.Large, i == 0 ? T.Link : T.Text, true);
+            value.HorizontalAlignment = HorizontalAlignment.Center;
+            System.Windows.Documents.Typography.SetNumeralAlignment(value, FontNumeralAlignment.Tabular);
+            cell.Children.Add(title);
+            cell.Children.Add(value);
+            var slot = new Border { Child = cell, BorderBrush = T.Line,
+                BorderThickness = new Thickness(i == 0 ? 0 : 1, 0, 0, 0) };
+            Grid.SetColumn(slot, i);
+            grid.Children.Add(slot);
+        }
+        Child = grid;
+    }
+    internal void Update(int count)
+    {
+        bool fast = PhoneCast.Enc.Clients > 0;
+        ShowValues(count, fast ? PhoneCast.Grab.SentFps : PhoneCast.Grab.RealFps,
+            PhoneCast.Grab.SendMs, fast ? PhoneCast.Enc.CodecName : "JPEG");
+        if (count > 0) ToolTip = MainWindow.Mode() + (fast ? " · сеть " + PhoneCast.Grab.NetMs + " мс" :
+            " · кадр " + PhoneCast.Grab.LastKb + " КБ");
+    }
+    internal void ShowValues(int count, int fps, int delay, string codec)
+    {
+        Visibility = count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (count <= 0) return;
+        values[0].Text = count.ToString();
+        values[1].Text = fps > 0 ? fps.ToString() : "—";
+        values[2].Text = delay > 0 ? delay + " мс" : "—";
+        values[3].Text = string.IsNullOrEmpty(codec) ? "—" : codec;
+    }
+}
 class MainWindow : Window
 {
     const double MainWidth = 660;
@@ -2986,8 +3436,8 @@ class MainWindow : Window
         catch (Exception e)
         {
             PhoneCast.Jr.Line("другой ПК: " + e.GetBaseException().GetType().Name);
-            MessageBox.Show(this, "Не удалось открыть список компьютеров. Войди в Windows и проверь обновления программы.",
-                            "Другой компьютер", MessageBoxButton.OK, MessageBoxImage.Information);
+            PcDialog.Info(this, "Не удалось открыть список компьютеров. Войди в Windows и проверь обновления программы.",
+                            "Другой компьютер");
         }
     }
 
@@ -3008,16 +3458,23 @@ class MainWindow : Window
             down = null;
         };
     }
-    TextBlock mirDot, mirSt, castDot, castSt, swLbl, offTx, addrTx, addrSt, pinTx, pinNote, botSt, qrNote;
+    TextBlock mirDot, mirSt, castDot, castSt, swLbl, offTx, addrTx, addrSt, pinTx, pinNote, botSt;
     Image qrImg;
+    StackPanel qrBox;
+    readonly StreamStats stats = new StreamStats();
     string qrFor = "";
-    TextBlock vpsLink;   // мастер «Свой сервер» доступен и при обычном подключении
+    Btn sendAddress;
+    Btn serviceNotice;
+    Toggle padSw;
+    TextBlock padSpeed;
     Toggle castSw, autoSw;
     StackPanel castOn;
-    Btn mirBtn, botBtn, instBtn, svcBtn, svcRestore, updateBtn, checkBtn;
-    CheckBox autoUpdate;
+    Btn mirBtn, svcBtn, svcRestore, updateBtn, checkBtn;
+    Toggle autoUpdate;
+    TextBlock updateFeedback;
+    bool startingUpdate;
     TextBlock updateStatus;
-    TextBlock instSt, svcSt;
+    TextBlock svcSt;
     Border autoCard;
     volatile bool svcBusy;
     // Виртуальный микрофон (VB-Cable): карточка видна, только пока его нет
@@ -3027,11 +3484,6 @@ class MainWindow : Window
     Border micCard;
     bool micBusy, micOk;
     int micOkAt;
-    // Установка приложения идёт в своём потоке: телефон ждёт, пока человек
-    // её подтвердит, и окно всё это время не должно замирать.
-    volatile string inst = "";
-    volatile bool instBusy;
-    bool instShown = true;
     bool hinted;
     DispatcherTimer tmr;
     int tick;
@@ -3048,29 +3500,19 @@ class MainWindow : Window
         // Встраивание в оболочку по её сообщениям (необязательно, Vstraivanie.cs).
         Vstraivanie.Attach(this);
 
-        StackPanel g = new StackPanel();
-        g.Margin = new Thickness(26, 22, 26, 24);
+        homePage = new StackPanel { Margin = new Thickness(24, 18, 24, 16) };
+        var heading = PcMenu.Pair(UI.Tx("Компьютер рядом", T.Title, T.Text, true),
+                                  PcMenu.Button("Настройки", false, OpenSettings));
+        heading.Margin = new Thickness(0, 0, 0, 14);
+        homePage.Children.Add(heading);
+        serviceNotice = PcMenu.Button("Доступ до входа в Windows приостановлен. Открыть настройки ›",
+            false, delegate { Navigate(startupPage); });
+        serviceNotice.Visibility = Visibility.Collapsed;
+        serviceNotice.Margin = new Thickness(0, 0, 0, 12);
+        homePage.Children.Add(serviceNotice);
 
-        Grid heading = new Grid();
-        TextBlock title = UI.Tx("Компьютер рядом", T.Title, T.Text, true);
-        title.VerticalAlignment = VerticalAlignment.Center;
-        heading.Children.Add(title);
-        Btn otherPc = new Btn("Подключиться к другому ПК", false);
-        otherPc.HorizontalAlignment = HorizontalAlignment.Right;
-        otherPc.Clicked += delegate { OpenComputers(); };
-        heading.Children.Add(otherPc);
-        g.Children.Add(heading);
-        TextBlock h2 = UI.Tx("Показывай экран телефона, открывай доступ к этому ПК или управляй другим.",
-                             T.Cap, T.SubText, false);
-        h2.Margin = new Thickness(1, 3, 0, 16);
-        g.Children.Add(h2);
-
-        // ---- 1. Телефон → этот компьютер ----
-        StackPanel p1 = new StackPanel();
-        p1.Children.Add(Title("Экран телефона на компьютере", null));
-        p1.Children.Add(Sub("Окно с телефоном здесь: смотреть и управлять мышью и клавиатурой."));
-        p1.Children.Add(State(out mirDot, out mirSt));
-        // «Показать мой экран» с телефона (docs/pokaz.md): спрашиваем здесь же.
+        // Запрос телефона виден и в настройках. Подтверждение остаётся привязано
+        // к тому запросу, который был на экране при нажатии кнопки.
         askBox = new StackPanel();
         askBox.Margin = new Thickness(0, 6, 0, 4);
         askBox.Visibility = Visibility.Collapsed;
@@ -3098,55 +3540,42 @@ class MainWindow : Window
         keepTx.Margin = new Thickness(10, 0, 0, 0);
         keepRow.Children.Add(keepTx);
         askBox.Children.Add(keepRow);
-        p1.Children.Add(askBox);
-        WrapPanel b1 = new WrapPanel();
-        b1.Margin = new Thickness(0, 14, 0, 0);
-        mirBtn = new Btn("Показать телефон", true);
-        mirBtn.Clicked += delegate { PhoneCast.Pokaz.FromComputer(); Refresh(); };
-        b1.Children.Add(mirBtn);
-        Btn mirSet = Gap(new Btn("Настройки экрана телефона", false));
-        mirSet.Clicked += delegate { OpenSettings(); };
-        b1.Children.Add(mirSet);
-        Btn pairPhone = Gap(new Btn("Связать телефон", false));
-        pairPhone.Clicked += delegate { PhoneCast.Pokaz.FromComputer(true); };
-        b1.Children.Add(pairPhone);
-        p1.Children.Add(b1);
-        g.Children.Add(Card(p1));
-
         // ---- 2. Этот компьютер → телефон ----
         StackPanel p2 = new StackPanel();
         StackPanel swBox = new StackPanel();
         swBox.Orientation = Orientation.Horizontal;
-        swLbl = UI.Tx("", T.Cap, T.SubText, false);
+        swLbl = UI.Tx("", T.Note, T.SubText, false);
         swLbl.VerticalAlignment = VerticalAlignment.Center;
         swLbl.Margin = new Thickness(0, 0, 10, 0);
         swBox.Children.Add(swLbl);
         castSw = new Toggle();
         castSw.Changed += delegate { if (castSw.On) CastOn(); else CastOff(); Refresh(); };
         swBox.Children.Add(castSw);
-        p2.Children.Add(Title("Доступ к этому компьютеру", swBox));
-        // Неразрывные пробелы: название приложения не рвём, а «просто в
-        // браузере» переносим целиком — иначе в последней строке висело одно
-        // «в браузере.».
-        p2.Children.Add(Sub("Управлять им с телефона, ноутбука или планшета — приложением «Компьютер\u00A0рядом» или просто\u00A0в\u00A0браузере."));
-        p2.Children.Add(State(out castDot, out castSt));
+        castSw.UseKeys("Доступ к этому ПК");
+        p2.Children.Add(AccessTitle("Доступ к этому ПК", swBox));
+        var status = (Grid)State(out castDot, out castSt);
+        status.Margin = new Thickness(0, 4, 0, 0);
+        castSt.FontSize = T.Body;
+        castSt.Foreground = T.SubText;
+        p2.Children.Add(status);
+        p2.Children.Add(stats);
 
         offTx = UI.Tx("", T.Cap, T.SubText, false);
         offTx.TextWrapping = TextWrapping.Wrap;
-        offTx.Margin = new Thickness(0, 12, 0, 0);
+        offTx.Margin = new Thickness(0, 6, 0, 0);
         p2.Children.Add(offTx);
 
         castOn = new StackPanel();
-        castOn.Margin = new Thickness(0, 4, 0, 0);
+
 
         // QR слева, адрес и код справа: на телефоне проще навести камеру, чем
         // набирать адрес. Код уже внутри QR — вводить его не придётся.
         Grid qg = new Grid();
-        qg.Margin = new Thickness(0, 14, 0, 0);
+        qg.Margin = new Thickness(0, 12, 0, 0);
         qg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         qg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-        StackPanel ql = new StackPanel();
+        StackPanel ql = qrBox = new StackPanel();
         ql.Margin = new Thickness(0, 0, 20, 0);
         Border qb = new Border();
         qb.Width = 156; qb.Height = 156;
@@ -3159,12 +3588,7 @@ class MainWindow : Window
         RenderOptions.SetBitmapScalingMode(qrImg, BitmapScalingMode.NearestNeighbor);
         qb.Child = qrImg;
         ql.Children.Add(qb);
-        // Подпись — что сделать, а не обрывок «Камерой — в той же сети»: про
-        // сеть и так сказано под адресом, а QR ведёт на тот же адрес.
-        qrNote = UI.Tx("Наведи камеру телефона", T.Cap, T.SubText, false);
-        qrNote.HorizontalAlignment = HorizontalAlignment.Center;
-        qrNote.Margin = new Thickness(0, 6, 0, 0);
-        ql.Children.Add(qrNote);
+        System.Windows.Automation.AutomationProperties.SetName(qrImg, "QR-код для подключения");
         Grid.SetColumn(ql, 0); qg.Children.Add(ql);
 
         StackPanel qr = new StackPanel();
@@ -3172,131 +3596,75 @@ class MainWindow : Window
         // нажимается — копирует его значок рядом.
         addrTx = UI.Tx("", T.Value, T.Text, true);
         addrTx.TextWrapping = TextWrapping.Wrap;
+        System.Windows.Documents.Typography.SetNumeralAlignment(addrTx, FontNumeralAlignment.Tabular);
+        System.Windows.Documents.Typography.SetNumeralAlignment(castSt, FontNumeralAlignment.Tabular);
         addrTx.TextTrimming = TextTrimming.None;
-        addrSt = UI.Tx("", T.Cap, T.SubText, false);
+        addrSt = UI.Tx("", T.Note, T.SubText, false);
         addrSt.TextWrapping = TextWrapping.Wrap;
         addrSt.Margin = new Thickness(0, 3, 0, 0);
-        UIElement fa = Field("Адрес", addrTx, addrSt, delegate { return Addr(); }, null, "Копировать адрес");
+        UIElement fa = Field("Адрес компьютера", addrTx, addrSt, delegate { return Addr(); }, null, "Копировать адрес");
         ((FrameworkElement)fa).Margin = new Thickness(0);
         qr.Children.Add(fa);
-
-        // Остальные пути — ссылкой прямо под адресом, которому они замена.
-        // Кнопкой в общем ряду она весила столько же, сколько «Отправить адрес
-        // на телефон», и уносила соседнюю кнопку одну во второй ряд.
-        TextBlock more = UI.Link("Все способы подключения\u00A0›", T.Cap, delegate
-        {
-            CastWindow cw = new CastWindow();
-            cw.Owner = this;
-            cw.WindowStartupLocation = WindowStartupLocation.CenterOwner;
-            cw.ShowDialog();
-            Refresh();
-        });
-        more.HorizontalAlignment = HorizontalAlignment.Left;
-        more.Margin = new Thickness(0, 5, 0, 0);
-        qr.Children.Add(more);
-        Action openLan = delegate { new LanWindow { Owner = this }.ShowDialog(); };
-        TextBlock lanLink = UI.Link("Телефон не видит ПК?\u00A0›", T.Cap, openLan);
-        lanLink.Focusable = true;
-        lanLink.KeyDown += delegate(object sender, KeyEventArgs e)
-        {
-            if (e.Key != Key.Space && e.Key != Key.Enter) return;
-            e.Handled = true;
-            if (!e.IsRepeat) openLan();
-        };
-        lanLink.HorizontalAlignment = HorizontalAlignment.Left;
-        lanLink.Margin = new Thickness(0, 5, 0, 0);
-        qr.Children.Add(lanLink);
-        // Резервный маршрут можно настроить, не отключая обычный вход.
-        vpsLink = UI.Link("Настроить свой VPS\u00A0›", T.Cap, delegate
-        {
-            MasterWindow.Open(this);
-            Refresh();
-        });
-        vpsLink.HorizontalAlignment = HorizontalAlignment.Left;
-        vpsLink.Margin = new Thickness(0, 5, 0, 0);
-        qr.Children.Add(vpsLink);
-
-        // Код — двумя тройками, «401 583»: так его переписывают ноутбук (ячейки
-        // 3+3) и приложения-аутентификаторы. Пробел неразрывный, чтобы тройки
-        // не разошлись по строкам. Копируется код без пробела.
+        pinEye = PcMenu.Button("Показать код", false, TogglePin);
+        pinEye.Padding = new Thickness(0);
+        pinEye.Width = pinEye.Height = 32;
+        pinEye.BorderThickness = new Thickness(0);
+        pinEye.Visibility = Visibility.Collapsed;
         pinTx = UI.Tx("", T.Title, T.Text, true);
+        System.Windows.Documents.Typography.SetNumeralAlignment(pinTx, FontNumeralAlignment.Tabular);
         pinTx.TextTrimming = TextTrimming.None;
-        TextBlock pinSt = UI.Tx("Вводится один раз — потом устройство его помнит", T.Cap, T.SubText, false);
-        pinSt.TextWrapping = TextWrapping.Wrap;
-        pinSt.Margin = new Thickness(0, 3, 0, 0);
-        pinNote = pinSt;
-        qr.Children.Add(Field("Код доступа", pinTx, pinSt, delegate { return CodeCopy(); }, null, "Копировать код"));
-        // Вход по аутентификатору и кто вошёл — отдельным окном, ссылкой под кодом.
-        TextBlock gl = UI.Link("Вход и устройства\u00A0›", T.Cap, delegate
-        {
-            GateWindow gw = new GateWindow();
-            gw.Owner = this;
-            gw.WindowStartupLocation = WindowStartupLocation.CenterOwner;
-            gw.ShowDialog();
-            Refresh();
-        });
-        gl.HorizontalAlignment = HorizontalAlignment.Left;
-        gl.Margin = new Thickness(0, 5, 0, 0);
-        qr.Children.Add(gl);
-        Grid.SetColumn(qr, 1); qg.Children.Add(qr);
+        pinTx.TextWrapping = TextWrapping.Wrap;
+        pinNote = PcMenu.Description("");
+        qr.Children.Add(Field("Код доступа", pinTx, pinNote, CodeCopy, null, "Копировать код", pinEye));
+        var links = new WrapPanel { Margin = new Thickness(-2, 2, 0, 0) };
+        var gateLink = PcMenu.Link("Вход и устройства ›", OpenGate);
+        gateLink.Margin = new Thickness(0, 0, 14, 0);
+        links.Children.Add(gateLink);
+        links.Children.Add(PcMenu.Link("Все способы подключения ›", OpenWays));
+        qr.Children.Add(links);
+        qr.VerticalAlignment = VerticalAlignment.Center;
+        Grid.SetColumn(qr, 1);
+        qg.Children.Add(qr);
         castOn.Children.Add(qg);
-
-        // Если с «Поставить на телефон» кнопки в строку не влезут, последняя
-        // перенесётся, а не обрежется краем карточки. Отступы у каждой справа
-        // и снизу, иначе перенесённая встала бы со сдвигом влево.
-        WrapPanel b2 = new WrapPanel();
-        b2.Margin = new Thickness(0, 14, 0, -10);
-        Btn openPh = new Btn("Отправить адрес на телефон", false);
-        openPh.Margin = new Thickness(0, 0, 10, 10);
-        openPh.ToolTip = "Телефон сам откроет адрес в браузере. Нужен кабель или настроенный Wi-Fi";
-        openPh.Clicked += delegate
-        {
-            if (CastWindow.OpenOnPhone(this)) Flash("отправил адрес на телефон — он открылся в браузере");
-        };
-        b2.Children.Add(openPh);
-        // Приложение ставим по тому же кабелю, по которому шлём адрес: скачать
-        // установщик на телефон и разрешить браузеру ставить программы — это
-        // три незнакомых экрана подряд. Кнопка есть, только если установщик
-        // лежит в папке app.
-        instBtn = new Btn("Поставить на телефон", false);
-        instBtn.Margin = new Thickness(0, 0, 10, 10);
-        instBtn.ToolTip = "Поставит приложение «Компьютер рядом» по кабелю или настроенному Wi-Fi. " +
-                          "На vivo телефон покажет окно «Служба безопасности» — там нажми «Продолжить установку»";
-        instBtn.Clicked += delegate { Install(); };
-        b2.Children.Add(instBtn);
-        // Последняя в ряду — без отступа справа: он сдвигал бы перенос раньше,
-        // чем кончится место.
-        Btn castSet = new Btn("Звук и микрофон", false);
-        castSet.Margin = new Thickness(0, 0, 0, 10);
-        castSet.Clicked += delegate
-        {
-            CastSettingsWindow sw = new CastSettingsWindow();
-            sw.Owner = this;
-            sw.WindowStartupLocation = WindowStartupLocation.CenterOwner;
-            sw.ShowDialog();
-        };
-        b2.Children.Add(castSet);
-        // С «Поставить на телефон» три кнопки встают в строку впритык, и на
-        // другом масштабе экрана ряд может перенестись — «Звук и микрофон»
-        // окажется одна во втором ряду. Тогда подпись первой кнопки короче;
-        // подсказка у неё остаётся полной. Обратно не удлиняем: иначе ряд
-        // мог бы прыгать туда-сюда.
-        b2.SizeChanged += delegate
-        {
-            if (castSet.IsVisible && castSet.TranslatePoint(new Point(0, 0), b2).Y > 1)
-                openPh.SetText("Отправить на телефон");
-        };
-        castOn.Children.Add(b2);
-        instSt = UI.Tx("", T.Cap, T.SubText, false);
-        instSt.TextWrapping = TextWrapping.Wrap;
-        instSt.Margin = new Thickness(0, 10, 0, 0);
-        instSt.Visibility = Visibility.Collapsed;
-        castOn.Children.Add(instSt);
         p2.Children.Add(castOn);
-        Border c2 = Card(p2);
-        c2.Margin = new Thickness(0, 12, 0, 0);
-        g.Children.Add(c2);
+        homePage.Children.Add(Card(p2));
 
+        mirBtn = PcMenu.Button("Показать телефон", true, delegate { PhoneCast.Pokaz.FromComputer(); Refresh(); });
+        var mir = (Grid)State(out mirDot, out mirSt);
+        mir.Margin = new Thickness(0, 2, 0, 0);
+        mirSt.Foreground = T.SubText;
+        mirSt.FontSize = T.Body;
+        var other = PcMenu.Button("Подключиться", false, OpenComputers);
+        other.MinWidth = mirBtn.MinWidth = 154;
+        PcMenu.Section(homePage, "Подключиться с этого ПК", PcMenu.List(
+            PcMenu.Item(PcMenu.Icon.Phone, "Экран телефона", mir, mirBtn, null),
+            PcMenu.Item(PcMenu.Icon.Desktop, "Другой компьютер", PcMenu.Description("По домашней сети или через интернет"), other, null)));
+        var foot = PcMenu.Pair(PcMenu.Link("Связать телефон ›", delegate { PhoneCast.Pokaz.FromComputer(true); }),
+                               PcMenu.Link("Журнал программы ›", OpenLog));
+        foot.Margin = new Thickness(0, 10, 0, 0);
+        homePage.Children.Add(foot);
+
+        startupPage = PcMenu.Page("Запуск с Windows", OpenSettings);
+        padPage = PcMenu.Page("Геймпад", OpenSettings);
+        updatesPage = PcMenu.Page("Обновления и журнал", OpenSettings);
+        netPage = PcMenu.Page("Сеть и подключение", OpenSettings);
+        PcMenu.Section(netPage, "Дома", PcMenu.List(
+            PcMenu.Item(PcMenu.Icon.Desktop, "Все способы подключения", "Адреса компьютера, QR-код и код доступа", OpenWays),
+            PcMenu.Item(PcMenu.Icon.Network, "Телефон не видит ПК?", "Проверить домашнюю сеть и доступ к компьютеру",
+                OpenLan)));
+        PcMenu.Section(netPage, "Через интернет", PcMenu.List(
+            PcMenu.Item(PcMenu.Icon.Network, "Белый IP", "Настроить роутер или проверить готовый адрес",
+                delegate { WhiteIpWindow.Open(this); Refresh(); }),
+            PcMenu.Item(PcMenu.Icon.Desktop, "Свой VPS", "Настроить сервер и проверить подключение",
+                delegate { MasterWindow.Open(this); Refresh(); })));
+        sendAddress = PcMenu.Button("Отправить адрес на телефон", false, delegate
+        {
+            if (CastWindow.OpenOnPhone(this)) { Home(); Flash("Адрес открыт в браузере телефона"); }
+        });
+        sendAddress.Margin = new Thickness(0, 14, 0, 0);
+        sendAddress.HorizontalAlignment = HorizontalAlignment.Left;
+        sendAddress.ToolTip = "Открыть адрес на телефоне по USB или настроенному Wi-Fi";
+        netPage.Children.Add(sendAddress);
         // ---- 2а. Виртуальный микрофон — только когда его нет ----
         micBtn = new Btn("Установить", false);
         micBtn.Clicked += delegate { MicInstall(); };
@@ -3304,23 +3672,8 @@ class MainWindow : Window
         cm.Margin = new Thickness(0, 12, 0, 0);
         cm.Padding = new Thickness(20, 13, 20, 14);
         cm.Visibility = Visibility.Collapsed;
-        g.Children.Add(cm);
+        micBtn.UseKeys();
         micCard = cm;
-
-        // ---- 3. Телеграм-бот ----
-        botBtn = new Btn("Настроить", false);
-        botBtn.Clicked += delegate
-        {
-            BotWindow bw = new BotWindow();
-            bw.Owner = this;
-            bw.WindowStartupLocation = WindowStartupLocation.CenterOwner;
-            bw.ShowDialog();
-            Refresh();
-        };
-        Border c3 = Card(Line("Телеграм-бот", out botSt, botBtn));
-        c3.Margin = new Thickness(0, 12, 0, 0);
-        c3.Padding = new Thickness(20, 13, 20, 14);
-        g.Children.Add(c3);
 
         // ---- 4. Автозапуск ----
         autoSw = new Toggle();
@@ -3328,11 +3681,11 @@ class MainWindow : Window
         autoSw.Changed += delegate { Core.Autostart(autoSw.On); };
         TextBlock autoSt;
         Border c4 = Card(Line("Запускать вместе с Windows", out autoSt, autoSw));
-        autoSt.Text = "После включения компьютера программа запустится сама, свёрнутой, " +
-                      "и доступ с других устройств сразу будет открыт — по коду.";
+        autoSt.Text = "После входа в Windows программа откроет доступ и свернётся.";
         c4.Margin = new Thickness(0, 10, 0, 0);
         c4.Padding = new Thickness(20, 13, 20, 14);
-        g.Children.Add(c4);
+        autoSw.UseKeys("Запускать вместе с Windows");
+        startupPage.Children.Add(c4);
         autoCard = c4;
 
         // ---- 5. Служба: до входа в Windows ----
@@ -3361,8 +3714,8 @@ class MainWindow : Window
                 svcSt.Text = "Чтобы сменить режим, сначала заверши трансляцию.";
                 return;
             }
-            if (!on && (MessageBox.Show(this, "Перейти в обычный режим? Подключиться можно будет только после входа в Windows. Передача Ctrl+Alt+Del станет недоступна.",
-                "Выключить полный доступ", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes ||
+            if (!on && (!PcDialog.Ask(this, "Перейти в обычный режим? Подключиться можно будет только после входа в Windows. Передача Ctrl+Alt+Del станет недоступна.",
+                "Выключить полный доступ", "Выключить", true) ||
                 PhoneCast.Svc.Viewing())) return;
             svcBusy = true;
             svcSt.Text = on ? "Жду подтверждения администратора в Windows…" : "Выключаю…";
@@ -3414,19 +3767,19 @@ class MainWindow : Window
         Border c5 = Card(Line("Полный доступ", out svcSt, svcActions));
         c5.Margin = new Thickness(0, 10, 0, 0);
         c5.Padding = new Thickness(20, 13, 20, 14);
-        g.Children.Add(c5);
+        svcRestore.UseKeys();
+        startupPage.Children.Add(c5);
         svcBtn.GotKeyboardFocus += delegate { svcBtn.BorderBrush = T.Accent; c5.BringIntoView(); };
         svcBtn.LostKeyboardFocus += delegate { svcBtn.BorderBrush = T.Line; };
         SvcRefresh();
 
         // Геймпад, подключённый к самому компьютеру: на рабочем столе — мышь,
         // в игре — как обычно. Выключатель — на случай, если мышь ему не нужна.
-        Toggle padSw = new Toggle();
+        padSw = new Toggle();
         padSw.On = PhoneCast.Pad.LocalOn;
         TextBlock padSt;
-        Border c6 = Card(Line("Геймпад этого компьютера управляет Windows", out padSt, padSw));
-        padSt.Text = "На рабочем столе стик водит мышь, A и B — щелчки, LB и RB — Alt+Tab. В игре геймпад работает как обычно. " +
-                     "Переключить вручную — зажать View и Menu на секунду";
+        Border c6 = Card(Line("Управлять Windows с геймпада", out padSt, padSw));
+        padSt.Text = "В играх управление переключается автоматически.";
         padSw.Changed += delegate
         {
             Core.S["PADLOCAL"] = padSw.On ? "ON" : "OFF";
@@ -3434,12 +3787,35 @@ class MainWindow : Window
         };
         c6.Margin = new Thickness(0, 10, 0, 0);
         c6.Padding = new Thickness(20, 13, 20, 14);
-        g.Children.Add(c6);
+        padSw.UseKeys("Управление Windows с геймпада");
+        padPage.Children.Add(c6);
         // То же меню, что открывает геймпад, — мышью.
-        TextBlock padLink = UI.Link("Схема кнопок и чувствительность\u00A0›", T.Cap, delegate { PhoneCast.Pad.MenuSet(true); });
+        TextBlock padLink = PcMenu.Link("Схема кнопок и чувствительность\u00A0›", delegate { PhoneCast.Pad.MenuSet(true); });
         padLink.HorizontalAlignment = HorizontalAlignment.Left;
         padLink.Margin = new Thickness(0, 6, 0, 0);
-        ((Panel)((Grid)c6.Child).Children[0]).Children.Add(padLink);
+        var padBody = new StackPanel();
+        var localRow = (Grid)c6.Child;
+        c6.Child = padBody;
+        padBody.Children.Add(localRow);
+        padBody.Children.Add(new Border { Height = 1, Background = T.Line, Margin = new Thickness(0, 14, 0, 12) });
+        var adjust = new StackPanel { Orientation = Orientation.Horizontal };
+        padSpeed = UI.Tx("", T.Value, T.Text, true);
+        padSpeed.Width = 82;
+        padSpeed.TextAlignment = TextAlignment.Center;
+        padSpeed.VerticalAlignment = VerticalAlignment.Center;
+        System.Windows.Documents.Typography.SetNumeralAlignment(padSpeed, FontNumeralAlignment.Tabular);
+        adjust.Children.Add(SpeedButton(-1));
+        adjust.Children.Add(padSpeed);
+        adjust.Children.Add(SpeedButton(1));
+        padBody.Children.Add(PcMenu.Pair(UI.Tx("Скорость курсора", T.Value, T.Text, true), adjust));
+        RefreshPad();
+        var buttons = new StackPanel();
+        PadKey(buttons, "Левый стик", "Движение курсора");
+        PadKey(buttons, "Правый стик", "Прокрутка");
+        PadKey(buttons, "A и B", "Левая и правая кнопки мыши");
+        PadKey(buttons, "View + Menu", "Нажми для меню, удерживай секунду для смены режима");
+        buttons.Children.Add(padLink);
+        PcMenu.Section(padPage, "Кнопки", Card(buttons));
         // Геймпад с телефона в играх — через драйвер ViGEmBus. Сами его не ставим:
         // нет драйвера — говорим прямо и даём страницу автора.
         if (!PhoneCast.Pad.VigemThere || PhoneCast.Chasti.ShotBez)
@@ -3451,34 +3827,23 @@ class MainWindow : Window
                                        delegate { PhoneCast.Chasti.Open(PhoneCast.Chasti.VigemUrl, vgNote); });
             vgLink.HorizontalAlignment = HorizontalAlignment.Left;
             vgLink.Margin = new Thickness(0, 4, 0, 0);
-            ((Panel)((Grid)c6.Child).Children[0]).Children.Add(vgNote);
-            ((Panel)((Grid)c6.Child).Children[0]).Children.Add(vgLink);
+            var driver = new StackPanel();
+            driver.Children.Add(vgNote);
+            driver.Children.Add(vgLink);
+            PcMenu.Section(padPage, "Геймпад телефона", Card(driver));
         }
 
         var updates = new StackPanel();
-        var updateRow = new DockPanel { LastChildFill = true };
-        checkBtn = new Btn("Проверить сейчас", false) { Focusable = true, VerticalAlignment = VerticalAlignment.Center };
-        checkBtn.Clicked += delegate { PhoneCast.Upd.CheckOnline(true); RefreshUpdate(); };
-        checkBtn.KeyDown += delegate(object sender, KeyEventArgs e)
+        string autoLabel = PhoneCast.Upd.LocalOnly ? "Обновления с этого ПК" : "Автообновление с GitHub";
+        autoUpdate = new Toggle { On = PhoneCast.Upd.LocalOnly || PhoneCast.Upd.Auto, IsEnabled = !PhoneCast.Upd.LocalOnly };
+        autoUpdate.UseKeys(autoLabel);
+        autoUpdate.Changed += delegate
         {
-            if (e.Key != Key.Enter && e.Key != Key.Space) return;
-            e.Handled = true;
-            if (!e.IsRepeat && checkBtn.Enabled) { PhoneCast.Upd.CheckOnline(true); RefreshUpdate(); }
-        };
-        DockPanel.SetDock(checkBtn, Dock.Right);
-        updateRow.Children.Add(checkBtn);
-        autoUpdate = new CheckBox { Content = PhoneCast.Upd.LocalOnly ? "Обновления с этого ПК" : "Автообновление с GitHub", FontSize = T.Body,
-            FontWeight = FontWeights.SemiBold, Foreground = T.Text, VerticalContentAlignment = VerticalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center, IsChecked = PhoneCast.Upd.Auto, Padding = new Thickness(6, 0, 0, 0) };
-        if (PhoneCast.Upd.LocalOnly) { autoUpdate.IsEnabled = false; autoUpdate.IsChecked = true; }
-        autoUpdate.Click += delegate
-        {
-            if (!PhoneCast.Upd.SetAuto(autoUpdate.IsChecked == true)) autoUpdate.IsChecked = PhoneCast.Upd.Auto;
+            if (!PhoneCast.Upd.SetAuto(autoUpdate.On)) autoUpdate.On = PhoneCast.Upd.LocalOnly || PhoneCast.Upd.Auto;
             RefreshUpdate();
         };
-        updateRow.Children.Add(autoUpdate);
-        updates.Children.Add(updateRow);
-        updateStatus = UI.Tx("", T.Cap, T.SubText, false);
+        updates.Children.Add(PcMenu.Pair(UI.Tx(autoLabel, T.Value, T.Text, true), autoUpdate));
+        updateStatus = UI.Tx("", T.Note, T.SubText, false);
         updateStatus.TextWrapping = TextWrapping.Wrap;
         updateStatus.TextTrimming = TextTrimming.None;
         updateStatus.Margin = new Thickness(0, 5, 0, 0);
@@ -3487,11 +3852,15 @@ class MainWindow : Window
         updateCard.Margin = new Thickness(0, 12, 0, 0);
         updateCard.Padding = new Thickness(20, 13, 20, 14);
         updateCard.Visibility = PhoneCast.Upd.CanFetch ? Visibility.Visible : Visibility.Collapsed;
-        g.Children.Add(updateCard);
+        updatesPage.Children.Add(updateCard);
         // Локальный пакет прошлых выпусков также можно установить вручную.
+        checkBtn = PcMenu.Button("Проверить сейчас", false, delegate {
+            updateFeedback.Visibility = Visibility.Collapsed;
+            PhoneCast.Upd.CheckOnline(true);
+            RefreshUpdate();
+        });
         updateBtn = new Btn("Обновить программу", true) {
-            Visibility = Visibility.Collapsed, Focusable = true,
-            HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(2, 12, 0, 0) };
+            Visibility = Visibility.Collapsed, Focusable = true, Margin = new Thickness(0, 0, 10, 0) };
         updateBtn.Clicked += UpdateHere;
         updateBtn.KeyDown += delegate(object sender, KeyEventArgs e)
         {
@@ -3499,27 +3868,34 @@ class MainWindow : Window
             e.Handled = true;
             if (!e.IsRepeat && updateBtn.Enabled) UpdateHere(sender, EventArgs.Empty);
         };
-        g.Children.Add(updateBtn);
+        var actions = new WrapPanel { Margin = new Thickness(0, 14, 0, 0) };
+        actions.Children.Add(updateBtn);
+        actions.Children.Add(checkBtn);
+        updates.Children.Add(actions);
+        updateFeedback = PcMenu.Description("");
+        updateFeedback.Visibility = Visibility.Collapsed;
+        System.Windows.Automation.AutomationProperties.SetLiveSetting(updateFeedback, System.Windows.Automation.AutomationLiveSetting.Polite);
+        updates.Children.Add(updateFeedback);
+        PcMenu.Section(updatesPage, "Диагностика", PcMenu.List(
+            PcMenu.Item(PcMenu.Icon.Log, "Журнал программы", "Посмотреть или скопировать последние записи", OpenLog)));
+        BuildSettings();
 
-        // Журнал — неброской строкой в самом низу: открыть, когда что-то не так,
-        // и переслать. Цвет подписи, а не ссылки: главное в окне — не он.
-        TextBlock logLink = UI.Link("Журнал программы ›", T.Cap, delegate { LogWindow.Open(this); });
-        logLink.Foreground = T.SubText;
-        logLink.HorizontalAlignment = HorizontalAlignment.Left;
-        logLink.Margin = new Thickness(2, 14, 0, 0);
-        g.Children.Add(logLink);
-
-        // Высоту вкладки задаёт оболочка. Отдельное окно оставляем внутри
-        // рабочей области, иначе «Полный доступ» попадает за панель задач.
+        pages = new ContentControl { Content = homePage, HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                                     Focusable = false, IsTabStop = false };
+        var root = new StackPanel();
+        askBox.Margin = new Thickness(24, 16, 24, 0);
+        root.Children.Add(askBox);
+        root.Children.Add(pages);
         if (!Vstraivanie.Rezhim && !Core.Shot)
             MaxHeight = Math.Max(200, SystemParameters.WorkArea.Height - 24);
-        mainScroll = new ScrollViewer { Content = g, Focusable = false,
+        mainScroll = new ScrollViewer { Content = root, Focusable = false,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
         Content = mainScroll;
         PreviewKeyDown += delegate(object sender, KeyEventArgs e)
         {
             if (Content != mainScroll) return;
+            if (e.OriginalSource is System.Windows.Controls.Primitives.TextBoxBase || e.OriginalSource is PasswordBox) return;
             if (e.Key == Key.PageDown) mainScroll.PageDown();
             else if (e.Key == Key.PageUp) mainScroll.PageUp();
             else if (e.Key == Key.End) mainScroll.ScrollToBottom();
@@ -3533,7 +3909,7 @@ class MainWindow : Window
         tmr.Interval = TimeSpan.FromMilliseconds(1000);
         tmr.Tick += delegate { Refresh(); };
         tmr.Start();
-        Closed += delegate { tmr.Stop(); };
+        Closed += delegate { tmr.Stop(); CloseDetail(); };
         IsVisibleChanged += delegate { if (IsVisible) OnRestored(); };
         StateChanged += delegate { if (WindowState != WindowState.Minimized) OnRestored(); };
 
@@ -3546,6 +3922,7 @@ class MainWindow : Window
             // всё равно только прячется.
             if (!Tray.Alive && !Vstraivanie.Rezhim && !Vstraivanie.Docked) return;
             e.Cancel = true;
+            if (detail != null) BackFromDetail();
             Hide();
             if (!hinted && Tray.Vidim && !Vstraivanie.Active)
             {
@@ -3560,47 +3937,149 @@ class MainWindow : Window
         {
             // Во вкладке оболочки Esc окно не прячет: вкладка осталась бы пустой.
             if (Content != mainScroll) return;
-            if (e.Key == Key.Escape) { if (!Vstraivanie.Docked) Close(); }
-            else if (e.Key == Key.S) OpenSettings();
-        else if (e.Key == Key.Enter) { PhoneCast.Pokaz.FromComputer(); Refresh(); }
+            if (e.Key == Key.Escape)
+            {
+                e.Handled = true;
+                if (detail != null) BackFromDetail();
+                else if (pages.Content == settingsPage) Home();
+                else if (pages.Content != homePage) OpenSettings();
+                else if (!Vstraivanie.Docked) Close();
+            }
+            else if (detail == null && e.Key == Key.S && Keyboard.Modifiers == ModifierKeys.None) OpenSettings();
+            else if (e.Key == Key.Enter && !e.IsRepeat && pages.Content == homePage && !askBox.IsVisible)
+            { PhoneCast.Pokaz.FromComputer(); Refresh(); }
         };
+        IsVisibleChanged += delegate { if (!IsVisible) HidePin(); };
+        Deactivated += delegate { HidePin(); };
     }
 
-    void OpenSettings()
-    {
-        SettingsWindow s = new SettingsWindow();
-        s.Owner = this;
-        s.WindowStartupLocation = WindowStartupLocation.CenterOwner;
-        s.ShowDialog();
-    }
+    StackPanel homePage, settingsPage, netPage, startupPage, padPage, updatesPage;
+    ContentControl pages;
+    Btn pinEye;
+    string revealedPin;
+    TextBlock updateSummary;
+    double settingsOffset;
 
-    // Открыть доступ прямо отсюда. Раньше для этого надо было открыть отдельное
-    // окно и нажать там «Запустить».
-    void CastOn()
+    MenuWindow detail;
+    StackPanel previousPage;
+    double previousOffset;
+    void OpenDetail(MenuWindow item)
     {
-        try
+        if (detail != null) { item.Close(); return; }
+        previousPage = (StackPanel)pages.Content;
+        previousOffset = mainScroll.VerticalOffset;
+        detail = item;
+        Navigate(item.Page);
+    }
+    internal void BackFromDetail()
+    {
+        if (detail == null) return;
+        var page = previousPage;
+        double offset = previousOffset;
+        Navigate(page);
+        mainScroll.ScrollToVerticalOffset(offset);
+        Refresh();
+    }
+    void CloseDetail()
+    {
+        var current = detail;
+        detail = null;
+        previousPage = null;
+        if (current is CastSettingsWindow)
         {
-            PhoneCast.Srv.MakePin(Core.TxtDir);
-            PhoneCast.Srv.Start();
-            PhoneCast.Cable.ReverseLater(true);
-            cableWired = true;
+            var parent = micCard.Parent as Panel;
+            if (parent != null) parent.Children.Remove(micCard);
         }
-        catch (Exception)
+        // Не оставлять таймеры, подписки и незавершённый QR после «Назад».
+        if (current != null) current.Close();
+    }
+    void Navigate(StackPanel page)
+    {
+        if (pages.Content == page) return;
+        if (detail != null && page != detail.Page) CloseDetail();
+        if (pages.Content == settingsPage) settingsOffset = mainScroll.VerticalOffset;
+        bool returning = page == settingsPage && pages.Content != homePage;
+        if (page != homePage) HidePin();
+        pages.Content = page;
+        mainScroll.ScrollToVerticalOffset(returning ? settingsOffset : 0);
+        if (page == padPage) RefreshPad();
+        if (page == startupPage) SvcRefresh();
+        if (!IsVisible) return;
+        Focus();
+        page.UpdateLayout();
+        // Не сдвигаем окно на другой монитор. На невысоком экране оставляем
+        // видимой нижнюю границу выросшего окна на основном мониторе.
+        if (!Vstraivanie.Rezhim && !Vstraivanie.Docked && WindowState == WindowState.Normal && SizeToContent == SizeToContent.Height)
         {
-            PhoneCast.Srv.LastError = "порт " + PhoneCast.Srv.Port +
-                " занят — скорее всего, программа уже запущена второй раз";
+            Rect area = SystemParameters.WorkArea;
+            if (area.Contains(Left, Top) && Top + ActualHeight > area.Bottom)
+                Top = Math.Max(area.Top, area.Bottom - ActualHeight - 8);
         }
     }
-
-    void CastOff()
+    void OpenSettings() { Navigate(settingsPage); }
+    void Home() { Navigate(homePage); }
+    void OpenGate() { OpenDetail(new GateWindow(this)); }
+    void OpenWays() { OpenDetail(new CastWindow(this)); }
+    void OpenBot() { OpenDetail(new BotWindow(this)); }
+    void OpenLan() { OpenDetail(new LanWindow(this)); }
+    void OpenSound()
     {
-        PhoneCast.Cable.ReverseLater(false);
-        PhoneCast.Srv.Stop();
+        MicRefresh();
+        OpenDetail(new CastSettingsWindow(micCard, this));
+    }
+    void OpenPhoneSettings() { OpenDetail(new SettingsWindow(null, true, this)); }
+    void OpenLog() { OpenDetail(new LogWindow(this)); }
+    const string AndroidDownload = PhoneCast.Upd.Releases + "latest/download/ryadom.apk";
+    StackPanel downloadPage;
+    Btn instBtn;
+    TextBlock instSt;
+    volatile string inst = "";
+    volatile bool instBusy;
+    void OpenDownload()
+    {
+        if (downloadPage == null)
+        {
+            downloadPage = PcMenu.Page("Скачать на телефон", OpenSettings);
+            var image = new Image { Source = Qr.Image(AndroidDownload), Width = 147, Height = 147, Margin = new Thickness(4) };
+            System.Windows.Automation.AutomationProperties.SetName(image, "QR-код для скачивания приложения Android с GitHub");
+            var qr = new Border { Child = image, Background = Brushes.White, BorderBrush = T.Line,
+                BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(10), Margin = new Thickness(0, 0, 18, 0) };
+            var row = new DockPanel();
+            row.Children.Add(qr);
+            var info = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            info.Children.Add(PcMenu.Description("Наведи камеру телефона на QR-код. Скачай ryadom.apk с GitHub и открой файл на телефоне."));
+            var copied = PcMenu.Description("");
+            copied.Visibility = Visibility.Collapsed;
+            var copy = PcMenu.Button("Копировать ссылку", false, delegate {
+                try { Clipboard.SetDataObject(AndroidDownload, true); copied.Text = "Ссылка скопирована"; }
+                catch { copied.Text = "Не удалось скопировать. Попробуй ещё раз."; }
+                copied.Visibility = Visibility.Visible;
+            });
+            copy.HorizontalAlignment = HorizontalAlignment.Left;
+            copy.Margin = new Thickness(0, 10, 0, 0);
+            info.Children.Add(copy);
+            info.Children.Add(copied);
+            downloadPage.Unloaded += delegate { copied.Visibility = Visibility.Collapsed; };
+            row.Children.Add(info);
+            PcMenu.Section(downloadPage, "Скачать для Android", Card(row));
+            var manual = new StackPanel();
+            manual.Children.Add(PcMenu.Description("Подключи телефон с отладкой по USB или используй уже настроенное подключение по Wi-Fi. Подтверди установку на телефоне."));
+            instBtn = PcMenu.Button("Установить с ПК", false, Install);
+            instBtn.HorizontalAlignment = HorizontalAlignment.Left;
+            instBtn.Margin = new Thickness(0, 10, 0, 0);
+            manual.Children.Add(instBtn);
+            instSt = PcMenu.Description("");
+            instSt.Margin = new Thickness(0, 6, 0, 0);
+            manual.Children.Add(instSt);
+            PcMenu.Section(downloadPage, "Установка через компьютер", Card(manual));
+        }
+        ShowInst();
+        Navigate(downloadPage);
     }
 
     void Install()
     {
-        if (instBusy) return;
+        if (instBusy || Core.Test || Core.Shot) return;
         string apk = PhoneCast.Ryadom.Apk;
         if (!File.Exists(apk)) { inst = "Установщика нет в папке app — приложение ещё не собрано"; ShowInst(); return; }
         if (!File.Exists(Core.Adb)) { inst = "В папке program нет adb.exe — переустанови программу целиком"; ShowInst(); return; }
@@ -3613,7 +4092,7 @@ class MainWindow : Window
             try
             {
                 string ch = Core.PickChannel(false);
-                if (ch.Length == 0) msg = "Телефон не подключён. Воткни кабель и разреши отладку по USB, если телефон спросит";
+                if (ch.Length == 0) msg = "Подключи телефон кабелем и разреши отладку по USB на телефоне.";
                 else
                 {
                     inst = "Ставлю… подтверди на телефоне. На vivo появится окно «Служба безопасности» — " +
@@ -3670,7 +4149,7 @@ class MainWindow : Window
         if (o.IndexOf("no devices", StringComparison.Ordinal) >= 0 ||
             o.IndexOf("not found", StringComparison.Ordinal) >= 0 ||
             o.IndexOf("offline", StringComparison.Ordinal) >= 0)
-            return "Телефон не подключён. Воткни кабель и разреши отладку по USB, если телефон спросит";
+            return "Подключи телефон кабелем и разреши отладку по USB на телефоне.";
         if (o.IndexOf("VERSION_DOWNGRADE", StringComparison.Ordinal) >= 0)
             return "На телефоне уже стоит версия новее этой";
         if (o.IndexOf("UPDATE_INCOMPATIBLE", StringComparison.Ordinal) >= 0)
@@ -3686,10 +4165,131 @@ class MainWindow : Window
 
     void ShowInst()
     {
-        string s = inst;
-        instSt.Text = s;
-        instSt.Visibility = s.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
-        instBtn.SetEnabled(!instBusy);
+        if (instBtn == null) return;
+        bool ready = File.Exists(PhoneCast.Ryadom.Apk);
+        bool enabled = ready && !instBusy;
+        if (instBtn.Enabled != enabled) instBtn.SetEnabled(enabled);
+        string text = ready || instBusy ? inst : "Установка с ПК пока недоступна. Скачай приложение по QR-коду.";
+        instSt.Text = text;
+        instSt.Visibility = text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    Btn slower, faster;
+    Btn SpeedButton(int delta)
+    {
+        var button = PcMenu.Button(delta < 0 ? "−" : "+", false, delegate {
+            int speed = Math.Max(1, Math.Min(10, PhoneCast.Pad.Speed + delta));
+            PhoneCast.Pad.Speed = speed;
+            Core.S["PADSPEED"] = speed.ToString();
+            try { Core.Save(); } catch { }
+            RefreshPad();
+        });
+        if (delta < 0) slower = button; else faster = button;
+        string label = delta < 0 ? "Уменьшить скорость" : "Увеличить скорость";
+        button.ToolTip = label;
+        System.Windows.Automation.AutomationProperties.SetName(button, label);
+        button.Width = button.Height = 36;
+        button.Padding = new Thickness(0);
+        ((TextBlock)button.Child).FontSize = T.Large;
+        return button;
+    }
+    void RefreshPad()
+    {
+        if (padSw.On != PhoneCast.Pad.LocalOn) padSw.On = PhoneCast.Pad.LocalOn;
+        int speed = PhoneCast.Pad.Speed;
+        padSpeed.Text = speed + " из 10";
+        if (slower.Enabled != (speed > 1)) slower.SetEnabled(speed > 1);
+        if (faster.Enabled != (speed < 10)) faster.SetEnabled(speed < 10);
+    }
+    static void PadKey(Panel parent, string label, string action)
+    {
+        var key = UI.Tx(label, T.Body, T.Text, true);
+        key.Width = 132;
+        var hint = PcMenu.Description(action);
+        hint.Margin = new Thickness(0);
+        var row = new DockPanel { Margin = new Thickness(0, 4, 0, 6) };
+        row.Children.Add(key);
+        row.Children.Add(hint);
+        parent.Children.Add(row);
+    }
+    void BuildSettings()
+    {
+        settingsPage = PcMenu.Page("Настройки", Home);
+        botSt = PcMenu.Description("");
+        updateSummary = PcMenu.Description("Версия " + PhoneCast.Upd.Version + " · Автообновление и записи о работе");
+        PcMenu.Section(settingsPage, "Доступ к компьютеру", PcMenu.List(
+            PcMenu.Item(PcMenu.Icon.Lock, "Вход и устройства", "Пароль, аутентификатор и доверенные устройства", OpenGate),
+            PcMenu.Item(PcMenu.Icon.Network, "Сеть и подключение", "Домашняя сеть, белый IP и свой VPS", delegate { Navigate(netPage); })));
+        PcMenu.Section(settingsPage, "Экран и управление", PcMenu.List(
+            PcMenu.Item(PcMenu.Icon.Phone, "Экран телефона на ПК", "Качество видео, клавиатура и мышь", OpenPhoneSettings),
+            PcMenu.Item(PcMenu.Icon.Audio, "Звук и микрофон", "Звук с ПК и микрофон с другого устройства", OpenSound),
+            PcMenu.Item(PcMenu.Icon.Pad, "Геймпад", "Управление Windows, кнопки и чувствительность", delegate { Navigate(padPage); })));
+        PcMenu.Section(settingsPage, "Программа", PcMenu.List(
+            PcMenu.Item(PcMenu.Icon.Download, "Скачать на телефон", "Приложение для Android по QR-коду или через ПК", OpenDownload),
+            PcMenu.Item(PcMenu.Icon.Telegram, "Телеграм-бот", botSt, null, OpenBot),
+            PcMenu.Item(PcMenu.Icon.Power, "Запуск с Windows", "Автозапуск и доступ до входа в систему", delegate { Navigate(startupPage); }),
+            PcMenu.Item(PcMenu.Icon.Update, "Обновления и журнал", updateSummary, null, delegate { Navigate(updatesPage); })));
+        RefreshBot();
+    }
+    void TogglePin()
+    {
+        string code = CodeCopy();
+        revealedPin = revealedPin == code || string.IsNullOrEmpty(code) ? null : code;
+        ShowPinState();
+    }
+    void HidePin()
+    {
+        if (revealedPin == null) return;
+        revealedPin = null;
+        ShowPinState();
+    }
+    void ShowPinState()
+    {
+        var pin = CodeCopy();
+        bool simple = !string.IsNullOrEmpty(pin);
+        if (!simple || pin != revealedPin) revealedPin = null;
+        pinEye.Visibility = simple ? Visibility.Visible : Visibility.Collapsed;
+        if (!simple)
+        {
+            CodeShow(pinTx, pinNote, "");
+            pinNote.Visibility = Visibility.Visible;
+            return;
+        }
+        pinNote.Visibility = Visibility.Collapsed;
+        pinTx.FontSize = T.Title;
+        bool show = revealedPin != null;
+        pinTx.Text = show ? PinShow(pin) : "•••\u00A0•••";
+        string label = show ? "Скрыть код" : "Показать код";
+        if ((string)pinEye.ToolTip != label)
+        {
+            pinEye.ToolTip = label;
+            System.Windows.Automation.AutomationProperties.SetName(pinEye, label);
+            pinEye.Child = PcMenu.Mark(show ? PcMenu.Icon.Hidden : PcMenu.Icon.Eye, T.Link, 19);
+        }
+    }
+
+    // Открыть доступ прямо отсюда. Раньше для этого надо было открыть отдельное
+    // окно и нажать там «Запустить».
+    void CastOn()
+    {
+        try
+        {
+            PhoneCast.Srv.MakePin(Core.TxtDir);
+            PhoneCast.Srv.Start();
+            PhoneCast.Cable.ReverseLater(true);
+            cableWired = true;
+        }
+        catch (Exception)
+        {
+            PhoneCast.Srv.LastError = "порт " + PhoneCast.Srv.Port +
+                " занят — скорее всего, программа уже запущена второй раз";
+        }
+    }
+
+    void CastOff()
+    {
+        PhoneCast.Cable.ReverseLater(false);
+        PhoneCast.Srv.Stop();
     }
 
     int flashUntil;
@@ -3706,6 +4306,7 @@ class MainWindow : Window
     {
         bool hidden = !IsVisible || WindowState == WindowState.Minimized;
         PhoneCast.Upd.Tick(hidden && IsEnabled, UpdateInUse);
+        if (!hidden && downloadPage != null && pages.Content == downloadPage) ShowInst();
         if (!hidden) RefreshUpdate();
         // Окно спрятано к часам или свёрнуто (П-30): перерисовывать некому.
         // Прежде и спрятанное окно каждую секунду перебирало процессы и
@@ -3716,6 +4317,7 @@ class MainWindow : Window
         // adb спрашиваем не каждую секунду: это запуск отдельной программы.
         // Кабель — готовым значением от потока Cable, adb отсюда не зовём (П-7).
         cablePresent = PhoneCast.Cable.Ask();
+        if (pages.Content == padPage) RefreshPad();
         if (tick % 5 == 0)
         {
             bool a = Core.AutostartOn();
@@ -3730,21 +4332,30 @@ class MainWindow : Window
         bool m = MirrorOn();
         string wifi = Core.WifiAddr();
         mirDot.Foreground = (m || cablePresent) ? T.Accent : T.Track;
-        if (m) mirSt.Text = "идёт — окно с телефоном открыто";
-        else if (cablePresent) mirSt.Text = "телефон на кабеле — готов";
-        else if (wifi.Length > 0) mirSt.Text = "Для показа по Wi-Fi включи «Отладку по Wi-Fi» на телефоне.";
-        else mirSt.Text = "Подключи кабель или нажми «Связать телефон» и выбери «По коду».";
+        if (m) mirSt.Text = "Экран телефона открыт";
+        else if (cablePresent) mirSt.Text = "Подключён по USB";
+        else if (wifi.Length > 0) mirSt.Text = "Для показа включи отладку по Wi-Fi";
+        else mirSt.Text = "По Wi‑Fi или кабелю USB";
         string pst = PhoneCast.Pokaz.Status;
         if (!m && pst.Length > 0) mirSt.Text = pst;
+        bool activePhone = m || cablePresent;
+        var marker = ((Grid)mirSt.Parent).ColumnDefinitions[0];
+        if (marker.Width.Value != (activePhone ? 14 : 0)) marker.Width = new GridLength(activePhone ? 14 : 0);
+        mirDot.Visibility = activePhone ? Visibility.Visible : Visibility.Collapsed;
         PhoneCast.Pokaz.Req pr = PhoneCast.Pokaz.Pending;
-        if (pr != shownRequest) { shownRequest = pr; askKeep.On = false; }
+        if (pr != shownRequest)
+        {
+            shownRequest = pr;
+            askKeep.On = false;
+            if (pr != null) mainScroll.ScrollToTop();
+        }
         askBox.Visibility = pr != null ? Visibility.Visible : Visibility.Collapsed;
         if (pr != null) askTx.Text = "«" + pr.Name + "» хочет показать свой экран здесь";
-        mirBtn.SetPrimary(m || cablePresent || wifi.Length > 0);
+
 
         bool on = PhoneCast.Srv.Run;
         if (castSw.On != on) castSw.On = on;
-        swLbl.Text = on ? "доступ открыт" : "доступ закрыт";
+        swLbl.Text = on ? "Доступ открыт" : "Доступ закрыт";
         // Серая в обоих состояниях: синяя надпись выглядела ссылкой, а
         // включено ли, и так видно по переключателю и точке ниже.
         swLbl.Foreground = T.SubText;
@@ -3752,7 +4363,7 @@ class MainWindow : Window
         offTx.Visibility = on ? Visibility.Collapsed : Visibility.Visible;
         offTx.Text = PhoneCast.Srv.LastError.Length > 0
             ? "Не открылся: " + PhoneCast.Srv.LastError
-            : "Открой переключателем справа — появятся QR-код, адрес и код доступа.";
+            : "Включи доступ, чтобы увидеть QR-код и адрес для подключения.";
 
         // Кабель воткнули уже после включения — пробрасываем порт сами,
         // иначе адрес localhost на телефоне остаётся мёртвым.
@@ -3761,14 +4372,17 @@ class MainWindow : Window
 
         int watchers = PhoneCast.Grab.Clients + PhoneCast.Enc.Clients;
         castDot.Foreground = on ? T.Accent : T.Track;
-        if (!on) castSt.Text = "никто не может подключиться";
+        bool showStats = on && watchers > 0;
+        stats.Update(showStats ? watchers : 0);
+        ((Grid)castSt.Parent).Visibility = on && (!showStats || Tk.Now < flashUntil) ? Visibility.Visible : Visibility.Collapsed;
+        if (!on) castSt.Text = "";
         else if (Tk.Now < flashUntil) castSt.Text = flash;
-        else if (watchers <= 0) castSt.Text = "ждёт подключения";
-        else castSt.Text = "подключено: " + watchers + "  ·  " + Mode() + "  ·  " +
-                           PhoneCast.Grab.SentFps + "\u00A0кадров/с  ·  задержка " + PhoneCast.Grab.SendMs + "\u00A0мс";
+        else castSt.Text = showStats ? "" : "Отсканируй QR-код в приложении на телефоне.";
 
         string addr = Addr();
         bool hasAddr = addr.StartsWith("http", StringComparison.Ordinal);
+        if (on && !hasAddr && watchers == 0 && Tk.Now >= flashUntil) castSt.Text = "Для подключения по USB используй «Все способы подключения»";
+        qrBox.Visibility = hasAddr ? Visibility.Visible : Visibility.Collapsed;
         // Шифрованный адрес показываем без «https://» и косой черты в конце:
         // так он влезает в строку, а браузер телефона допишет начало сам.
         // Копируется он целиком.
@@ -3778,17 +4392,19 @@ class MainWindow : Window
         if (PhoneCast.Home.Url.Length > 0)
         {
             addrSt.Text = PhoneCast.Home.Ok
-                ? "Адрес проверен с этого ПК. Для проверки извне отключи Wi-Fi на телефоне."
+                ? "Адрес проверен на ПК. Для проверки извне отключи Wi‑Fi на телефоне."
                 : "Постоянный адрес " + PhoneCast.Home.Say() + ". Этот — только для домашней сети";
             addrSt.Foreground = PhoneCast.Home.Ok ? T.SubText : T.Text;
         }
         else
         {
             string warning = PhoneCast.PrivateLan.Note().Trim();
-            addrSt.Text = warning.Length > 0 ? warning : "Только в этой домашней сети";
+            addrSt.Text = warning.Length > 0 ? warning : "Только в домашней сети";
             addrSt.Foreground = warning.Length > 0 ? T.Err : T.SubText;
         }
-        CodeShow(pinTx, pinNote, "Вводится один раз — потом устройство его помнит");
+        if (!on) HidePin();
+        ShowPinState();
+        if (sendAddress.Enabled != on) sendAddress.SetEnabled(on);
 
         // QR пересобираем только когда поменялся адрес или код. С аутентификатором
         // кода в QR нет: дома он не нужен, а из интернета его даёт телефон.
@@ -3800,16 +4416,6 @@ class MainWindow : Window
             qrImg.Source = qrText.Length > 0 ? Qr.Image(qrText) : null;
         }
 
-        // Меняем, только когда поменялось: иначе кнопка под мышью каждую
-        // секунду теряла бы подсветку.
-        bool hasApk = File.Exists(PhoneCast.Ryadom.Apk);
-        if (hasApk != instShown)
-        {
-            instShown = hasApk;
-            instBtn.Visibility = hasApk ? Visibility.Visible : Visibility.Collapsed;
-        }
-        vpsLink.Visibility = Visibility.Visible;
-
         RefreshBot();
         Tray.Refresh();
     }
@@ -3818,8 +4424,7 @@ class MainWindow : Window
     {
         if (!PhoneCast.Bot.HasToken)
         {
-            botSt.Text = "Не настроен. Для входа по QR бот не нужен";
-            botBtn.SetText("Настроить");
+            botSt.Text = "Настроить бота на ПК или на VPS";
             return;
         }
         botSt.Text = Cap(PhoneCast.Bot.DisplayState());
@@ -3829,7 +4434,6 @@ class MainWindow : Window
             string und = PhoneCast.Bot.Undelivered();
             if (und.Length > 0) botSt.Text += (botSt.Text.Length > 0 ? " · " : "") + und;
         }
-        botBtn.SetText(paired ? "Изменить" : "Настроить");
     }
 
     static string Cap(string s) { return s.Length == 0 ? s : char.ToUpper(s[0]) + s.Substring(1); }
@@ -3904,7 +4508,7 @@ class MainWindow : Window
     }
 
     // Заголовок блока; справа может стоять переключатель.
-    static UIElement Title(string text, UIElement right)
+    static UIElement AccessTitle(string text, UIElement right)
     {
         Grid gr = new Grid();
         gr.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -4001,18 +4605,30 @@ class MainWindow : Window
     void RefreshUpdate()
     {
         if (!PhoneCast.Upd.CanFetch) return;
-        checkBtn.SetEnabled(!PhoneCast.Upd.Checking);
+        bool checking = PhoneCast.Upd.Checking;
+        checkBtn.SetEnabled(!checking && !startingUpdate);
+        bool ready = File.Exists(PhoneCast.Upd.NewExe);
         string news = PhoneCast.Upd.News;
+        string policy = PhoneCast.Upd.LocalOnly ? "Локальная проверка. Телефон и ноутбук получают файлы с этого ПК." :
+            PhoneCast.Upd.Auto ? "Автоматически после двух минут без трансляции при свёрнутом окне." : "Автообновление выключено.";
         updateStatus.Text = "ПК " + PhoneCast.Upd.Version + " · " + (news.Length == 0 ? "" : news + " ") +
-            (PhoneCast.Upd.LocalOnly ? "Локальная проверка. Телефон и ноутбук получают файлы с этого ПК." :
-             PhoneCast.Upd.Auto ? "Установка после двух минут без трансляции при свёрнутом окне." : "Автообновление выключено.");
-        updateBtn.Visibility = File.Exists(PhoneCast.Upd.NewExe) ? Visibility.Visible : Visibility.Collapsed;
+            (ready ? "При обновлении программа перезапустится, связь ненадолго прервётся." : policy);
+        updateBtn.Visibility = ready ? Visibility.Visible : Visibility.Collapsed;
+        updateBtn.SetEnabled(!startingUpdate && !checking);
+        updateSummary.Text = "Версия " + PhoneCast.Upd.Version + (updateBtn.Visibility == Visibility.Visible
+            ? " · Обновление готово к установке" : " · Автообновление и записи о работе");
     }
 
+    // Автообновление всегда ждёт, пока зрители отключатся. Явная команда
+    // с рабочего стола (в том числе удалённого) разрешает краткий разрыв.
     bool UpdateInUse()
     {
-        if (watching || svcBusy || instBusy || micBusy || PhoneCast.Svc.Viewing() || PhoneCast.Inp.DrivenRemotely ||
-            PhoneCast.Master.Busy || PhoneCast.Pokaz.Busy || MirrorOn()) return true;
+        return PhoneCast.Svc.Viewing() || PhoneCast.Inp.DrivenRemotely || UpdateBlocked();
+    }
+    bool UpdateBlocked()
+    {
+        if (watching || svcBusy || instBusy || micBusy || PhoneCast.Master.Busy || PhoneCast.Bot.Moving ||
+            PhoneCast.Pokaz.Busy || (!Core.Shot && MirrorOn()) || detail != null) return true;
         if (Application.Current != null)
             foreach (Window w in Application.Current.Windows)
                 if (w != this && w.IsVisible) return true;
@@ -4021,19 +4637,37 @@ class MainWindow : Window
 
     void UpdateHere(object sender, EventArgs e)
     {
-        if (Core.Test || Core.Shot || !updateBtn.Enabled) return;
+        if (Core.Test || Core.Shot) return;
+        RunManualUpdate(delegate { return PhoneCast.Upd.Begin("кнопка в программе"); });
+    }
+    internal void RunManualUpdate(Func<string> begin)
+    {
+        if (startingUpdate || !updateBtn.Enabled) return;
+        startingUpdate = true;
         updateBtn.SetEnabled(false);
-        const string title = "Обновить программу";
+        checkBtn.SetEnabled(false);
+        string error;
         try
         {
-            string error = PhoneCast.Upd.ConfirmLocal(
-                UpdateInUse,
-                delegate { return MessageBox.Show(this, "Установить обновление и перезапустить программу? Режим доступа сохранится.",
-                    title, MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) == MessageBoxResult.Yes; },
-                delegate { return PhoneCast.Upd.Begin("кнопка в программе"); });
-            if (error.Length > 0) MessageBox.Show(this, error, title, MessageBoxButton.OK, MessageBoxImage.Information);
+            if (PhoneCast.Upd.Checking) error = "Дождись окончания проверки обновления.";
+            else if (UpdateBlocked()) error = "Заверши настройку или показ телефона и повтори попытку.";
+            else error = begin();
         }
-        finally { updateBtn.SetEnabled(true); }
+        catch (Exception ex)
+        {
+            PhoneCast.Jr.Line("обновление не начато: " + ex.GetType().Name);
+            error = "Обновление не началось. Проверь журнал программы.";
+        }
+        startingUpdate = string.IsNullOrEmpty(error);
+        updateFeedback.Text = startingUpdate ? "Перезапускаю программу…" : error;
+        updateFeedback.Foreground = startingUpdate ? T.Link : T.Err;
+        updateFeedback.Visibility = Visibility.Visible;
+        if (!startingUpdate)
+        {
+            checkBtn.SetEnabled(!PhoneCast.Upd.Checking);
+            updateBtn.SetEnabled(!PhoneCast.Upd.Checking);
+            RefreshUpdate();
+        }
     }
 
     void RestoreService(object sender, EventArgs e)
@@ -4045,8 +4679,8 @@ class MainWindow : Window
             svcSt.Text = "Для восстановления полного доступа заверши трансляцию и повтори попытку на этом ПК.";
             return;
         }
-        if (MessageBox.Show(this, "Восстановить полный доступ? Программа перезапустится, если никто не подключён. Windows может запросить подтверждение администратора.",
-            "Восстановить полный доступ", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+        if (!PcDialog.Ask(this, "Восстановить полный доступ? Программа перезапустится, если никто не подключён. Windows может запросить подтверждение администратора.",
+            "Восстановить полный доступ", "Восстановить", false)) return;
         if (PhoneCast.Svc.Viewing()) return;
         svcBusy = true;
         svcSt.Text = "Жду подтверждения Windows…";
@@ -4074,6 +4708,7 @@ class MainWindow : Window
         autoCard.Visibility = inst ? Visibility.Collapsed : Visibility.Visible;
         bool stopped = inst && PhoneCast.Svc.StoppedHere();
         svcRestore.Visibility = stopped ? Visibility.Visible : Visibility.Collapsed;
+        serviceNotice.Visibility = svcRestore.Visibility;
         svcBtn.SetText(inst ? "Выключить" : "Включить полный доступ");
         svcSt.Text = Core.Test ? "В проверочной копии смена режима недоступна." : !inst
             ? "Можно будет подключаться до входа в Windows и отправлять Ctrl+Alt+Del. " +
@@ -4093,9 +4728,10 @@ class MainWindow : Window
         gr.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         gr.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         StackPanel l = new StackPanel();
-        l.Children.Add(UI.Tx(title, T.Body, T.Text, true));
-        sub = UI.Tx("", T.Cap, T.SubText, false);
+        l.Children.Add(UI.Tx(title, T.Value, T.Text, true));
+        sub = UI.Tx("", T.Body, T.SubText, false);
         sub.TextWrapping = TextWrapping.Wrap;
+        sub.LineHeight = 20;
         sub.Margin = new Thickness(0, 2, 16, 0);
         l.Children.Add(sub);
         Grid.SetColumn(l, 0); gr.Children.Add(l);
@@ -4155,14 +4791,14 @@ class MainWindow : Window
     // extra — что-то справа, например переключатель.
     // copyText — подсказка у значка.
     internal static UIElement Field(string label, TextBlock value, TextBlock note, Func<string> get,
-                                    UIElement extra, string copyText)
+                                    UIElement extra, string copyText, Btn eye = null)
     {
         Grid gr = new Grid();
         gr.Margin = new Thickness(0, 12, 0, 0);
         gr.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         gr.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         StackPanel l = new StackPanel();
-        l.Children.Add(UI.Tx(label, T.Cap, T.SubText, false));
+        l.Children.Add(UI.Tx(label, T.Note, T.SubText, false));
         value.Margin = new Thickness(0, 2, 0, 0);
 
         Border c = new Border();
@@ -4184,7 +4820,15 @@ class MainWindow : Window
         c.MouseLeftButtonDown += delegate { c.Background = T.Press; };
 
         ValIcon vi = new ValIcon();
-        vi.Children.Add(value); vi.Children.Add(c);
+        vi.Children.Add(value);
+        if (eye == null) vi.Children.Add(c);
+        else
+        {
+            var buttons = new StackPanel { Orientation = Orientation.Horizontal };
+            buttons.Children.Add(c);
+            buttons.Children.Add(eye);
+            vi.Children.Add(buttons);
+        }
         l.Children.Add(vi);
         l.Children.Add(note);
         Grid.SetColumn(l, 0); gr.Children.Add(l);
@@ -4220,7 +4864,7 @@ class MainWindow : Window
             back.Stop();
             icDone.Visibility = Visibility.Collapsed; icCopy.Visibility = Visibility.Visible;
         };
-        c.MouseLeftButtonUp += delegate
+        Action copyValue = delegate
         {
             c.Background = T.CardHover;
             string s = get();
@@ -4230,6 +4874,8 @@ class MainWindow : Window
             icCopy.Visibility = Visibility.Collapsed; icDone.Visibility = Visibility.Visible;
             back.Stop(); back.Start();
         };
+        PcMenu.Keys(c, copyText, copyValue);
+        c.MouseLeftButtonUp += delegate { copyValue(); };
         return gr;
     }
 }
@@ -4542,17 +5188,19 @@ class Toggle : Border
         knob.HorizontalAlignment = HorizontalAlignment.Left;
         knob.VerticalAlignment = VerticalAlignment.Center;
         Child = knob;
-        MouseLeftButtonUp += delegate
-        {
-            on = !on; Paint();
-            if (Changed != null) Changed(this, EventArgs.Empty);
-        };
+        MouseLeftButtonUp += delegate { Switch(); };
         Paint();
     }
 
     // Выключенный — как в Windows 11: белая дорожка с серой обводкой и
     // маленький серый кружок. Серая заливка без обводки на белой карточке
     // почти пропадала. Включённый — прежний: синий, большой белый кружок.
+    public void UseKeys(string name) { PcMenu.Keys(this, name, Switch); }
+    void Switch()
+    {
+        on = !on; Paint();
+        if (Changed != null) Changed(this, EventArgs.Empty);
+    }
     void Paint()
     {
         if (on)
@@ -4588,13 +5236,14 @@ class Toggle : Border
 // где «нажми». Дорожка высотой 38 — как кнопка Btn, чтобы ряды не скакали.
 class Seg : Border
 {
+    public string RepeatValue;
     public event Action<string> Picked;
     readonly string[] vals;
     readonly List<Border> chips = new List<Border>();
     string cur = "";
     bool enabled = true;
 
-    public Seg(string[] values, string[] labels)
+    public Seg(string[] values, string[] labels, int gap = 14)
     {
         vals = values;
         Background = T.Press;
@@ -4610,17 +5259,19 @@ class Seg : Border
             Border b = new Border();
             b.CornerRadius = new CornerRadius(7);
             b.Height = 32;
-            b.Padding = new Thickness(14, 0, 14, 0);
+            b.Padding = new Thickness(gap, 0, gap, 0);
             b.Cursor = Cursors.Hand;
             TextBlock t = UI.Tx(labels[i], T.Body, T.Text, false);
             t.VerticalAlignment = VerticalAlignment.Center;
             b.Child = t;
             string v = values[i];
-            b.MouseLeftButtonUp += delegate
+            Action pick = delegate
             {
-                if (!enabled || v == cur) return;
+                if (!enabled || (v == cur && v != RepeatValue)) return;
                 if (Picked != null) Picked(v);
             };
+            b.MouseLeftButtonUp += delegate { pick(); };
+            PcMenu.Keys(b, labels[i], pick);
             b.MouseEnter += delegate { if (enabled && v != cur) b.Background = T.CardHover; };
             b.MouseLeave += delegate { Paint(); };
             chips.Add(b);
@@ -4629,6 +5280,16 @@ class Seg : Border
         Paint();
     }
 
+    internal void AddEditor(FrameworkElement editor)
+    {
+        ((StackPanel)Child).Children.Add(editor);
+    }
+    internal void FocusChoice()
+    {
+        int i = Array.IndexOf(vals, cur);
+        if (i >= 0) chips[i].Focus();
+    }
+    public bool ContainsValue(string value) { return Array.IndexOf(vals, value) >= 0; }
     public void Set(string v) { cur = v; Paint(); }
     public void Enable(bool on) { enabled = on; Paint(); }
 
@@ -4652,10 +5313,10 @@ class Seg : Border
 // - сверху готовые уровни качества, технические ручки (битрейт, кодек,
 //   кадры) — ниже, под «Тонкая настройка»;
 // - «да/нет» — переключатель, выбор из нескольких — ряд вариантов;
-// - всё применяется сразу, без «Сохранить» и «Отмена»;
+// - варианты применяются сразу, своё число — по Enter или при выходе из поля;
 // - если окно с телефоном уже открыто, об этом сказано и есть кнопка
 //   перезапуска: раньше изменения молча ждали следующего запуска.
-class SettingsWindow : Window
+class SettingsWindow : MenuWindow
 {
     // Уровни качества. «Максимум» — профиль, замеренный на этом телефоне:
     // родное разрешение, H.265, 32 Мбит/с, 120 кадров — 70-84 кадра/с при
@@ -4676,19 +5337,29 @@ class SettingsWindow : Window
     Border runBox;
     StackPanel fine;
     Btn fineBtn;
+    sealed class VideoField
+    {
+        public TextBox Input;
+        public Border Editor;
+        public TextBlock Hint;
+        public string Range, Tip, Saved;
+        public bool Dirty;
+    }
+    readonly Dictionary<string, VideoField> videoFields = new Dictionary<string, VideoField>();
+    bool manualOpen;
     bool fineOpen;
     DispatcherTimer tmr;
     readonly PhoneFrame host;          // панель внутри окна с телефоном (null — отдельное окно)
-    Window Me { get { return host != null ? (Window)host : this; } }
+    Window Me { get { return host != null ? (Window)host : DialogOwner; } }
 
-    public SettingsWindow() : this(null) { }
+    public SettingsWindow() : this(null, true) { }
 
     /// inFrame — панель внутри окна с телефоном (его выбор 23.11): то же
     /// содержимое, но всё действует сразу — окно с телефоном само перезапускает показ.
-    public SettingsWindow(PhoneFrame inFrame)
+    public SettingsWindow(PhoneFrame inFrame, bool compact = false, MainWindow parent = null) : base(parent)
     {
         host = inFrame;
-        UI.Setup(this, "Настройки экрана телефона", 720, 800);
+        UI.Setup(this, "Настройки экрана телефона", compact ? 660 : 720, 800);
         SizeToContent = SizeToContent.Height;
         MaxHeight = SystemParameters.WorkArea.Height - 40;
         ResizeMode = ResizeMode.CanMinimize;
@@ -4697,17 +5368,16 @@ class SettingsWindow : Window
         root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-        StackPanel sp = new StackPanel();
-        sp.Margin = host != null ? new Thickness(20, 18, 20, 8) : new Thickness(26, 22, 26, 8);
-        sp.Children.Add(UI.Tx("Настройки экрана телефона", T.Subtitle, T.Text, true));
-        TextBlock sub = UI.Tx(host != null ? "Сохраняются и действуют сразу: если нужно, показ перезапустится сам."
-                                            : "Сохраняются сразу. Действуют, когда нажимаешь «Показать телефон».",
+        StackPanel sp = Embedded ? MakePage("Экран телефона на ПК", new Thickness()) : new StackPanel();
+        if (!Embedded) sp.Margin = host != null ? new Thickness(20, 18, 20, 8) : new Thickness(26, 22, 26, 8);
+        if (!Embedded) sp.Children.Add(UI.Tx(compact ? "Экран телефона на ПК" : "Настройки экрана телефона", compact ? T.Title : T.Subtitle, T.Text, true));
+        TextBlock sub = UI.Tx("Выбери готовое значение или нажми «Своё» и введи число прямо в ряду.",
                               T.Cap, T.SubText, false);
         sub.TextWrapping = TextWrapping.Wrap;
         sub.Margin = new Thickness(0, 5, 0, 14);
-        sp.Children.Add(sub);
+        if (!compact) sp.Children.Add(sub);
 
-        // Окно с телефоном уже открыто — изменения в него не попадут сами.
+        // При отдельном запуске настроек может потребоваться перезапуск показа.
         StackPanel rn = new StackPanel();
         Grid rg = new Grid();
         rg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -4757,16 +5427,20 @@ class SettingsWindow : Window
         Grid.SetColumn(pick, 1); ag.Children.Add(pick);
         rows["APP"] = ag;
         c1.Children.Add(ag);
-        sp.Children.Add(Group("Показ", c1));
+        if (!compact) sp.Children.Add(Group("Показ", c1));
 
         // ---- Качество ----
         StackPanel c2 = new StackPanel();
         preset = new Seg(new string[] { "ECO", "BAL", "MAX", "OWN" },
-                         new string[] { "Экономно", "Обычно", "Максимум", "Своё" });
+                         new string[] { "Экономно", "Обычно", "Максимум", "Своё" }, 11);
+        preset.RepeatValue = "OWN";
         preset.Picked += delegate(string v)
         {
             int i = Array.IndexOf(PresetNames, v);
-            if (i < 0) { fineOpen = true; Refresh(); return; }   // «Своё» — открыть ручки
+            if (i < 0) { manualOpen = fineOpen = true; Refresh(); return; }
+            manualOpen = fineOpen = false;
+            ResetFields();
+            Core.S["VIDEOEXACT"] = "OFF";
             Core.S["RES"] = PresetVals[i][0]; Core.S["BITRATE"] = PresetVals[i][1];
             Core.S["FPS"] = PresetVals[i][2]; Core.S["CODEC"] = PresetVals[i][3];
             Changed();
@@ -4781,24 +5455,24 @@ class SettingsWindow : Window
         fineBtn = new Btn("", false);
         fineBtn.HorizontalAlignment = HorizontalAlignment.Left;
         fineBtn.Margin = new Thickness(0, 12, 0, 0);
-        fineBtn.Clicked += delegate { fineOpen = !fineOpen; Refresh(); };
+        fineBtn.Clicked += delegate { manualOpen = fineOpen = !fineOpen; Refresh(); };
         c2.Children.Add(fineBtn);
 
         fine = new StackPanel();
-        fine.Children.Add(SegRow("RES", "Разрешение", "Уменьшай, только если картинка дёргается",
-            new string[] { "NATIVE", "1600", "1280", "1024" },
-            new string[] { "Родное", "1600", "1280", "1024" }, false));
-        fine.Children.Add(SegRow("BITRATE", "Поток, мегабит в секунду", "Больше — чище картинка в движении",
-            new string[] { "8M", "16M", "24M", "32M", "48M", "64M", "80M" },
-            new string[] { "8", "16", "24", "32", "48", "64", "80" }, false));
-        fine.Children.Add(SegRow("FPS", "Кадров в секунду", "Про плавность движения, а не про чёткость",
-            new string[] { "30", "60", "90", "120" },
-            new string[] { "30", "60", "90", "120" }, false));
-        fine.Children.Add(SegRow("CODEC", "Сжатие", "H.264 — картинка меньше отстаёт от нажатий. H.265 — чище на том же потоке, но отстаёт сильнее",
+        fine.Children.Add(NumberRow("RES", "Разрешение", "По длинной стороне. Уменьши, если видео дёргается.",
+            new[] { "NATIVE", "1600", "1280", "1024", "OWN" },
+            new[] { "Родное", "1600", "1280", "1024", "Своё" }, "128–8192 пкс"));
+        fine.Children.Add(NumberRow("BITRATE", "Поток, Мбит/с", "Чем выше поток, тем чётче картинка в движении.",
+            new[] { "8M", "16M", "24M", "32M", "48M", "64M", "80M", "OWN" },
+            new[] { "8", "16", "24", "32", "48", "64", "80", "Своё" }, "1–200 Мбит/с"));
+        fine.Children.Add(NumberRow("FPS", "Кадров в секунду", "Больше кадров — плавнее движение.",
+            new[] { "30", "60", "90", "120", "OWN" },
+            new[] { "30", "60", "90", "120", "Своё" }, "1–240 кадров/с"));
+        fine.Children.Add(SegRow("CODEC", "Сжатие", "Если видео на ПК отстаёт от телефона, выбери H.264. H.265 даёт больше деталей при том же потоке.",
             new string[] { "h264", "h265" },
             new string[] { "H.264", "H.265" }, false));
         c2.Children.Add(fine);
-        sp.Children.Add(Group("Качество", c2));
+        if (!compact) sp.Children.Add(Group("Качество", c2));
 
         // ---- Звук и управление ----
         StackPanel c3 = new StackPanel();
@@ -4810,7 +5484,7 @@ class SettingsWindow : Window
             "Чтобы открыть клавиатуру телефона, нажми на поле ещё раз или нажми F8, если вверху есть значок клавиатуры. " +
             "Только для режима «Windows» на Android 13 и новее включи «Рядом · ввод с ПК» в специальных возможностях телефона.",
             new string[] { "PHONE", "AUTO", "SDK" }, new string[] { "Телефон", "Windows", "Совместимость" }, false));
-        sp.Children.Add(Group("Звук и управление", c3));
+        if (!compact) sp.Children.Add(Group("Звук и управление", c3));
 
         // ---- Окно и телефон ----
         StackPanel c4 = new StackPanel();
@@ -4826,7 +5500,7 @@ class SettingsWindow : Window
         c4.Children.Add(SwRow("TOUCHES", "Показывать касания", "Кружок в месте нажатия — видно, куда попал", false));
         c4.Children.Add(SwRow("AWAKE", "Не давать телефону уснуть", "Пока открыто окно с телефоном", false));
         c4.Children.Add(SwRow("SCREENOFF", "Гасить экран телефона", "Телефон тёмный, а в окне всё видно", false));
-        sp.Children.Add(Group("Окно и телефон", c4));
+        if (!compact) sp.Children.Add(Group("Окно и телефон", c4));
 
         // ---- Подключение ----
         StackPanel c5 = new StackPanel();
@@ -4841,9 +5515,13 @@ class SettingsWindow : Window
         Btn forgetPhone = new Btn("Забыть телефон", false);
         forgetPhone.Margin = new Thickness(10, 12, 0, 0);
         forgetPhone.Clicked += delegate { ForgetPhone(); };
-        links.Children.Add(forgetPhone);
-        c5.Children.Add(links);
-        sp.Children.Add(Group("Подключение", c5));
+        if (compact) PhoneMenu(sp, c1, c2, c4, forgetPhone);
+        else
+        {
+            links.Children.Add(forgetPhone);
+            c5.Children.Add(links);
+            sp.Children.Add(Group("Подключение", c5));
+        }
 
         ScrollViewer sv = new ScrollViewer();
         sv.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
@@ -4859,26 +5537,47 @@ class SettingsWindow : Window
         bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         Btn reset = new Btn("Сбросить настройки", false);
+        reset.UseKeys();
         reset.Clicked += delegate
         {
-            if (MessageBox.Show(Me, "Вернуть все настройки экрана телефона к начальным?", "Настройки",
-                    MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
-            Core.Defaults(); SyncWifi(); Changed();
+            if (!PcDialog.Ask(Me, "Вернуть все настройки экрана телефона к начальным?", "Настройки", "Сбросить настройки", false)) return;
+            ResetFields(); manualOpen = fineOpen = false; Core.Defaults(); SyncWifi(); Changed();
         };
         Grid.SetColumn(reset, 0); bar.Children.Add(reset);
         StackPanel br = new StackPanel();
         br.Orientation = Orientation.Horizontal;
         Btn show = new Btn("Показать телефон", false);
+        show.UseKeys();
         show.Clicked += delegate { PhoneCast.Pokaz.FromComputer(); Refresh(); };
         if (host == null) br.Children.Add(show);
         Btn done = new Btn("Готово", true);
         done.Margin = new Thickness(host == null ? 10 : 0, 0, 0, 0);
+        done.UseKeys();
         done.Clicked += delegate { if (host != null) host.ClosePanel(); else Close(); };
-        br.Children.Add(done);
+        if (!Embedded) br.Children.Add(done);
         Grid.SetColumn(br, 2); bar.Children.Add(br);
-        Grid.SetRow(bar, 1); root.Children.Add(bar);
 
-        Content = root;
+        if (Embedded)
+        {
+            sv.Content = null;
+            bar.Margin = new Thickness(0, 16, 0, 0);
+            sp.Children.Add(bar);
+        }
+        else { Grid.SetRow(bar, 1); root.Children.Add(bar); Content = root; }
+
+        // У надписей и пустого места нет фокуса. Щелчок по ним тоже завершает ввод.
+        FrameworkElement content = Embedded ? (FrameworkElement)sp : root;
+        content.PreviewMouseDown += delegate
+        {
+            foreach (var pair in videoFields)
+                if (pair.Value.Input.IsKeyboardFocusWithin && !segs[pair.Key].IsMouseOver)
+                {
+                    LeaveNumber(pair.Key);
+                    segs[pair.Key].FocusChoice();
+                    break;
+                }
+        };
+        Closing += delegate { FinishNumbers(); };
 
         // Открыть «Тонкую настройку» сразу, если сейчас стоит что-то своё:
         // иначе человек не увидит, что именно у него выставлено.
@@ -4889,7 +5588,7 @@ class SettingsWindow : Window
         {
             tmr = new DispatcherTimer();
             tmr.Interval = TimeSpan.FromMilliseconds(1500);
-            tmr.Tick += delegate { if (Core.S["CONN"] != lastConnection) Refresh(); else RefreshRun(); };
+            tmr.Tick += delegate { if (Core.S["CONN"] != lastConnection || qualityState != QualityState()) Refresh(); else RefreshRun(); };
             tmr.Start();
             Closed += delegate { tmr.Stop(); };
         }
@@ -4902,7 +5601,8 @@ class SettingsWindow : Window
     // и глаз терял, где начинается следующая строка.
     internal static TextBlock Hint(string text)
     {
-        TextBlock t = UI.Tx(text, T.Cap, T.SubText, false);
+        TextBlock t = UI.Tx(text, T.Note, T.SubText, false);
+        t.LineHeight = 19;
         t.TextWrapping = TextWrapping.Wrap;
         t.TextTrimming = TextTrimming.None;
         t.MaxWidth = 480;
@@ -4918,7 +5618,7 @@ class SettingsWindow : Window
         // Обычным регистром и ровно по краю карточки, как в Параметрах Windows 11
         // и в программе для ноутбука. Сдвиг на 4 не совпадал ни с краем
         // карточки, ни с текстом внутри неё.
-        TextBlock h = UI.Tx(title, T.Cap, T.SubText, true);
+        TextBlock h = UI.Tx(title, T.Value, T.Text, true);
         h.Margin = new Thickness(0, 0, 0, 6);
         g.Children.Add(h);
         Border b = MainWindow.Card(body);
@@ -4927,15 +5627,100 @@ class SettingsWindow : Window
         g.Children.Add(b);
         return g;
     }
+    static Border Options(params UIElement[] rows)
+    {
+        var list = new StackPanel();
+        foreach (var row in rows)
+        {
+            if (list.Children.Count > 0) list.Children.Add(new Border { Height = 1, Background = T.Line });
+            var line = new Border { Child = row, Padding = new Thickness(0, 9, 0, 9), MinHeight = 46 };
+            list.Children.Add(line);
+        }
+        var card = MainWindow.Card(list);
+        card.Padding = new Thickness(18, 4, 18, 4);
+        return card;
+    }
+    static Grid Option(string label, FrameworkElement control, string hint)
+    {
+        var title = UI.Tx(label, T.Body, T.Text, true);
+        title.Margin = new Thickness(0, 0, 10, 0);
+        title.TextWrapping = TextWrapping.Wrap;
+        var row = PcMenu.Pair(title, control);
+        if (!string.IsNullOrEmpty(hint)) row.ToolTip = hint;
+        return row;
+    }
+    void PhoneMenu(StackPanel sp, StackPanel display, StackPanel quality, StackPanel window, Btn forget)
+    {
+        // Переставляем уже созданные элементы. Значения, применение параметров
+        // и диагностика совпадают с настройками внутри окна трансляции.
+        var actions = new StackPanel { Orientation = Orientation.Horizontal };
+        actions.Children.Add(PcMenu.Button("Связать", false, delegate { PhoneCast.Pokaz.FromComputer(true); }));
+        var diag = PcMenu.Button("Проверить связь", false, Diag);
+        diag.Margin = new Thickness(10, 0, 0, 0);
+        actions.Children.Add(diag);
+        PcMenu.Section(sp, "Подключение", Options(CompactSeg("CONN", "Способ подключения"),
+            Option("Телефон", actions, "")));
 
-    // Выбор из нескольких: название, пояснение, под ними ряд вариантов.
-    UIElement SegRow(string key, string title, string hint, string[] vals, string[] labels, bool first)
+        quality.Children.Remove(preset);
+        var image = new StackPanel();
+        var presets = Option("Качество", preset, "");
+        quality.Children.Remove(presetNote);
+        image.Children.Add(presets);
+        image.Children.Add(presetNote);
+        quality.Children.Remove(fine);
+        image.Children.Add(fine);
+        quality.Children.Remove(fineBtn);
+        fineBtn.UseKeys();
+        image.Children.Add(fineBtn);
+        PcMenu.Section(sp, "Изображение и звук", Options(image, CompactSwitch("SOUND", "Звук телефона на компьютере"),
+            CompactSwitch("FULLSCR", "Сразу на весь экран"), CompactSwitch("BTNHIDE", "Скрывать кнопки при просмотре")));
+        PcMenu.Section(sp, "Управление", Options(CompactSeg("KEYBOARD", "Клавиатура"), CompactSeg("MOUSE", "Мышь")));
+
+        var extra = new StackPanel { Margin = new Thickness(0, 12, 0, 0) };
+        var expand = new Expander { Header = "Дополнительные настройки", FontSize = T.Body, Foreground = T.Link,
+            Margin = new Thickness(0, 14, 0, 10), HorizontalContentAlignment = HorizontalAlignment.Stretch };
+        expand.Content = extra;
+        expand.Expanded += delegate { expand.BringIntoView(new Rect(0, 0, 10, 140)); };
+        sp.Children.Add(expand);
+        extra.Children.Add(Group("Показ", display));
+        extra.Children.Add(Group("Окно и телефон", window));
+        forget.UseKeys();
+        forget.HorizontalAlignment = HorizontalAlignment.Left;
+        forget.Margin = new Thickness(0, 0, 0, 12);
+        extra.Children.Add(forget);
+
+    }
+    Grid CompactSeg(string key, string title)
+    {
+        var old = (StackPanel)rows[key];
+        var seg = segs[key];
+        old.Children.Remove(seg);
+        seg.Margin = new Thickness(0);
+        string note = old.Children.Count > 1 ? ((TextBlock)old.Children[1]).Text : "";
+        var row = Option(title, seg, note);
+        rows[key] = row;
+        return row;
+    }
+    Grid CompactSwitch(string key, string title)
+    {
+        var old = (Grid)rows[key];
+        var labels = (StackPanel)old.Children[0];
+        var toggle = sws[key];
+        old.Children.Remove(toggle);
+        toggle.UseKeys(title);
+        var row = Option(title, toggle, labels.Children.Count > 1 ? ((TextBlock)labels.Children[1]).Text : "");
+        rows[key] = row;
+        return row;
+    }
+
+    // Развёрнутый вариант для панели в окне трансляции.
+    UIElement SegRow(string key, string title, string hint, string[] vals, string[] labels, bool first, int gap = 14)
     {
         StackPanel r = new StackPanel();
         r.Margin = new Thickness(0, first ? 0 : 14, 0, 0);
         r.Children.Add(UI.Tx(title, T.Body, T.Text, false));
         if (hint.Length > 0) r.Children.Add(Hint(hint));
-        Seg s = new Seg(vals, labels);
+        Seg s = new Seg(vals, labels, gap);
         s.Margin = new Thickness(0, 8, 0, 0);
         string k = key;
         s.Picked += delegate(string v) { Pick(k, v); };
@@ -4975,6 +5760,25 @@ class SettingsWindow : Window
 
     void Pick(string key, string v)
     {
+        VideoField field;
+        if (videoFields.TryGetValue(key, out field))
+        {
+            if (key == "RES" && Core.S["MODE"].StartsWith("CAM", StringComparison.Ordinal)) return;
+            if (v == "OWN")
+            {
+                field.Editor.Visibility = Visibility.Visible;
+                segs[key].RepeatValue = "OWN";
+                segs[key].Set("OWN");
+                field.Input.Focus();
+                field.Input.SelectAll();
+                field.Input.BringIntoView();
+                return;
+            }
+            field.Saved = null;
+            Core.SelectVideo(key, v);
+            Changed();
+            return;
+        }
         string old = Core.S[key];
         Core.S[key] = v;
         // Успешная проверка по USB или по коду применит Wi-Fi позднее.
@@ -4987,11 +5791,139 @@ class SettingsWindow : Window
     {
         try { Core.Save(); } catch { }
         Refresh();
-        if (host != null) host.SettingsChanged();
+        PhoneFrame live = host ?? (Embedded ? PhoneFrame.Last : null);
+        if (live != null && live.IsVisible && live.Dispatcher.CheckAccess()) live.SettingsChanged();
     }
 
+    StackPanel NumberRow(string key, string title, string tip, string[] values, string[] labels, string range)
+    {
+        var row = (StackPanel)SegRow(key, title, tip, values, labels, false, key == "BITRATE" ? 11 : 14);
+        var box = new TextBox { FontFamily = T.UI, FontSize = T.Body, FontWeight = FontWeights.SemiBold,
+            Foreground = T.Link, Background = Brushes.Transparent, CaretBrush = T.Text,
+            BorderThickness = new Thickness(0), Padding = new Thickness(2, 0, 2, 0),
+            HorizontalContentAlignment = HorizontalAlignment.Center, TextAlignment = TextAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center, VerticalAlignment = VerticalAlignment.Stretch };
+        System.Windows.Automation.AutomationProperties.SetName(box, title + ", " + range);
+        var editor = new Border { Child = box, Width = key == "RES" ? 68 : 56, Height = 32,
+            BorderThickness = new Thickness(1), BorderBrush = T.Track, Background = T.Card,
+            CornerRadius = new CornerRadius(7), Margin = new Thickness(3, 0, 0, 0),
+            Visibility = Visibility.Collapsed };
+        segs[key].AddEditor(editor);
+        // Подсказка и ошибка используют прежнее место. Строки не сдвигаются.
+        var field = new VideoField { Input = box, Editor = editor, Hint = (TextBlock)row.Children[1],
+            Range = range, Tip = tip };
+        videoFields.Add(key, field);
+        box.GotKeyboardFocus += delegate { NumberHint(field); };
+        box.TextChanged += delegate
+        {
+            if (field.Saved == null) return;
+            field.Dirty = true;
+            NumberHint(field);
+        };
+        box.LostKeyboardFocus += delegate { LeaveNumber(key); };
+        box.PreviewKeyDown += delegate(object sender, KeyEventArgs e)
+        {
+            if (e.Key != Key.Enter && e.Key != Key.Escape) return;
+            e.Handled = true;
+            if (e.IsRepeat) return;
+            if (e.Key == Key.Escape) CancelNumber(key);
+            else if (!ApplyNumber(key)) return;
+            segs[key].FocusChoice();
+        };
+        return row;
+    }
+    static void NumberHint(VideoField f)
+    {
+        bool editing = f.Input.IsKeyboardFocusWithin;
+        f.Hint.Text = editing ? f.Range + "   ·   Enter — сохранить, Esc — отменить" : f.Tip;
+        f.Hint.Foreground = T.SubText;
+        f.Editor.BorderBrush = editing ? T.Link : T.Track;
+    }
+    internal static bool ParseVideoNumber(string key, string text, out string value)
+    {
+        int n;
+        value = null;
+        int min = key == "RES" ? 128 : 1;
+        int max = key == "RES" ? 8192 : key == "BITRATE" ? 200 : key == "FPS" ? 240 : 0;
+        if (!int.TryParse(text.Trim(), System.Globalization.NumberStyles.None,
+            System.Globalization.CultureInfo.InvariantCulture, out n) || n < min || n > max) return false;
+        value = n.ToString(System.Globalization.CultureInfo.InvariantCulture) + (key == "BITRATE" ? "M" : "");
+        return true;
+    }
+    bool ApplyNumber(string key)
+    {
+        var field = videoFields[key];
+        if (!field.Input.IsEnabled || field.Editor.Visibility != Visibility.Visible || field.Saved == null) return false;
+        string value;
+        if (!ParseVideoNumber(key, field.Input.Text, out value))
+        {
+            field.Hint.Text = "Введи целое число в пределах " + field.Range;
+            field.Hint.Foreground = field.Editor.BorderBrush = T.Err;
+            field.Input.SelectAll();
+            return false;
+        }
+        Pick(key, value);
+        return true;
+    }
+    void CancelNumber(string key)
+    {
+        videoFields[key].Saved = null;
+        SyncFields();
+    }
+    void LeaveNumber(string key)
+    {
+        var f = videoFields[key];
+        if (f.Saved == null) return;
+        // Простое открытие «Своё» не меняет лимиты готового профиля.
+        if (f.Dirty)
+        {
+            if (!ApplyNumber(key)) CancelNumber(key);
+        }
+        else if (f.Editor.Visibility == Visibility.Visible && segs[key].ContainsValue(Core.S[key]))
+            CancelNumber(key);
+        NumberHint(f);
+    }
+    internal void FinishNumbers()
+    {
+        foreach (var pair in videoFields)
+            if (pair.Value.Dirty || pair.Value.Input.IsKeyboardFocusWithin) LeaveNumber(pair.Key);
+    }
+    void ResetFields()
+    {
+        foreach (var f in videoFields.Values) f.Saved = null;
+    }
+    void SyncFields()
+    {
+        bool camera = Core.S["MODE"].StartsWith("CAM", StringComparison.Ordinal);
+        foreach (var pair in videoFields)
+        {
+            string k = pair.Key;
+            var field = pair.Value;
+            var seg = segs[k];
+            bool disabled = k == "RES" && camera;
+            string value = disabled ? "1920" : Core.S[k];
+            string saved = disabled ? "camera" : value;
+            if (field.Saved != saved)
+            {
+                // Скрытие поля с фокусом само может вызвать LostKeyboardFocus.
+                field.Saved = null;
+                field.Dirty = false;
+                field.Editor.Visibility = !disabled && !seg.ContainsValue(value) ? Visibility.Visible : Visibility.Collapsed;
+                field.Input.Text = value == "NATIVE" ? "" : value.TrimEnd('M');
+                field.Input.IsEnabled = !disabled;
+                field.Saved = saved;
+                NumberHint(field);
+            }
+            // При открытом редакторе обновление состояния не затирает черновик.
+            seg.Set(field.Editor.Visibility == Visibility.Visible ? "OWN" : value);
+            seg.RepeatValue = k != "RES" && !Core.ExactVideo(k) && field.Editor.Visibility != Visibility.Visible
+                ? value : "OWN";
+        }
+    }
+    internal void SyncQuality() { Refresh(); }
     static string PresetNow()
     {
+        if (Core.S["VIDEOEXACT"] != "OFF") return "OWN";
         for (int i = 0; i < PresetNames.Length; i++)
             if (Core.S["RES"] == PresetVals[i][0] && Core.S["BITRATE"] == PresetVals[i][1] &&
                 Core.S["FPS"] == PresetVals[i][2] && Core.S["CODEC"] == PresetVals[i][3])
@@ -4999,8 +5931,15 @@ class SettingsWindow : Window
         return "OWN";
     }
 
+    string qualityState;
+    string QualityState()
+    {
+        return Core.S["RES"] + "|" + Core.S["BITRATE"] + "|" + Core.S["FPS"] + "|" + Core.S["CODEC"] +
+            "|" + Core.S["VIDEOEXACT"] + "|" + (PhoneFrame.Last == null ? "" : PhoneFrame.Last.ByWifi.ToString());
+    }
     void Refresh()
     {
+        qualityState = QualityState();
         lastConnection = Core.S["CONN"];
         foreach (KeyValuePair<string, Seg> kv in segs) kv.Value.Set(Core.S[kv.Key]);
         foreach (KeyValuePair<string, Toggle> kv in sws)
@@ -5010,21 +5949,20 @@ class SettingsWindow : Window
         }
 
         string pn = PresetNow();
-        preset.Set(pn);
-        // Между числом и единицей неразрывный пробел: иначе строка рвалась
-        // на «120 / кадров».
-        string res = Core.S["RES"] == "NATIVE" ? "родное разрешение" : "до\u00A0" + Core.S["RES"] + "\u00A0точек";
-        string detail = res + ", " + Core.S["BITRATE"].TrimEnd('M') + "\u00A0Мбит/с, " +
-                        (Core.SlowDecode() ? "60" : Core.S["FPS"]) +
-                        "\u00A0кадров, " + (Core.S["CODEC"] == "h265" ? "H.265" : "H.264");
-        // Честно говорим, почему кадров меньше выбранного: иначе «120» в ручке
-        // и «60» в строке выглядят как ошибка.
-        if (Core.SlowDecode()) detail += ". H.265 в родном разрешении идёт не быстрее 60\u00A0кадров: больше компьютер не успевает распаковать";
-        if (pn == "ECO") presetNote.Text = "Для слабого компьютера или если картинка дёргается. Сейчас: " + detail;
-        else if (pn == "BAL") presetNote.Text = "Чёткая картинка и плавность без лишней нагрузки. Сейчас: " + detail;
-        else if (pn == "MAX") presetNote.Text = "Самая чистая и плавная картинка, для кабеля и хорошего Wi-Fi. Сейчас: " + detail;
-        else presetNote.Text = "Выставлено вручную: " + detail;
-
+        preset.Set(manualOpen && fineOpen ? "OWN" : pn);
+        SyncFields();
+        PhoneFrame stream = host ?? (Embedded ? PhoneFrame.Last : null);
+        bool wifi = stream != null ? stream.ByWifi : Core.S["CONN"] == "WIFI";
+        bool limited = Core.LimitWifi(wifi);
+        string res = !videoFields["RES"].Input.IsEnabled ? "камера до 1920 пкс" :
+            Core.S["RES"] == "NATIVE" ? "родное разрешение" : "до " + Core.S["RES"] + " пкс";
+        string rate = limited ? "16" : Core.S["BITRATE"].TrimEnd('M');
+        string detail = res + " · " + rate + " Мбит/с · " + (Core.SlowDecode() ? "60" : Core.S["FPS"]) +
+                        " кадров/с · " + (Core.S["CODEC"] == "h265" ? "H.265" : "H.264");
+        presetNote.Text = (wifi ? "По Wi-Fi: " : "По USB: ") + detail;
+        if (limited || Core.SlowDecode())
+            presetNote.Text += "\n" + (limited ? "По Wi-Fi действует ограничение 16 Мбит/с. " : "") +
+                (Core.SlowDecode() ? "Для H.265 включён предел 60 кадров/с. " : "") + "Чтобы изменить предел, выбери значение в нужном ряду.";
         fine.Visibility = fineOpen ? Visibility.Visible : Visibility.Collapsed;
         fineBtn.SetText(fineOpen ? "Скрыть тонкую настройку" : "Тонкая настройка");
 
@@ -5051,7 +5989,7 @@ class SettingsWindow : Window
     void RefreshRun()
     {
         shownMirror = Core.LastMirror;
-        runBox.Visibility = host == null && shownMirror != null && shownMirror.Running
+        runBox.Visibility = host == null && !(Embedded && PhoneFrame.Last != null) && shownMirror != null && shownMirror.Running
             ? Visibility.Visible : Visibility.Collapsed;
     }
 
@@ -5093,7 +6031,7 @@ class SettingsWindow : Window
         string snapshot = PhoneCast.Pokaz.Snapshot();
         if (PhoneCast.Pokaz.Busy || RequestedPhone() != null)
         {
-            MessageBox.Show(Me, "Сначала закрой окно показа или привязки телефона.", "Забыть телефон");
+            PcDialog.Info(Me, "Сначала закрой окно показа или привязки телефона.", "Забыть телефон");
             return;
         }
         string id = PhoneCast.Pokaz.SavedId();
@@ -5128,11 +6066,10 @@ class SettingsWindow : Window
         string msg = "Удалить с этого ПК адрес и привязку для показа по Wi-Fi?";
         if (id.Length > 0) msg += "\nВ следующий раз для «" + name + "» понадобится нажать «Принять».";
         msg += "\n\nВход на компьютер и разрешения Android сохранятся. Снова подключиться можно по USB или по коду.";
-        if (MessageBox.Show(Me, msg, "Забыть телефон", MessageBoxButton.YesNo,
-                            MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+        if (!PcDialog.Ask(Me, msg, "Забыть телефон", "Забыть телефон", true)) return;
         if (!PhoneCast.Pokaz.Forget(snapshot, id))
         {
-            MessageBox.Show(Me, "Состояние подключения изменилось. Проверь телефон и повтори.", "Забыть телефон");
+            PcDialog.Info(Me, "Состояние подключения изменилось. Проверь телефон и повтори.", "Забыть телефон");
             return;
         }
         Core.S["CONN"] = "USB";
@@ -5170,7 +6107,7 @@ class SettingsWindow : Window
         Title = savedTitle;
         if (host != null) host.Say("", 0);
         Me.Cursor = null;
-        if (sel.Length == 0) { MessageBox.Show(Me, "Нажми «Связать телефон» или подключи его по USB.", "Телефон не найден"); return; }
+        if (sel.Length == 0) { PcDialog.Info(Me, "Нажми «Связать телефон» или подключи его по USB.", "Телефон не найден"); return; }
         PickerWindow pw = new PickerWindow(outp, Core.S["APP"]);
         pw.Owner = Me;
         if (pw.ShowDialog() == true)
@@ -5190,7 +6127,7 @@ class SettingsWindow : Window
         bool cable = requested == null && Core.CableReady();
         // Без кабеля — тот же путь, что у запуска, вместе с поиском по сети.
         string sel = requested != null ? "-s " + requested : cable ? "-d" : Core.PickChannel(false);
-        if (sel.Length == 0) { Cursor = null; MessageBox.Show(Me, "Нажми «Связать телефон» или подключи его по USB.", "Телефон не найден"); return; }
+        if (sel.Length == 0) { Cursor = null; PcDialog.Info(Me, "Нажми «Связать телефон» или подключи его по USB.", "Телефон не найден"); return; }
         string devicesRaw = Core.AdbOut("devices");
         string port = Core.AdbOut(sel + " shell getprop service.adb.tcp.port").Trim();
         string ipRaw = Core.AdbOut(sel + " shell ip -o -4 addr show wlan0");
@@ -5225,11 +6162,11 @@ class SettingsWindow : Window
         f.WindowStartupLocation = WindowStartupLocation.CenterOwner;
 
         StackPanel sp = new StackPanel();
-        sp.Margin = new Thickness(20, 18, 20, 18);
+        sp.Children.Add(PcDialog.Heading(PcMenu.Icon.Network, "Проверка связи"));
         sp.Children.Add(DiagCard("Что подключено",
             devs.Count > 0 ? string.Join("\n", devs.ToArray()) : "Телефон не найден"));
-        sp.Children.Add(DiagCard("Какой канал возьмёт запуск",
-            cable ? "Кабель" : (Core.WifiAddr().Length > 0 ? "Wi-Fi, кабеля нет" : "Нечего взять — телефон недоступен")));
+        sp.Children.Add(DiagCard("Подключение при запуске",
+            cable ? "Кабель" : (Core.WifiAddr().Length > 0 ? "Wi-Fi, кабеля нет" : "Телефон недоступен")));
         sp.Children.Add(DiagCard("Сетевой режим на телефоне",
             "Порт 5555:  " + (port == "5555" ? "включён" : "выключен, включится сам, когда воткнёшь кабель") +
             "\nОтладка по Wi-Fi:  " + (dbg == "1" ? "включена" : "выключена") +
@@ -5240,10 +6177,10 @@ class SettingsWindow : Window
         sp.Children.Add(DiagCard("Телефон",
             model.Length > 0 ? model + ",   Android " + android : "не отвечает"));
 
-        ScrollViewer sv = new ScrollViewer();
-        sv.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
-        sv.Content = sp;
-        f.Content = sv;
+        var dismiss = new Button { IsCancel = true };
+        PcDialog.StyleButton(dismiss, "Закрыть", false);
+        PcDialog.Frame(f, sp, dismiss);
+        f.SizeToContent = SizeToContent.Manual;
         f.ShowDialog();
     }
 
@@ -5276,16 +6213,21 @@ class PickerWindow : Window
     TextBox filter;
     TextBlock ph;
     CheckBox sys;
+    Btn ok;
+    readonly StackPanel empty = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+    readonly TextBlock emptyTitle = UI.Tx("", T.Large, T.Text, true);
+    readonly TextBlock emptyHint = PcMenu.Description("");
     TextBlock status;
     int sel = -1;
     string current;
     public string ChosenPkg = "", ChosenName = "";
-
     public PickerWindow(string listOutput, string cur)
     {
         current = cur;
         UI.Setup(this, "Приложение для отдельного окна", 720, 640);
-        MinWidth = 560; MinHeight = 440;
+        MaxWidth = SystemParameters.WorkArea.Width;
+        MaxHeight = SystemParameters.WorkArea.Height;
+        MinWidth = Math.Min(560, MaxWidth); MinHeight = Math.Min(360, MaxHeight);
 
         foreach (string line in listOutput.Split('\n'))
         {
@@ -5309,7 +6251,10 @@ class PickerWindow : Window
         Grid top = new Grid();
         top.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        Grid.SetRow(top, 0); root.Children.Add(top);
+        var header = new StackPanel();
+        header.Children.Add(PcDialog.Heading(PcMenu.Icon.Phone, "Приложение для отдельного окна"));
+        header.Children.Add(top);
+        root.Children.Add(header);
 
         Border fb = new Border();
         fb.Background = T.Card; fb.BorderBrush = T.Line; fb.BorderThickness = new Thickness(1);
@@ -5319,16 +6264,20 @@ class PickerWindow : Window
         filter.BorderThickness = new Thickness(0);
         filter.Background = Brushes.Transparent;
         filter.FontSize = T.Body; filter.Foreground = T.Text;
-        ph = UI.Tx("Поиск по названию или идентификатору", T.Body, T.SubText, false);
+        ph = UI.Tx("Поиск по названию или пакету", T.Body, T.SubText, false);
         ph.IsHitTestVisible = false;
+        fb.BorderBrush = T.Outline;
+        fb.Height = 40;
+        ph.VerticalAlignment = filter.VerticalContentAlignment = VerticalAlignment.Center;
+        filter.GotKeyboardFocus += delegate { fb.BorderBrush = T.Link; };
+        filter.LostKeyboardFocus += delegate { fb.BorderBrush = T.Outline; };
+        System.Windows.Automation.AutomationProperties.SetName(filter, ph.Text);
         fg.Children.Add(ph);
         fg.Children.Add(filter);
         fb.Child = fg;
         Grid.SetColumn(fb, 0); top.Children.Add(fb);
-
         sys = new CheckBox();
-        sys.Content = "Показывать системные";
-        sys.Foreground = T.SubText;
+        PcDialog.Switch(sys, "Показывать системные приложения", UI.Tx("Системные", T.Body, T.Text, false));
         sys.VerticalAlignment = VerticalAlignment.Center;
         sys.Margin = new Thickness(16, 0, 0, 0);
         Grid.SetColumn(sys, 1); top.Children.Add(sys);
@@ -5343,7 +6292,17 @@ class PickerWindow : Window
         scroll.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
         scroll.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
         scroll.Content = listPanel;
-        lb.Child = scroll;
+        var results = new Grid();
+        empty.IsHitTestVisible = false;
+        empty.Margin = new Thickness(12);
+        empty.Children.Add(PcMenu.Mark(PcMenu.Icon.Search, T.Link, 28));
+        emptyTitle.Margin = new Thickness(0, 9, 0, 2);
+        emptyTitle.TextAlignment = emptyHint.TextAlignment = TextAlignment.Center;
+        empty.Children.Add(emptyTitle);
+        empty.Children.Add(emptyHint);
+        results.Children.Add(scroll);
+        results.Children.Add(empty);
+        lb.Child = results;
         Grid.SetRow(lb, 1); root.Children.Add(lb);
 
         Grid bottom = new Grid();
@@ -5359,12 +6318,14 @@ class PickerWindow : Window
         StackPanel bs = new StackPanel();
         bs.Orientation = Orientation.Horizontal;
         Grid.SetColumn(bs, 1); bottom.Children.Add(bs);
-        Btn ok = new Btn("Выбрать", true);
+        ok = new Btn("Выбрать", true);
+        ok.UseKeys();
         ok.Clicked += delegate { Choose(); };
         Btn none = new Btn("Ничего не открывать", false);
-        none.Margin = new Thickness(10, 0, 0, 0);
+        none.UseKeys();
+        ok.Margin = new Thickness(10, 0, 0, 0);
         none.Clicked += delegate { ChosenPkg = ""; ChosenName = ""; DialogResult = true; };
-        bs.Children.Add(ok); bs.Children.Add(none);
+        bs.Children.Add(none); bs.Children.Add(ok);
 
         Content = root;
 
@@ -5425,6 +6386,12 @@ class PickerWindow : Window
             boxes.Add(b);
             if (a.Pkg == current) want = i;
         }
+        empty.Visibility = vis.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        emptyTitle.Text = all.Count == 0 ? "Нет списка приложений" : "Ничего не найдено";
+        emptyHint.Text = all.Count == 0 ? "Проверь подключение телефона и открой список ещё раз."
+            : sys.IsChecked == true ? "Попробуй другое название или имя пакета." : "Измени запрос или включи показ системных приложений.";
+        ok.SetEnabled(vis.Count > 0);
+        ok.IsEnabled = vis.Count > 0;
         status.Text = "Показано: " + vis.Count + " из " + all.Count;
         sel = -1;
         Select(want >= 0 ? want : 0, true);
@@ -5454,7 +6421,7 @@ class PickerWindow : Window
 // Раньше главной кнопкой здесь стояло «Выключить показ» — то есть самым
 // заметным было действие, которое всё ломает, — а адрес копировался нажатием
 // на текст, о чём можно было только догадаться.
-class CastWindow : Window
+class CastWindow : MenuWindow
 {
     TextBlock homeTx, homeSt, wifiTx, wifiSt, usbTx, usbSt, pinTx, pinNote, zipTx, state, sub, vpsTx, vpsSt, vpsPending;
     UIElement homeRow, zipLine, vpsRow, vpsQrBox;
@@ -5473,8 +6440,7 @@ class CastWindow : Window
     {
         if (!PhoneCast.Srv.Run)
         {
-            MessageBox.Show(owner, "Сначала открой доступ.", "Отправить адрес на телефон",
-                MessageBoxButton.OK, MessageBoxImage.Information);
+            PcDialog.Info(owner, "Сначала открой доступ.", "Отправить адрес на телефон");
             return false;
         }
         // Команду телефону можно отдать и по Wi-Fi, если он туда настроен —
@@ -5482,10 +6448,10 @@ class CastWindow : Window
         string ch = Core.PickChannel(false);
         if (ch.Length == 0)
         {
-            MessageBox.Show(owner, "Телефон не виден ни по кабелю, ни по Wi-Fi.\n\n" +
+            PcDialog.Info(owner, "Телефон не виден ни по кабелю, ни по Wi-Fi.\n\n" +
                 "Воткни его и разреши отладку по USB, если телефон спросит.\n\n" +
                 "Или просто открой адрес на телефоне сам — он написан в окне.",
-                "Телефон не виден", MessageBoxButton.OK, MessageBoxImage.Warning);
+                "Телефон не виден", true);
             return false;
         }
 
@@ -5507,8 +6473,7 @@ class CastWindow : Window
         }
         catch
         {
-            MessageBox.Show(owner, "Не получилось открыть.", "Отправить адрес на телефон",
-                MessageBoxButton.OK, MessageBoxImage.Warning);
+            PcDialog.Info(owner, "Не получилось открыть.", "Отправить адрес на телефон", true);
             return false;
         }
     }
@@ -5523,7 +6488,7 @@ class CastWindow : Window
 
     static TextBlock Note()
     {
-        TextBlock t = UI.Tx("", T.Cap, T.SubText, false);
+        TextBlock t = UI.Tx("", T.Note, T.SubText, false);
         t.TextWrapping = TextWrapping.Wrap;
         t.Margin = new Thickness(0, 3, 0, 0);
         return t;
@@ -5547,9 +6512,9 @@ class CastWindow : Window
         g.Margin = new Thickness(0, 4, 0, 0);
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        TextBlock n = UI.Tx(num, T.Cap, T.SubText, false);
+        TextBlock n = UI.Tx(num, T.Note, T.SubText, false);
         Grid.SetColumn(n, 0); g.Children.Add(n);
-        TextBlock t = UI.Tx(text, T.Cap, T.SubText, false);
+        TextBlock t = UI.Tx(text, T.Note, T.SubText, false);
         t.TextWrapping = TextWrapping.Wrap;
         t.TextTrimming = TextTrimming.None;
         t.MaxWidth = 480;
@@ -5558,20 +6523,19 @@ class CastWindow : Window
         return g;
     }
 
-    public CastWindow()
+    readonly StreamStats stats = new StreamStats();
+    public CastWindow() : this(null) { }
+    internal CastWindow(MainWindow parent) : base(parent)
     {
         PhoneCast.Srv.MakePin(Core.TxtDir);
         UI.Setup(this, "Все способы подключения", 700, 700);
         SizeToContent = SizeToContent.Height;
         ResizeMode = ResizeMode.CanMinimize;
 
-        StackPanel sp = new StackPanel();
-        sp.Margin = new Thickness(26, 22, 26, 22);
-
-        sp.Children.Add(UI.Tx("Все способы подключения", T.Subtitle, T.Text, true));
+        StackPanel sp = MakePage("Все способы подключения", new Thickness(26, 22, 26, 22));
         // Текст — в Refresh: он зависит от того, есть ли постоянный адрес.
         // Без него ссылаться на «постоянный» нельзя — такой строки в окне нет.
-        sub = UI.Tx("", T.Cap, T.SubText, false);
+        sub = UI.Tx("", T.Note, T.SubText, false);
         sub.TextWrapping = TextWrapping.Wrap;
         sub.Margin = new Thickness(0, 6, 0, 14);
         sp.Children.Add(sub);
@@ -5647,10 +6611,11 @@ class CastWindow : Window
 
         sp.Children.Add(MainWindow.Card(list));
 
-        state = UI.Tx("", T.Cap, T.SubText, false);
+        state = UI.Tx("", T.Note, T.SubText, false);
         state.TextWrapping = TextWrapping.Wrap;
         state.Margin = new Thickness(0, 14, 0, 0);   // по краю карточки над ней
         sp.Children.Add(state);
+        sp.Children.Add(stats);
 
         // Совет — шагами: что нажать, а не как устроено. Прежний абзац («Windows
         // должна пропустить программу внутрь сети», «VPN не должен заворачивать
@@ -5658,7 +6623,7 @@ class CastWindow : Window
         StackPanel note = new StackPanel();
         note.Margin = new Thickness(0, 12, 0, 0);
         note.Children.Add(UI.Tx("Не открывается по домашней сети?", T.Cap, T.Text, true));
-        note.Children.Add(Step("1.", "В главном окне нажми «Телефон не видит ПК?» рядом с QR. Проверь, что сеть домашняя и разрешены поиск и вход."));
+        note.Children.Add(Step("1.", PhoneCast.PrivateLan.HelpPath + " Проверь доступ в домашней сети."));
         // «не мешает» неразрывно: одно «мешает.» уходило во вторую строку.
         note.Children.Add(Step("2.", "Если на телефоне включён VPN — выключи его или разреши в нём доступ " +
                                      "к локальной сети. По кабелю VPN не\u00A0мешает."));
@@ -5672,19 +6637,20 @@ class CastWindow : Window
         bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         vpsBtn = new Btn("Свой сервер · VPS", false);
         vpsBtn.HorizontalAlignment = HorizontalAlignment.Left;
-        vpsBtn.Clicked += delegate { MasterWindow.Open(this); Refresh(); };
+        vpsBtn.Clicked += delegate { MasterWindow.Open(DialogOwner); Refresh(); };
         var paths = new StackPanel { Orientation = Orientation.Horizontal };
         paths.Children.Add(vpsBtn);
         Btn white = new Btn("Белый IP · по шагам", false) { Margin = new Thickness(10, 0, 0, 0) };
-        white.Clicked += delegate { WhiteIpWindow.Open(this); Refresh(); };
+        white.Clicked += delegate { WhiteIpWindow.Open(DialogOwner); Refresh(); };
         paths.Children.Add(white);
         bar.Children.Add(paths);
         Btn done = new Btn("Готово", true);
         done.Clicked += delegate { Close(); };
-        Grid.SetColumn(done, 1); bar.Children.Add(done);
+        if (!Embedded) { Grid.SetColumn(done, 1); bar.Children.Add(done); }
         sp.Children.Add(bar);
 
-        Content = sp;
+        MaxHeight = Math.Max(200, SystemParameters.WorkArea.Height - 32);
+        if (!Embedded) Content = new ScrollViewer { Content = sp, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
 
         tmr = new DispatcherTimer();
         tmr.Interval = TimeSpan.FromMilliseconds(700);
@@ -5795,29 +6761,15 @@ class CastWindow : Window
             (bestDead ? "адрес этого компьютера" : best.TrimEnd('/')) + "/setup — скачается папка целиком";
 
         state.Foreground = T.SubText;
-        if (!on) { state.Text = "Доступ закрыт — адреса не ответят. Открой его в главном окне."; return; }
-        int c = PhoneCast.Grab.Clients + PhoneCast.Enc.Clients;
-        if (c <= 0) { state.Text = "Доступ открыт, ждёт подключения."; return; }
-        if (PhoneCast.Enc.Clients > 0)
-            state.Text = "Подключено: " + c + "  ·  быстрое видео " + PhoneCast.Enc.CodecName + ", жмёт " + PhoneCast.Enc.EncNow + "  ·  " +
-                PhoneCast.Grab.SentFps + "\u00A0кадров/с  ·  задержка " + PhoneCast.Grab.SendMs +
-                "\u00A0мс, из них дорога " + PhoneCast.Grab.NetMs + "\u00A0мс";
-        else
-            state.Text = "Подключено: " + c + "  ·  " + MainWindow.Mode() + "  ·  " +
-                PhoneCast.Grab.RealFps + "\u00A0кадров/с  ·  кадр " + PhoneCast.Grab.LastKb + "\u00A0КБ";
+        int count = on ? PhoneCast.Grab.Clients + PhoneCast.Enc.Clients : 0;
+        stats.Update(count);
+        state.Visibility = count > 0 ? Visibility.Collapsed : Visibility.Visible;
+        state.Text = on ? "Доступ открыт, ждёт подключения." : "Доступ закрыт. Открой его в главном окне.";
     }
 }
 
-// Звук и микрофон для подключённых телефона и ноутбука. Отдельным окном, а не
-// разделом в «Настройках экрана телефона»: то окно про обратное направление
-// (телефон сюда), и звук оттуда — это звук телефона в колонках компьютера.
-// Два «Звука» в одном окне читались бы как один и тот же. Называлось окно
-// «Настройки трансляции», но половина его — микрофон, который идёт в другую
-// сторону, а слова «трансляция» больше нигде нет; теперь название — то, что
-// внутри, как раздел «Звук» в Windows 11.
-// Всё сохраняется и применяется сразу, как в SettingsWindow: переключил —
-// у слушающего звук пропал или сменилось качество, без «Сохранить».
-class CastSettingsWindow : Window
+// Управление звуком при подключении к ПК, отдельно от показа экрана телефона.
+class CastSettingsWindow : MenuWindow
 {
     Toggle sndSw;
     Seg vddSeg;
@@ -5826,17 +6778,15 @@ class CastSettingsWindow : Window
     UIElement qRow;
     Seg micBoth;
 
-    public CastSettingsWindow()
+    public CastSettingsWindow(Border install = null, MainWindow parent = null) : base(parent)
     {
-        UI.Setup(this, "Звук и микрофон", 560, 420);
+        UI.Setup(this, "Звук и микрофон", 640, 420);
         SizeToContent = SizeToContent.Height;
+        MaxHeight = Math.Max(200, SystemParameters.WorkArea.Height - 32);
         ResizeMode = ResizeMode.CanMinimize;
 
-        StackPanel sp = new StackPanel();
-        sp.Margin = new Thickness(26, 22, 26, 20);
-        sp.Children.Add(UI.Tx("Звук и микрофон", T.Subtitle, T.Text, true));
-        TextBlock sub = UI.Tx("Звук компьютера — на подключённые телефон и ноутбук. " +
-                              "Их микрофон — программам этого компьютера.", T.Cap, T.SubText, false);
+        StackPanel sp = MakePage("Звук и микрофон", new Thickness(26, 22, 26, 20));
+        TextBlock sub = UI.Tx("Звук с этого ПК и микрофон подключённого устройства.", T.Body, T.SubText, false);
         sub.TextWrapping = TextWrapping.Wrap;
         sub.Margin = new Thickness(0, 5, 0, 14);
         sp.Children.Add(sub);
@@ -5851,12 +6801,13 @@ class CastSettingsWindow : Window
         gr.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         StackPanel gl = new StackPanel();
         gl.VerticalAlignment = VerticalAlignment.Center;
-        gl.Children.Add(UI.Tx("Передавать звук компьютера", T.Body, T.Text, false));
+        gl.Children.Add(UI.Tx("Передавать звук компьютера", T.Body, T.Text, true));
         TextBlock gh = SettingsWindow.Hint("Всё, что звучит на компьютере, слышно на подключённом телефоне или ноутбуке");
         gh.Margin = new Thickness(0, 2, 16, 0);
         gl.Children.Add(gh);
         Grid.SetColumn(gl, 0); gr.Children.Add(gl);
         sndSw = new Toggle();
+        sndSw.UseKeys("Передавать звук компьютера");
         sndSw.VerticalAlignment = VerticalAlignment.Center;
         sndSw.Changed += delegate { Core.S["SND"] = sndSw.On ? "ON" : "OFF"; Changed(); };
         Grid.SetColumn(sndSw, 1); gr.Children.Add(sndSw);
@@ -5864,7 +6815,7 @@ class CastSettingsWindow : Window
 
         StackPanel qr = new StackPanel();
         qr.Margin = new Thickness(0, 14, 0, 0);
-        qr.Children.Add(UI.Tx("Качество звука", T.Body, T.Text, false));
+        qr.Children.Add(UI.Tx("Качество звука", T.Body, T.Text, true));
         qr.Children.Add(SettingsWindow.Hint("Задержка всегда малая, «Максимум» — для музыки"));
         sndQ = new Seg(new string[] { "ECO", "NORM", "MAX" },
                        new string[] { "Экономно", "Обычно", "Максимум" });
@@ -5880,25 +6831,26 @@ class CastSettingsWindow : Window
         // Подпись — условие, на которое отвечают варианты, как в настройках
         // Windows 11; пояснён каждый вариант, а не один из двух.
         StackPanel mc = new StackPanel();
-        mc.Children.Add(UI.Tx("Если микрофон включён на двух устройствах сразу", T.Body, T.Text, false));
-        mc.Children.Add(SettingsWindow.Hint("Голос с телефона и ноутбука программы этого компьютера слышат как обычный " +
-                                            "микрофон. «Только последнее» — слышно устройство, где микрофон включили " +
-                                            "позже: так нет эха, если оба рядом. «Оба сразу» — голоса смешиваются."));
+        mc.Children.Add(UI.Tx("Если микрофон включён на двух устройствах сразу", T.Body, T.Text, true));
+        mc.Children.Add(SettingsWindow.Hint("Чтобы избежать эха, оставь только последнее устройство. Можно смешать звук с обоих."));
         micBoth = new Seg(new string[] { "OFF", "ON" },
                           new string[] { "Только последнее", "Оба сразу" });
         micBoth.Margin = new Thickness(0, 8, 0, 0);
         micBoth.Picked += delegate(string v) { Core.S["MICBOTH"] = v; Changed(); };
         mc.Children.Add(micBoth);
         sp.Children.Add(SettingsWindow.Group("Микрофон", mc));
+        if (install != null)
+        {
+            install.Margin = new Thickness(0, 0, 0, 14);
+            sp.Children.Add(install);
+        }
 
         // Экран под телефон — виртуальный монитор (Vdd). Вкусовая развилка, поэтому
         // переключателем: обычный — как было; отдельный — на время просмотра Windows
         // получает второй монитор в форме экрана телефона, и он становится главным.
         StackPanel vc = new StackPanel();
-        vc.Children.Add(UI.Tx("Что показывать на телефоне", T.Body, T.Text, false));
-        vc.Children.Add(SettingsWindow.Hint("«Отдельный экран» — пока смотришь, у компьютера появляется монитор в форме экрана " +
-                                            "телефона, до 120 Гц, и он становится главным: игры открываются сразу под телефон, " +
-                                            "без полос. Обычный монитор остаётся включённым рядом. Ушёл — монитор пропадает сам."));
+        vc.Children.Add(UI.Tx("Что показывать на телефоне", T.Body, T.Text, true));
+        vc.Children.Add(SettingsWindow.Hint("Отдельный экран подстроится под телефон и станет основным до конца трансляции. Обычный монитор останется включён."));
         vddSeg = new Seg(new string[] { "OFF", "ON" },
                          new string[] { "Этот монитор", "Отдельный экран" });
         vddSeg.Margin = new Thickness(0, 8, 0, 0);
@@ -5919,10 +6871,11 @@ class CastSettingsWindow : Window
         Btn done = new Btn("Готово", true);
         done.HorizontalAlignment = HorizontalAlignment.Right;
         done.Margin = new Thickness(0, 4, 0, 0);
+        done.UseKeys();
         done.Clicked += delegate { Close(); };
-        sp.Children.Add(done);
+        if (!Embedded) sp.Children.Add(done);
 
-        Content = sp;
+        if (!Embedded) Content = new ScrollViewer { Content = sp, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
         Refresh();
         KeyDown += delegate(object s, KeyEventArgs e) { if (e.Key == Key.Escape) Close(); };
     }
@@ -5964,7 +6917,7 @@ class CastSettingsWindow : Window
 // подключения; потом — список устройств с «Выгнать» и «Подключить заново» на
 // случай потерянного телефона: новый QR можно получить только здесь, за самим
 // компьютером.
-class GateWindow : Window
+class GateWindow : MenuWindow
 {
     StackPanel setup, devBox, devList, onBox, applyRow;
     Image qrImg;
@@ -5978,18 +6931,16 @@ class GateWindow : Window
     bool redoing;
     readonly Action changed;
 
-    public GateWindow()
+    public GateWindow() : this(null) { }
+    internal GateWindow(MainWindow parent) : base(parent)
     {
         UI.Setup(this, "Вход и устройства", 620, 600);
         SizeToContent = SizeToContent.Height;
         ResizeMode = ResizeMode.CanMinimize;
 
-        StackPanel sp = new StackPanel();
-        sp.Margin = new Thickness(26, 22, 26, 20);
-        sp.Children.Add(UI.Tx("Вход и устройства", T.Subtitle, T.Text, true));
-        TextBlock sub = UI.Tx("Как пускать из интернета: кодом из приложения-аутентификатора на телефоне (меняется каждые 30 секунд, " +
-                              "подсмотренный бесполезен), логином и паролем или и тем, и другим.",
-                              T.Cap, T.SubText, false);
+        StackPanel sp = MakePage("Вход и устройства", new Thickness(26, 22, 26, 20));
+        TextBlock sub = UI.Tx("Для входа через интернет выбери код из аутентификатора, логин и пароль или оба способа.",
+                              T.Note, T.SubText, false);
         sub.TextWrapping = TextWrapping.Wrap;
         sub.Margin = new Thickness(0, 5, 0, 14);
         sp.Children.Add(sub);
@@ -6027,14 +6978,14 @@ class GateWindow : Window
         pl.VerticalAlignment = VerticalAlignment.Center;
         passState = UI.Tx("", T.Body, T.Text, true);
         pl.Children.Add(passState);
-        passSub = UI.Tx("", T.Cap, T.SubText, false);
+        passSub = UI.Tx("", T.Note, T.SubText, false);
         passSub.TextWrapping = TextWrapping.Wrap;
         passSub.Margin = new Thickness(0, 3, 16, 0);
         pl.Children.Add(passSub);
         Grid.SetColumn(pl, 0); pg.Children.Add(pl);
         passBtn = new Btn("Задать логин и пароль", false);
         passBtn.VerticalAlignment = VerticalAlignment.Center;
-        passBtn.Clicked += delegate { new PassWindow(this).ShowDialog(); Refresh(); };
+        passBtn.Clicked += delegate { new PassWindow(DialogOwner).ShowDialog(); Refresh(); };
         Grid.SetColumn(passBtn, 1); pg.Children.Add(passBtn);
         lb.Children.Add(pg);
         sp.Children.Add(SettingsWindow.Group("Способ входа", lb));
@@ -6047,7 +6998,7 @@ class GateWindow : Window
         StackPanel ol = new StackPanel();
         state = UI.Tx("Аутентификатор подключён", T.Body, T.Text, true);
         ol.Children.Add(state);
-        stateSub = UI.Tx("Из интернета — код с телефона, у вошедшего устройства раз в 30 дней", T.Cap, T.SubText, false);
+        stateSub = UI.Tx("Из интернета — код с телефона, у вошедшего устройства раз в 30 дней", T.Note, T.SubText, false);
         stateSub.TextWrapping = TextWrapping.Wrap;
         stateSub.Margin = new Thickness(0, 3, 16, 0);
         ol.Children.Add(stateSub);
@@ -6085,7 +7036,7 @@ class GateWindow : Window
         kp.Margin = new Thickness(18, 4, 0, 0);
         kp.VerticalAlignment = VerticalAlignment.Center;
         TextBlock kh = UI.Tx("Камера не берёт — введи ключ вручную: «+» → «Ввести ключ настройки», тип «по времени».",
-                             T.Cap, T.SubText, false);
+                             T.Note, T.SubText, false);
         kh.TextWrapping = TextWrapping.Wrap;
         kp.Children.Add(kh);
         keyTx = UI.Tx("", T.Body, T.Text, true);
@@ -6147,7 +7098,7 @@ class GateWindow : Window
         err.Margin = new Thickness(0, 6, 0, 0);
         err.Visibility = Visibility.Collapsed;
         setup.Children.Add(err);
-        TextBlock warn = UI.Tx("", T.Cap, T.SubText, false);
+        TextBlock warn = UI.Tx("", T.Note, T.SubText, false);
         warn.TextWrapping = TextWrapping.Wrap;
         warn.Margin = new Thickness(0, 12, 0, 0);
         warn.Text = PhoneCast.Gate.On
@@ -6175,7 +7126,7 @@ class GateWindow : Window
         rg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         rg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         // Подписи — по способу входа (RefreshReset): он меняется, пока окно открыто.
-        resetHint = UI.Tx("", T.Cap, T.SubText, false);
+        resetHint = UI.Tx("", T.Note, T.SubText, false);
         resetHint.TextWrapping = TextWrapping.Wrap;
         resetHint.Margin = new Thickness(0, 0, 16, 0);
         resetHint.VerticalAlignment = VerticalAlignment.Center;
@@ -6192,13 +7143,10 @@ class GateWindow : Window
         done.HorizontalAlignment = HorizontalAlignment.Right;
         done.Margin = new Thickness(0, 4, 0, 0);
         done.Clicked += delegate { Close(); };
-        sp.Children.Add(done);
+        if (!Embedded) sp.Children.Add(done);
 
-        ScrollViewer sv = new ScrollViewer();
-        sv.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
-        sv.MaxHeight = SystemParameters.WorkArea.Height * 0.9;
-        sv.Content = sp;
-        Content = sv;
+        if (!Embedded) Content = new ScrollViewer { Content = sp, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            MaxHeight = SystemParameters.WorkArea.Height * 0.9 };
 
         if (!PhoneCast.Gate.On) Begin();
         changed = delegate { Dispatcher.BeginInvoke(new Action(Refresh)); };
@@ -6218,7 +7166,7 @@ class GateWindow : Window
         h.Margin = new Thickness(0, top, 0, 0);
         sp.Children.Add(h);
         if (hint.Length == 0) return;
-        TextBlock s = UI.Tx(hint, T.Cap, T.SubText, false);
+        TextBlock s = UI.Tx(hint, T.Note, T.SubText, false);
         s.TextWrapping = TextWrapping.Wrap;
         s.Margin = new Thickness(0, 3, 0, 0);
         sp.Children.Add(s);
@@ -6289,19 +7237,19 @@ class GateWindow : Window
         // виден только в главном окне на ПК — войти обратно получится лишь у компьютера.
         if (m == PhoneCast.Gate.LCode && !PhoneCast.Gate.On && !PhoneCast.Bot.Paired && PhoneCast.Inp.DrivenRemotely)
         {
-            MessageBox.Show(this,
+            PcDialog.Info(DialogOwner,
                 "Сейчас этим компьютером управляют удалённо, а бот не настроен.\n\n" +
                 "После смены способа связь оборвётся, а постоянный код виден только в окне на самом компьютере — " +
                 "войти обратно получится лишь у компьютера. Сделай это, когда будешь за компьютером.",
-                "Способ входа", MessageBoxButton.OK, MessageBoxImage.Warning);
+                "Способ входа", true);
             return;
         }
         string q = "Сменить способ входа на «" + PhoneCast.Gate.LoginSay(m) + "» и выгнать всех?\n\n" +
                    "Все вошедшие устройства выйдут и войдут заново: " + AgainText(m) + ". " +
                    "Если ты сейчас смотришь этот экран с телефона, он тоже отключится.";
-        if (MessageBox.Show(this, q, "Способ входа", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
+        if (!PcDialog.Ask(DialogOwner, q, "Способ входа", "Сменить способ входа", true)) return;
         string e = PhoneCast.Srv.SetLogin(m);
-        if (e.Length > 0) MessageBox.Show(this, e, "Способ входа", MessageBoxButton.OK, MessageBoxImage.Warning);
+        if (e.Length > 0) PcDialog.Info(DialogOwner, e, "Способ входа", true);
                 else
         {
             pendingLogin = -1;
@@ -6346,12 +7294,12 @@ class GateWindow : Window
         // компьютера. Если нами сейчас управляют удалённо — не даём нажать.
         if (!PhoneCast.Gate.PerDev && !PhoneCast.Bot.Paired && PhoneCast.Inp.DrivenRemotely)
         {
-            MessageBox.Show(this,
+            PcDialog.Info(DialogOwner,
                 "Сейчас этим компьютером управляют удалённо, а бот не настроен.\n\n" +
                 "Если сменить код, связь оборвётся, а новый код появится только в окне на самом компьютере — " +
                 "войти обратно получится лишь у компьютера. Сделай это, когда будешь за компьютером, " +
                 "или сначала настрой бота: через него есть вход без кода.",
-                "Выгнать всех", MessageBoxButton.OK, MessageBoxImage.Warning);
+                "Выгнать всех", true);
             return;
         }
         string back = PhoneCast.Bot.Paired
@@ -6363,10 +7311,9 @@ class GateWindow : Window
             : "Сменить код доступа и выгнать всех?\n\nСтарый код и все выданные входы перестанут действовать. Телефон, ноутбук " +
               "и браузер попросят новый код — он появится в главном окне. Если ты сейчас смотришь этот экран с телефона, " +
               "он тоже отключится: " + back;
-        if (MessageBox.Show(this, q, "Выгнать всех", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
+        if (!PcDialog.Ask(DialogOwner, q, "Выгнать всех", "Отключить всех", true)) return;
         if (!PhoneCast.Srv.Reset())
-            MessageBox.Show(this, "Не получилось: файл с кодом не записался. Всё осталось как было.", "Выгнать всех",
-                MessageBoxButton.OK, MessageBoxImage.Warning);
+            PcDialog.Info(DialogOwner, "Не получилось: файл с кодом не записался. Всё осталось как было.", "Выгнать всех", true);
         else if (PhoneCast.Gate.Unsaved) UnsavedWarn("Выгнать всех");
         Refresh();
     }
@@ -6374,9 +7321,9 @@ class GateWindow : Window
     // Выгнали, а devices.txt не записался (П-38): говорим честно, а не «готово».
     void UnsavedWarn(string title)
     {
-        MessageBox.Show(this, "Выгнал, но список устройств на диске не сохранился.\n\nПока программа работает, выгнанные не войдут. " +
+        PcDialog.Info(DialogOwner, "Выгнал, но список устройств на диске не сохранился.\n\nПока программа работает, выгнанные не войдут. " +
             "После перезапуска могли бы войти снова — программа сама повторяет запись каждые 30 секунд. Подробности — в журнале.",
-            title, MessageBoxButton.OK, MessageBoxImage.Warning);
+            title, true);
     }
 
     void Confirm()
@@ -6430,25 +7377,30 @@ class GateWindow : Window
         {
             PhoneCast.Gate.Dev d = l[i];
             Grid r = new Grid();
-            r.Margin = new Thickness(0, i == 0 ? 0 : 12, 0, 0);
+            if (i > 0) devList.Children.Add(new Border { Height = 1, Background = T.Line, Margin = new Thickness(0, 12, 0, 12) });
             r.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             r.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             StackPanel t = new StackPanel();
             t.VerticalAlignment = VerticalAlignment.Center;
-            t.Children.Add(UI.Tx(d.Name, T.Body, T.Text, true));
-            string where = d.Home ? "дома" : "из интернета";
+            var device = UI.Tx(d.Name, T.Value, T.Text, true);
+            device.TextWrapping = TextWrapping.Wrap;
+            device.Margin = new Thickness(0, 0, 12, 0);
+            t.Children.Add(device);
+            string where = d.Home ? "Домашняя сеть" : "Через интернет";
             if (!d.Home && d.Code > 0)
             {
                 int lm = PhoneCast.Gate.Login;
                 string what = lm == PhoneCast.Gate.LPass ? "пароль" : lm == PhoneCast.Gate.LBoth ? "пароль и код" : "код";
                 int left = 30 - (int)(DateTime.UtcNow - new DateTime(d.Code, DateTimeKind.Utc)).TotalDays;
-                where += left > 0 ? ", " + what + " спросит через " + left + "\u00A0дн." : ", при следующем входе спросит " + what;
+                where += left > 0 ? " · " + what + " через " + left + "\u00A0дн." : ", при следующем входе спросит " + what;
             }
-            TextBlock s = UI.Tx(where + "  ·  " + PhoneCast.Gate.Ago(d.Seen), T.Cap, T.SubText, false);
+            var s = PcMenu.Description(PhoneCast.Gate.Ago(d.Seen) + "  ·  " + where);
             s.Margin = new Thickness(0, 2, 16, 0);
             t.Children.Add(s);
             Grid.SetColumn(t, 0); r.Children.Add(t);
             Btn k = new Btn("Выгнать", false);
+            k.UseKeys();
+            System.Windows.Automation.AutomationProperties.SetName(k, "Выгнать устройство " + d.Name);
             k.VerticalAlignment = VerticalAlignment.Center;
             string id = d.Id;
             k.Clicked += delegate { if (PhoneCast.Gate.Kick(id) != null && PhoneCast.Gate.Unsaved) UnsavedWarn("Выгнать"); };
@@ -6471,19 +7423,14 @@ class PassWindow : Window
     public PassWindow(Window owner)
     {
         bool had = PhoneCast.Gate.HasPass, kick = PhoneCast.Gate.Login != PhoneCast.Gate.LCode;
-        UI.Setup(this, had ? "Сменить пароль" : "Логин и пароль", 460, 420);
+        UI.Setup(this, had ? "Сменить пароль" : "Логин и пароль", 490, 420);
         if (owner != null) { Owner = owner; WindowStartupLocation = WindowStartupLocation.CenterOwner; }
-        SizeToContent = SizeToContent.Height;
         ResizeMode = ResizeMode.NoResize;
 
         StackPanel sp = new StackPanel();
-        sp.Margin = new Thickness(26, 22, 26, 20);
-        sp.Children.Add(UI.Tx(had ? "Сменить пароль" : "Логин и пароль", T.Subtitle, T.Text, true));
-        TextBlock sub = UI.Tx("Ими входят из интернета, когда способ входа — «Логин и пароль» или «Оба сразу». Сам пароль " +
-                              "программа не хранит, только его проверочный отпечаток, — поэтому показать его потом нельзя.",
-                              T.Cap, T.SubText, false);
-        sub.TextWrapping = TextWrapping.Wrap;
-        sub.Margin = new Thickness(0, 5, 0, 16);
+        sp.Children.Add(PcDialog.Heading(PcMenu.Icon.Lock, Title));
+        var sub = PcMenu.Description("Для входа через интернет по паролю или по коду и паролю. Сохрани пароль у себя. Программа не сможет его показать.");
+        sub.Margin = new Thickness(0, 0, 0, 14);
         sp.Children.Add(sub);
 
         user = new TextBox();
@@ -6504,34 +7451,29 @@ class PassWindow : Window
         sp.Children.Add(err);
         if (kick)
         {
-            TextBlock w = UI.Tx("Вход паролем сейчас действует: после сохранения все вошедшие выйдут — дома войдут сами, " +
-                                "из интернета — новым паролем.", T.Cap, T.SubText, false);
-            w.TextWrapping = TextWrapping.Wrap;
+            var w = PcMenu.Description("Все подключённые устройства выйдут. Дома они войдут автоматически, через интернет потребуется новый пароль.");
+            w.Foreground = T.Text;
             w.Margin = new Thickness(0, 12, 0, 0);
             sp.Children.Add(w);
         }
 
-        StackPanel br = new StackPanel();
-        br.Orientation = Orientation.Horizontal;
-        br.HorizontalAlignment = HorizontalAlignment.Right;
-        br.Margin = new Thickness(0, 18, 0, 0);
-        Btn cancel = new Btn("Отмена", false);
-        cancel.Clicked += delegate { Close(); };
+        var br = new WrapPanel();
+        var cancel = new Button { IsCancel = true };
+        PcDialog.StyleButton(cancel, "Отмена", false);
         br.Children.Add(cancel);
-        Btn save = new Btn(kick ? "Сохранить и выгнать всех" : "Сохранить", true);
-        save.Margin = new Thickness(10, 0, 0, 0);
-        save.Clicked += delegate { Save(); };
+        var save = new Button { Margin = new Thickness(10, 0, 0, 0) };
+        PcDialog.StyleButton(save, kick ? "Сохранить и отключить всех" : "Сохранить", true);
+        save.Click += delegate { Save(); };
         br.Children.Add(save);
-        sp.Children.Add(br);
-        Content = sp;
+        PcDialog.Frame(this, sp, br);
 
         user.TextChanged += delegate { err.Visibility = Visibility.Collapsed; };
         p1.PasswordChanged += delegate { err.Visibility = Visibility.Collapsed; };
         p2.PasswordChanged += delegate { err.Visibility = Visibility.Collapsed; };
         KeyDown += delegate(object s, KeyEventArgs e)
         {
-            if (e.Key == Key.Escape) Close();
-            else if (e.Key == Key.Enter) Save();
+            if (e.Key == Key.Enter && !e.IsRepeat && (user.IsKeyboardFocused || p1.IsKeyboardFocused || p2.IsKeyboardFocused))
+            { e.Handled = true; Save(); }
         };
         Loaded += delegate { if (user.Text.Length > 0) p1.Focus(); else user.Focus(); };
     }
@@ -6541,24 +7483,11 @@ class PassWindow : Window
     {
         StackPanel f = new StackPanel();
         f.Margin = new Thickness(0, top, 0, 0);
-        f.Children.Add(UI.Tx(label, T.Cap, T.SubText, false));
+        f.Children.Add(UI.Tx(label, T.Note, T.Text, true));
         box.FontFamily = T.UI;
         box.FontSize = T.Body;
-        box.Background = Brushes.Transparent;
-        box.Foreground = T.Text;
-        box.BorderThickness = new Thickness(0);
-        box.Padding = new Thickness(10, 0, 10, 0);
-        box.VerticalContentAlignment = VerticalAlignment.Center;
-        Border b = new Border();
-        b.Height = 38;
-        b.CornerRadius = new CornerRadius(8);
-        b.Background = T.Card;
-        b.BorderBrush = T.Line;
-        b.BorderThickness = new Thickness(1);
+        var b = PcDialog.Field(box, label);
         b.Margin = new Thickness(0, 5, 0, 0);
-        b.Child = box;
-        box.GotKeyboardFocus += delegate { b.BorderBrush = T.Accent; };
-        box.LostKeyboardFocus += delegate { b.BorderBrush = T.Line; };
         f.Children.Add(b);
         return f;
     }
@@ -6577,6 +7506,7 @@ class PassWindow : Window
         {
             err.Text = bad;
             err.Visibility = Visibility.Visible;
+            Dispatcher.BeginInvoke(new Action(delegate { if (IsVisible) err.BringIntoView(); }));
             return;
         }
         p1.Clear(); p2.Clear();
@@ -7248,79 +8178,103 @@ class PadKeys : Window
     }
 }
 
-// Журнал программы для человека: хвост txt\start.txt и последние падения из
-// crash.txt — чтобы переслать, когда что-то не так. Обычная копия открывает
-// start.txt Блокнотом. Копия от имени системы (служба) Блокнот не запускает:
-// он стал бы программой с правами системы на экране, где, может быть, ещё
-// никто не вошёл, а через его «Открыть» — доступом ко всему диску. Ей —
-// своё окно только для чтения.
-class LogWindow : Window
+// Журнал обоих режимов показывает только обработанный текст из Jr.ForPeople.
+class LogWindow : MenuWindow
 {
+    readonly TextBox entries;
+    readonly Btn copyAll, copySelection;
+    readonly TextBlock feedback;
+    readonly Action<string> put;
+    bool empty;
+
     public static void Open(Window owner)
     {
-        if (!PhoneCast.Svc.Agent && File.Exists(PhoneCast.Jr.StartFile))
-        {
-            try
-            {
-                PhoneCast.Kids.Detached(Path.Combine(Environment.SystemDirectory, "notepad.exe"),
-                                        "\"" + PhoneCast.Jr.StartFile + "\"", PhoneCast.Jr.Dir);
-                return;
-            }
-            catch (Exception ex) { PhoneCast.Jr.Line("журнал: Блокнот не открылся (" + ex.Message + ") — показываю в окне программы"); }
-        }
-        LogWindow w = new LogWindow();
-        w.Owner = owner;
-        w.WindowStartupLocation = WindowStartupLocation.CenterOwner;
-        w.ShowDialog();
+        new LogWindow { Owner = owner, WindowStartupLocation = WindowStartupLocation.CenterOwner }.ShowDialog();
     }
-
-    public LogWindow()
+    public LogWindow() : this((MainWindow)null) { }
+    internal LogWindow(MainWindow parent) : this(delegate(string text) { Clipboard.SetDataObject(text, true); }, parent) { }
+    internal LogWindow(Action<string> clipboard, MainWindow parent = null) : base(parent)
     {
-        UI.Setup(this, "Журнал программы", 760, 560);
-        Grid g = new Grid();
-        g.Margin = new Thickness(22, 18, 22, 18);
-        g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        g.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-        g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-
-        TextBlock sub = UI.Tx("Запуски, сбои, входы и связь — последние записи внизу. Кодов и пропусков в журнале нет: его можно переслать.",
-                              T.Cap, T.SubText, false);
-        sub.TextWrapping = TextWrapping.Wrap;
-        sub.Margin = new Thickness(0, 0, 0, 10);
-        g.Children.Add(sub);
-
-        TextBox tb = new TextBox();
-        tb.IsReadOnly = true;
-        tb.FontFamily = T.Mono;
-        tb.FontSize = T.Cap;
-        tb.TextWrapping = TextWrapping.Wrap;
-        tb.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
-        tb.Background = T.Card;
-        tb.Foreground = T.Text;
-        tb.BorderBrush = T.Line;
-        tb.Padding = new Thickness(8);
-        string text = PhoneCast.Jr.ForPeople(300 * 1024);
-        tb.Text = text.Length > 0 ? text : "Журнал пока пуст.";
-        Loaded += delegate { tb.ScrollToEnd(); };
-        Grid.SetRow(tb, 1);
-        g.Children.Add(tb);
-
-        Btn copy = new Btn("Скопировать всё", false);
-        copy.HorizontalAlignment = HorizontalAlignment.Left;
-        copy.Margin = new Thickness(0, 12, 0, 0);
-        copy.Clicked += delegate
+        put = clipboard;
+        UI.Setup(this, "Журнал программы", Math.Min(790, SystemParameters.WorkArea.Width), Math.Min(580, SystemParameters.WorkArea.Height));
+        MinWidth = Math.Min(580, SystemParameters.WorkArea.Width);
+        MinHeight = Math.Min(330, SystemParameters.WorkArea.Height);
+        var grid = new Grid { Margin = new Thickness(22, 18, 22, 16) };
+        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        grid.RowDefinitions.Add(new RowDefinition());
+        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        var header = new StackPanel();
+        if (!Embedded) header.Children.Add(UI.Tx("Журнал программы", T.Title, T.Text, true));
+        header.Children.Add(PcMenu.Description("Новые записи внизу. Можно скопировать весь текст в окне или выделить нужные строки."));
+        header.Margin = new Thickness(0, 0, 16, 0);
+        grid.Children.Add(PcMenu.Pair(header, PcMenu.Button("Обновить", false, Reload)));
+        entries = new TextBox {
+            IsReadOnly = true, IsReadOnlyCaretVisible = true, IsInactiveSelectionHighlightEnabled = true,
+            FontFamily = T.Mono, FontSize = T.Body, TextWrapping = TextWrapping.Wrap, AcceptsReturn = true,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Background = T.Card, Foreground = T.Text,
+            BorderBrush = T.Line, Padding = new Thickness(10), Margin = new Thickness(0, 14, 0, 12) };
+        TextBlock.SetLineHeight(entries, 21);
+        System.Windows.Automation.AutomationProperties.SetName(entries, "Записи журнала");
+        Grid.SetRow(entries, 1);
+        grid.Children.Add(entries);
+        var actions = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
+        copyAll = PcMenu.Button("Копировать всё", true, delegate { Copy(false); });
+        copySelection = PcMenu.Button("Копировать выделенное", false, delegate { Copy(true); });
+        copySelection.Margin = new Thickness(10, 0, 14, 0);
+        feedback = PcMenu.Description("");
+        feedback.VerticalAlignment = VerticalAlignment.Center;
+        System.Windows.Automation.AutomationProperties.SetLiveSetting(feedback, System.Windows.Automation.AutomationLiveSetting.Polite);
+        actions.Children.Add(copyAll);
+        actions.Children.Add(copySelection);
+        actions.Children.Add(feedback);
+        Grid.SetRow(actions, 2);
+        grid.Children.Add(actions);
+        if (Embedded)
         {
-            try { Clipboard.SetText(tb.Text); copy.SetText("Скопировано"); }
-            catch { copy.SetText("Не скопировалось — выдели и Ctrl+C"); }
-        };
-        Grid.SetRow(copy, 2);
-        g.Children.Add(copy);
-        Content = g;
-        KeyDown += delegate(object s, KeyEventArgs e) { if (e.Key == Key.Escape) Close(); };
+            grid.Margin = new Thickness(0, 12, 0, 0);
+            entries.Height = Math.Max(180, Math.Min(418, SystemParameters.WorkArea.Height - 275));
+            MakePage("Журнал программы", new Thickness()).Children.Add(grid);
+        }
+        else Content = grid;
+        entries.SelectionChanged += delegate { UpdateButtons(); };
+        entries.Loaded += delegate { entries.ScrollToEnd(); };
+        KeyDown += delegate(object sender, KeyEventArgs e) { if (e.Key == Key.Escape) Close(); };
+        Reload();
+    }
+    void Reload()
+    {
+        // В обоих режимах передаём в буфер только видимый, очищенный текст.
+        string text = PhoneCast.Jr.ForPeople(300 * 1024);
+        empty = text.Length == 0;
+        entries.Text = empty ? "Журнал пока пуст." : text;
+        entries.Select(0, 0);
+        entries.ScrollToEnd();
+        UpdateButtons();
+    }
+    void UpdateButtons()
+    {
+        feedback.Text = "";
+        copyAll.SetEnabled(!empty);
+        copySelection.SetEnabled(!empty && entries.SelectionLength > 0);
+    }
+    void Copy(bool selection)
+    {
+        if (empty || (selection && entries.SelectionLength == 0)) return;
+        try
+        {
+            put(selection ? entries.SelectedText : entries.Text);
+            feedback.Foreground = T.Link;
+            feedback.Text = selection ? "Выделение скопировано" : "Всё скопировано";
+        }
+        catch
+        {
+            feedback.Foreground = T.Err;
+            feedback.Text = "Буфер занят. Попробуй ещё раз.";
+        }
     }
 }
 
-class LanWindow : Window
+class LanWindow : MenuWindow
 {
     TextBlock status, address, listener;
     Btn repair, retry;
@@ -7349,22 +8303,22 @@ class LanWindow : Window
         };
         return b;
     }
-    public LanWindow()
+    public LanWindow() : this(null) { }
+    internal LanWindow(MainWindow parent) : base(parent)
     {
         UI.Setup(this, "Домашняя сеть", 540, 470);
         MinWidth = 340;
         MinHeight = 250;
         ResizeMode = ResizeMode.CanResize;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
-        StackPanel panel = new StackPanel { Margin = new Thickness(24, 20, 24, 22) };
-        panel.Children.Add(UI.Tx("Домашняя сеть", T.Subtitle, T.Text, true));
+        StackPanel panel = MakePage("Домашняя сеть", new Thickness(24, 20, 24, 22));
         status = Line(panel, "Проверяю сеть и разрешения Windows…", true);
         listener = Line(panel, "", false);
         repair = Button("Восстановить разрешения", true, delegate
         {
             if (busy || !repair.IsVisible) return;
-            if (MessageBox.Show(this, "Добавить недостающие разрешения в брандмауэре Windows для этой программы? Поиск и вход будут разрешены только из своей подсети в частных сетях. Существующие правила сохранятся.",
-                    "Домашняя сеть", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) == MessageBoxResult.Yes) Check(true);
+            if (PcDialog.Ask(DialogOwner, "Добавить недостающие разрешения в брандмауэре Windows для этой программы? Поиск и вход будут разрешены только из своей подсети в частных сетях. Существующие правила сохранятся.",
+                    "Домашняя сеть", "Добавить разрешения", false)) Check(true);
         });
         repair.Visibility = Visibility.Collapsed;
         repair.HorizontalAlignment = HorizontalAlignment.Left;
@@ -7375,10 +8329,10 @@ class LanWindow : Window
         WrapPanel actions = new WrapPanel();
         retry = Button("Проверить снова", false, delegate { Check(false); });
         actions.Children.Add(retry);
-        actions.Children.Add(Button("Закрыть", false, Close));
+        if (!Embedded) actions.Children.Add(Button("Закрыть", false, Close));
         panel.Children.Add(actions);
-        Content = new ScrollViewer { Content = panel, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
-        Loaded += delegate { Check(false); };
+        if (!Embedded) Content = new ScrollViewer { Content = panel, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
+        if (Embedded) Check(false); else Loaded += delegate { Check(false); };
         Closed += delegate { closed = true; };
         KeyDown += delegate(object sender, KeyEventArgs e) { if (e.Key == Key.Escape) Close(); };
     }
@@ -7412,7 +8366,7 @@ class LanWindow : Window
     }
 }
 
-class BotWindow : Window
+class BotWindow : MenuWindow
 {
     TextBox tokenBox;
     TextBlock state, pinTx, chatTx, keyErr, note, pairHead;
@@ -7427,17 +8381,18 @@ class BotWindow : Window
 
     static TextBlock Step(StackPanel sp, string head, string hint)
     {
-        TextBlock h = UI.Tx(head, T.Body, T.Text, true);
+        TextBlock h = UI.Tx(head, T.Value, T.Text, true);
         h.Margin = new Thickness(0, 16, 0, 0);
         sp.Children.Add(h);
-        TextBlock s = UI.Tx(hint, T.Cap, T.SubText, false);
+        TextBlock s = UI.Tx(hint, T.Note, T.SubText, false);
         s.TextWrapping = TextWrapping.Wrap;
         s.Margin = new Thickness(0, 3, 0, 0);
         sp.Children.Add(s);
         return s;
     }
 
-    public BotWindow()
+    public BotWindow() : this(null) { }
+    internal BotWindow(MainWindow parent) : base(parent)
     {
         PhoneCast.Srv.MakePin(Core.TxtDir);
         UI.Setup(this, "Телеграм-бот", 640, 600);
@@ -7445,18 +8400,15 @@ class BotWindow : Window
         SizeToContent = SizeToContent.Height;
         ResizeMode = ResizeMode.CanMinimize;
 
-        StackPanel sp = new StackPanel();
-        sp.Margin = new Thickness(26, 22, 26, 22);
-
-        sp.Children.Add(UI.Tx("Телеграм-бот", T.Subtitle, T.Text, true));
-        TextBlock sub = UI.Tx("Бот нужен для управления через Телеграм. Для подключения по QR он не требуется. У каждого компьютера свой бот.",
-            T.Cap, T.SubText, false);
+        StackPanel sp = MakePage("Телеграм-бот", new Thickness(26, 22, 26, 22));
+        TextBlock sub = UI.Tx("У каждого ПК свой бот для управления через Telegram. Для входа по QR-коду он не нужен.",
+            T.Note, T.SubText, false);
         sub.TextWrapping = TextWrapping.Wrap;
         sub.Margin = new Thickness(0, 6, 0, 14);
         sp.Children.Add(sub);
 
         StackPanel st = new StackPanel();
-        st.Children.Add(UI.Tx("Состояние", T.Cap, T.SubText, false));
+        st.Children.Add(UI.Tx("Состояние", T.Note, T.SubText, false));
         state = UI.Tx("", T.Value, T.Text, true);
         state.TextWrapping = TextWrapping.Wrap;
         state.Margin = new Thickness(0, 3, 0, 0);
@@ -7504,7 +8456,7 @@ class BotWindow : Window
         tokenBox.LostKeyboardFocus += delegate { tf.BorderBrush = T.Line; };
         keyNew.Children.Add(tf);
         // Ошибка — строкой под полем, а не окном поверх: так видно, к чему она.
-        keyErr = UI.Tx("Не похоже на ключ бота. Он выглядит так: 1234567890:AAF…", T.Cap, T.Err, false);
+        keyErr = UI.Tx("Не похоже на ключ бота. Он выглядит так: 1234567890:AAF…", T.Note, T.Err, false);
         keyErr.TextWrapping = TextWrapping.Wrap;
         keyErr.Margin = new Thickness(0, 6, 0, 0);
         keyErr.Visibility = Visibility.Collapsed;
@@ -7551,7 +8503,7 @@ class BotWindow : Window
         kd.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         StackPanel kdl = new StackPanel();
         kdl.Children.Add(UI.Tx("Ключ бота сохранён", T.Body, T.Text, true));
-        kds = UI.Tx("Хранится только на этом компьютере", T.Cap, T.SubText, false);
+        kds = UI.Tx("Хранится только на этом компьютере", T.Note, T.SubText, false);
         kds.Margin = new Thickness(0, 3, 0, 0);
         kdl.Children.Add(kds);
         Grid.SetColumn(kdl, 0); kd.Children.Add(kdl);
@@ -7581,7 +8533,7 @@ class BotWindow : Window
         chatTx = UI.Tx("", T.Body, T.Text, true);
         pdl.Children.Add(chatTx);
         pds = UI.Tx("Бот отвечает только ему. Чтобы привязать другой — отвяжи этот " +
-                              "и пришли код с нового", T.Cap, T.SubText, false);
+                              "и пришли код с нового", T.Note, T.SubText, false);
         pds.TextWrapping = TextWrapping.Wrap;
         pds.Margin = new Thickness(0, 3, 16, 0);
         pdl.Children.Add(pds);
@@ -7603,59 +8555,47 @@ class BotWindow : Window
         remoteBtn.Clicked += delegate { PickHost(true); };
         places.Children.Add(localBtn); places.Children.Add(remoteBtn);
         hosting.Children.Add(places);
-        hostInfo = UI.Tx("", T.Cap, T.SubText, false);
+        hostInfo = UI.Tx("", T.Note, T.SubText, false);
         hostInfo.TextWrapping = TextWrapping.Wrap;
         hosting.Children.Add(hostInfo);
         {
-            hostLink = UI.Link("Настроить или обновить VPS\u00A0›", T.Cap, delegate
+            hostLink = UI.Link("Настроить или обновить VPS\u00A0›", T.Note, delegate
             {
-                if (!(Owner is MasterWindow) && !PhoneCast.Bot.Moving) MasterWindow.Open(this);
+                if (!(Owner is MasterWindow) && !PhoneCast.Bot.Moving) MasterWindow.Open(DialogOwner);
             });
             hosting.Children.Add(hostLink);
         }
-        recoverLink = UI.Link("Потерял доступ к VPS\u00A0›", T.Cap, delegate
+        recoverLink = UI.Link("Потерял доступ к VPS\u00A0›", T.Note, delegate
         {
             if (PhoneCast.Bot.Moving || !PhoneCast.Bot.Remote || Core.Shot) return;
-            var panel = new StackPanel { Margin = new Thickness(18) };
-            var modal = new Window { Title = "Возврат бота на ПК", Owner = this, Width = 470,
-                ResizeMode = ResizeMode.NoResize, SizeToContent = SizeToContent.Height,
-                WindowStartupLocation = WindowStartupLocation.CenterOwner, Background = T.Bg, Content = panel };
-            var hint = UI.Tx("Если сервер окончательно недоступен, отзови старый ключ у @BotFather. Вставь новый ключ того же бота. Старые данные на VPS удалить отсюда не получится.", T.Body, T.Text, false);
-            hint.TextWrapping = TextWrapping.Wrap;
-            panel.Children.Add(hint);
-            var box = new PasswordBox { Margin = new Thickness(0, 12, 0, 12), Padding = new Thickness(6) };
-            panel.Children.Add(box);
-            var confirm = new Btn("Проверить ключ и вернуть на ПК", true);
-            confirm.Clicked += delegate
-            {
-                PhoneCast.Bot.RecoverHost(box.Password.Trim());
-                box.Clear();
-                modal.Close();
-            };
-            panel.Children.Add(confirm);
-            modal.ShowDialog();
+            RecoverDialog(DialogOwner).ShowDialog();
             Refresh();
         });
         hosting.Children.Add(recoverLink);
         pairDone.Children.Add(new Border { Child = hosting });
         sp.Children.Add(steps);
-        CheckBox stay = new CheckBox { Content = "Не давать ПК засыпать при открытом доступе и питании от сети",
-            IsChecked = PhoneCast.Bot.Awake, Margin = new Thickness(0, 15, 0, 0), Foreground = T.Text, FontSize = T.Cap };
-        stay.Click += delegate
+        var stay = new Toggle { On = PhoneCast.Bot.Awake };
+        const string sleepTitle = "Не давать ПК засыпать при открытом доступе";
+        stay.UseKeys(sleepTitle);
+        stay.Changed += delegate
         {
-            if (!Core.Shot && !PhoneCast.Bot.SetAwake(stay.IsChecked == true))
-            { stay.IsChecked = PhoneCast.Bot.Awake; MessageBox.Show(this, "Не удалось сохранить настройку сна."); }
+            if (!Core.Shot && !PhoneCast.Bot.SetAwake(stay.On))
+            { stay.On = PhoneCast.Bot.Awake; PcDialog.Info(DialogOwner, "Не удалось сохранить настройку сна.", "Режим сна", true); }
         };
-        sp.Children.Add(stay);
-        TextBlock sleepHint = UI.Tx("Ручной сон и закрытие крышки остаются под управлением Windows.", T.Cap, T.SubText, false);
-        sleepHint.TextWrapping = TextWrapping.Wrap;
-        sp.Children.Add(sleepHint);
+        var sleep = new StackPanel { Margin = new Thickness(0, 0, 12, 0) };
+        var label = UI.Tx(sleepTitle, T.Body, T.Text, true);
+        label.TextWrapping = TextWrapping.Wrap;
+        sleep.Children.Add(label);
+        sleep.Children.Add(SettingsWindow.Hint("Только при питании от сети. Сон вручную и закрытие крышки по-прежнему настраиваются в Windows."));
+        var sleepRow = PcMenu.Pair(sleep, stay);
+        sleepRow.Margin = new Thickness(0, 16, 0, 12);
+        sp.Children.Add(sleepRow);
         sp.Children.Add(UI.Link("Диагностика компьютера\u00A0›", T.Body, delegate {
-            MessageBox.Show(this, PhoneCast.Bot.Diagnose(), "Диагностика", MessageBoxButton.OK, MessageBoxImage.Information);
+            PcDialog.Info(DialogOwner, PhoneCast.Bot.Diagnose(), "Диагностика");
         }));
 
 
-        note = UI.Tx("", T.Cap, T.SubText, false);
+        note = UI.Tx("", T.Note, T.SubText, false);
         note.TextWrapping = TextWrapping.Wrap;
         note.Margin = new Thickness(0, 18, 0, 0);
         sp.Children.Add(note);
@@ -7665,9 +8605,9 @@ class BotWindow : Window
         done.HorizontalAlignment = HorizontalAlignment.Right;
         done.Margin = new Thickness(0, 18, 0, 0);
         done.Clicked += delegate { Close(); };
-        sp.Children.Add(done);
+        if (!Embedded) sp.Children.Add(done);
 
-        Content = new ScrollViewer { Content = sp, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
+        if (!Embedded) Content = new ScrollViewer { Content = sp, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
 
         Refresh();
         tmr = new DispatcherTimer();
@@ -7679,20 +8619,59 @@ class BotWindow : Window
     }
 
 
+    internal static Window RecoverDialog(Window owner)
+    {
+        var modal = new Window { ResizeMode = ResizeMode.NoResize };
+        UI.Setup(modal, "Возврат бота на ПК", 500, 360);
+        if (owner != null) { modal.Owner = owner; modal.WindowStartupLocation = WindowStartupLocation.CenterOwner; }
+        var panel = new StackPanel();
+        panel.Children.Add(PcDialog.Heading(PcMenu.Icon.Telegram, "Вернуть бота на этот ПК"));
+        panel.Children.Add(PcMenu.Description("Если VPS больше недоступен, отзови старый ключ у @BotFather и получи новый для того же бота. Данные на VPS останутся."));
+        var label = UI.Tx("Новый ключ бота", T.Note, T.Text, true);
+        label.Margin = new Thickness(0, 15, 0, 5);
+        panel.Children.Add(label);
+        var box = new PasswordBox { FontSize = T.Body };
+        panel.Children.Add(PcDialog.Field(box, label.Text));
+        var actions = new WrapPanel();
+        var cancel = new Button { IsCancel = true };
+        PcDialog.StyleButton(cancel, "Отмена", false);
+        actions.Children.Add(cancel);
+        var confirm = new Button { Margin = new Thickness(10, 0, 0, 0), IsEnabled = false, Opacity = .55 };
+        PcDialog.StyleButton(confirm, "Проверить ключ и вернуть", true);
+        box.PasswordChanged += delegate
+        {
+            using (var value = box.SecurePassword) confirm.IsEnabled = value.Length > 0;
+            confirm.Opacity = confirm.IsEnabled ? 1 : .55;
+        };
+        confirm.Click += delegate
+        {
+            if (Core.Shot || PhoneCast.Bot.Moving || !PhoneCast.Bot.Remote) return;
+            string token = box.Password.Trim();
+            if (token.Length == 0) return;
+            PhoneCast.Bot.RecoverHost(token);
+            modal.Close();
+        };
+        actions.Children.Add(confirm);
+        modal.Closed += delegate { box.Clear(); };
+        modal.Loaded += delegate { box.Focus(); };
+        PcDialog.Frame(modal, panel, actions);
+        return modal;
+    }
+
     void PickHost(bool remote)
     {
         if (Core.Shot || PhoneCast.Bot.Remote == remote || PhoneCast.Bot.Moving) return;
         var v = PhoneCast.Vps.SavedBotHost();
         if (v == null)
         {
-            if (Owner is MasterWindow) MessageBox.Show(this, "Сначала заверши настройку VPS.");
-            else MasterWindow.Open(this);
+            if (Owner is MasterWindow) PcDialog.Info(DialogOwner, "Сначала заверши настройку VPS.", "Размещение бота");
+            else MasterWindow.Open(DialogOwner);
             return;
         }
         string desc = remote ? "Передать ключ этого бота и номер личного чата на " + v.ServerName +
             "?\n\nВладелец VPS сможет использовать ключ бота. Выбирай только свой доверенный сервер. Копия ключа останется на ПК для управления и возврата.\n\nСервер будет получать состояние ПК и сообщать об обрывах. Доступ к экрану и действия с ПК останутся под контролем приложения."
             : "Вернуть бота на этот ПК и удалить его ключ и историю связи с " + v.ServerName + "? Когда программа закрыта, бот не отвечает.";
-        if (MessageBox.Show(this, desc, "Размещение бота", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) == MessageBoxResult.Yes)
+        if (PcDialog.Ask(DialogOwner, desc, "Размещение бота", remote ? "Перенести на VPS" : "Вернуть на ПК", false))
             PhoneCast.Bot.SwitchHost(remote, v.ServerPin);
         Refresh();
     }
@@ -7746,11 +8725,11 @@ class BotWindow : Window
             if (PhoneCast.Svc.Agent)
                 note.Text = "Программа запускается до входа в Windows. Если для связи нужен пользовательский прокси, бот сможет подключиться после входа.";
             else if (PhoneCast.Svc.Installed())
-                note.Text = "Сейчас бот работает в обычном режиме. Проверь раздел «Полный доступ» в главном окне.";
+                note.Text = "Проверь полный доступ в разделе «Настройки» → «Запуск с Windows».";
             else if (Core.AutostartOn())
                 note.Text = "Бот запускается вместе с программой после входа в Windows.";
             else
-                note.Text = "Бот работает, пока запущена программа. Чтобы он отвечал всегда, включи в главном окне " +
+                note.Text = "Бот работает, пока открыта программа. В «Настройки» → «Запуск с Windows» включи " +
                             "«Запускать вместе с\u00A0Windows».";
         }
         tick++;
@@ -8445,13 +9424,16 @@ static class WhiteIpAddress
         };
         var inputRow = new DockPanel();
         var paste = new Btn("Вставить", false) { Margin = new Thickness(8, 16, 0, 0) };
+        paste.UseKeys();
         DockPanel.SetDock(paste, Dock.Right);
         inputRow.Children.Add(paste);
         inputRow.Children.Add(field);
         box.Children.Add(inputRow);
         var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 16, 0, 0) };
         var test = new Btn("Проверить", true);
+        test.UseKeys();
         var save = new Btn("Сохранить", true) { Margin = new Thickness(10, 0, 0, 0) };
+        save.UseKeys();
         save.SetEnabled(false);
         row.Children.Add(test); row.Children.Add(save);
         box.Children.Add(row);
@@ -8545,6 +9527,7 @@ class WhiteIpWindow : Window
     readonly bool shot;
     readonly Border left = new Border();
     readonly Border right = new Border();
+    readonly ScrollViewer examples;
     readonly Btn back, next, router;
     FrameworkElement addressPanel;
     int step;
@@ -8621,8 +9604,9 @@ class WhiteIpWindow : Window
         rg.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         rg.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         right.MaxWidth = 460;
-        right.MaxHeight = 435;
-        rg.Children.Add(right);
+        right.VerticalAlignment = VerticalAlignment.Center;
+        examples = MasterWindow.FitPanel(right, true);
+        rg.Children.Add(examples);
 
         StackPanel bar = new StackPanel();
         bar.Orientation = Orientation.Horizontal;
@@ -8642,6 +9626,7 @@ class WhiteIpWindow : Window
         bar.Children.Add(next);
         Grid.SetRow(bar, 1); rg.Children.Add(bar);
         Grid.SetColumn(rg, 1); root.Children.Add(rg);
+        PcDialog.FitGuide(this, root, SystemParameters.WorkArea.Width);
         Content = root;
         Go(first);
     }
@@ -8649,6 +9634,7 @@ class WhiteIpWindow : Window
     Btn NavBtn(string text, bool primary, Action go)
     {
         Btn b = new Btn(text, primary);
+        b.UseKeys();
         b.MinWidth = 96;
         if (!shot) b.Clicked += delegate { go(); };
         return b;
@@ -8665,7 +9651,7 @@ class WhiteIpWindow : Window
         if (Core.Test || shot || PanelUrl.Length == 0) return;
         var status = new TextBlock();
         PhoneCast.Chasti.Open(PanelUrl, status);
-        if (status.Text.Length > 0) MessageBox.Show(this, status.Text, "Панель " + brand);
+        if (status.Text.Length > 0) PcDialog.Info(this, status.Text, "Панель " + brand);
     }
 
     Btn ModelButton(string name, Brand value)
@@ -8723,7 +9709,7 @@ class WhiteIpWindow : Window
         var row = new DockPanel();
         var info = Wrap(PhoneCast.Srv.Run || shot
             ? "Номер взят из настроек «Компьютера рядом» на этом ПК. Скопируй его в поле «Порт TCP» роутера."
-            : "Это порт программы. Доступ закрыт. Включи «Доступ к этому компьютеру» в главном окне.",
+            : "Это порт программы. Доступ закрыт. Включи «Доступ к этому ПК» в главном окне.",
             T.Body, T.SubText, false);
         info.Margin = new Thickness(0, 8, 0, 0);
         Btn copy = NavBtn("Копировать порт", false, delegate {
@@ -8782,7 +9768,7 @@ class WhiteIpWindow : Window
                 if (Guided)
                 {
                     title = "Проверь тип адреса";
-                    what = "Нажми «Роутер». В системном мониторе " + brand + " найди подключение к интернету. Вставь его IPv4 справа.";
+                    what = "Нажми «Роутер». В системном мониторе " + brand + " найди подключение к интернету. Вставь его IPv4 в поле проверки.";
                     note = "Поле можно пропустить. Проверка проходит на этом ПК. Адрес никуда не отправляется и не записывается на диск.";
                     result = "Для прямого подключения нужен публичный IPv4. Он может меняться. Если получить его нельзя, выбери VPS.";
                     var vps = ServerButton();
@@ -8809,7 +9795,7 @@ class WhiteIpWindow : Window
                     break;
                 }
                 title = "Спроси у провайдера";
-                what = "Позвони в поддержку домашнего интернета и задай три вопроса справа.";
+                what = "Позвони в поддержку домашнего интернета и задай три вопроса из списка.";
                 note = "Белый IP может меняться. Тогда роутер должен сам привязывать постоянное имя к новому IP.";
                 result = "Провайдер подтвердил, что у роутера есть отдельный публичный IPv4 и вход по HTTPS разрешён.";
                 example = Examples(
@@ -8826,7 +9812,7 @@ class WhiteIpWindow : Window
                 if (Guided)
                 {
                     title = "Найди этот ПК";
-                    what = "Открой «Клиенты локальной сети». Найди компьютер по имени или домашнему IPv4 справа.";
+                    what = "Открой «Клиенты локальной сети». Найди компьютер по имени или домашнему IPv4 из карточки.";
                     note = "Если ПК уже зарегистрирован, нажми «Дальше». Роутер может регистрировать новые устройства автоматически.";
                     result = "Компьютер есть в списке «Зарегистрированные клиенты». Его можно выбрать при создании правила.";
                     example = Examples(
@@ -8836,9 +9822,9 @@ class WhiteIpWindow : Window
                     break;
                 }
                 title = "Проверь IPv4 роутера";
-                what = brand == Brand.Asus ? "Открой «Карта сети» → «Статус Интернета». Найди IP-адрес WAN и вставь его справа."
-                    : brand == Brand.TPLink ? "В панели роутера найди IPv4 подключения к интернету. На Deco открой «Ещё» → «Интернет» → IPv4. Вставь адрес справа."
-                    : "В сведениях о подключении роутера к интернету найди IPv4 (WAN). Вставь его справа.";
+                what = brand == Brand.Asus ? "Открой «Карта сети» → «Статус Интернета». Найди IP-адрес WAN и вставь его в поле проверки."
+                    : brand == Brand.TPLink ? "В панели роутера найди IPv4 подключения к интернету. На Deco открой «Ещё» → «Интернет» → IPv4. Вставь адрес в поле проверки."
+                    : "В сведениях о подключении роутера к интернету найди IPv4 (WAN). Вставь его в поле проверки.";
                 note = "Поле можно пропустить. Программа проверяет цифры на этом ПК. Адрес никуда не отправляется и не записывается на диск.";
                 result = "Для прямого входа нужен публичный IPv4 и открытый порт 443. Если провайдер их не даёт, можно настроить VPS.";
                 var server = ServerButton();
@@ -8864,7 +9850,7 @@ class WhiteIpWindow : Window
                     break;
                 }
                 title = "Что умеет роутер";
-                what = "Проверь три пункта справа по инструкции к своей модели или спроси у производителя.";
+                what = "Проверь три пункта из списка по инструкции к своей модели или спроси у производителя.";
                 note = "Нужен HTTPS для программы на ПК. Одного HTTPS для настроек самого роутера мало.";
                 result = "Роутер умеет всё перечисленное. Если чего-то не хватает, открой мастер своего сервера.";
                 example = Examples(
@@ -8889,7 +9875,7 @@ class WhiteIpWindow : Window
                     Fact(protectedLogin ? IcOk : IcKey, protectedLogin ? "Вход с кодом включён" : "Настрой вход с кодом",
                          protectedLogin ? "Для нового входа из интернета понадобится код с телефона." : "Отсканируй QR в приложении-аутентификаторе. Введи шесть цифр на ПК и нажми «Подключить»."),
                     Fact(IcDesktop, PhoneCast.Srv.Run || shot ? "Доступ к ПК открыт" : "Доступ к ПК закрыт",
-                        PhoneCast.Srv.Run || shot ? ThisPC() : "В главном окне включи «Доступ к этому компьютеру»."),
+                        PhoneCast.Srv.Run || shot ? ThisPC() : "В главном окне включи «Доступ к этому ПК»."),
                     NavBtn("Вход и устройства", false, delegate {
                         var gw = new GateWindow { Owner = this, WindowStartupLocation = WindowStartupLocation.CenterOwner };
                         gw.ShowDialog();
@@ -8914,7 +9900,7 @@ class WhiteIpWindow : Window
             case ReadyAddress:
             case 7:
                 title = "Проверь адрес";
-                what = "Вставь ссылку веб-приложения в поле справа. Нажми «Проверить», дождись ответа ПК и нажми «Сохранить».";
+                what = "Вставь ссылку веб-приложения в поле адреса. Нажми «Проверить», дождись ответа ПК и нажми «Сохранить».";
                 note = Guided ? "Для приложения с именем home ссылка начинается с «https://home.». Порт ПК в ссылку не добавляй. При ошибке сверь HTTP и порт на шаге 6."
                     : "Если проверка не прошла, сверь имя и сертификат, затем проверь устройство, HTTP и порт на шаге 6.";
                 result = "После сообщения «Адрес сохранён» станет доступна кнопка «Дальше».";
@@ -8946,7 +9932,19 @@ class WhiteIpWindow : Window
         }
 
         step = n;
-        left.Child = Lesson(n, title, what, note, result);
+        var page = (Grid)Content;
+        var oneColumn = page.Children[0] as ScrollViewer;
+        var lesson = Lesson(n, title, what, note, result);
+        if (oneColumn != null)
+        {
+            left.Child = lesson;
+            oneColumn.ScrollToTop();
+        }
+        else
+        {
+            left.Child = MasterWindow.FitPanel(lesson);
+            if (examples != null) examples.ScrollToTop();
+        }
         right.Child = example;
         back.Visibility = n == 1 ? Visibility.Collapsed : Visibility.Visible;
         router.ToolTip = "Панель " + brand + " в домашней сети";
@@ -9381,7 +10379,7 @@ partial class MasterWindow : Window
             showingReady = Ready;
             title = showingReady ? "Связь с ПК проверена" : "Проверка связи с ПК";
             what = showingReady
-                ? "Если ПК уже сохранён в приложении, выбери его в списке. Для нового телефона отсканируй QR-код, для ноутбука скопируй адрес справа."
+                ? "Если ПК уже сохранён в приложении, выбери его в списке. Для нового телефона отсканируй QR-код, для ноутбука скопируй адрес из карточки."
                 : "При открытии настроек программа сама проверяет связь через VPS. Настройки не изменятся.";
             act = Done();
             okLabel = showingReady ? "Последняя проверка" : "Что проверяем";
@@ -9511,6 +10509,7 @@ partial class MasterWindow : Window
         Grid.SetRow(bar, 1); rg.Children.Add(bar);
         Grid.SetColumn(rg, 1); root.Children.Add(rg);
 
+        PcDialog.FitGuide(this, root, SystemParameters.WorkArea.Width);
         Content = root;
 #if RYADOM_PRACTICE
         if (practice) PracticeBar(root);
@@ -9519,7 +10518,7 @@ partial class MasterWindow : Window
         if (ipBox != null && !shot && !Busy) ipBox.Focus();
     }
 
-    static ScrollViewer FitPanel(UIElement child, bool shadow = false)
+    internal static ScrollViewer FitPanel(UIElement child, bool shadow = false)
     {
         var panel = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Focusable = false };
@@ -9561,6 +10560,7 @@ partial class MasterWindow : Window
     static Btn NavBtn(string text, bool primary, Action go)
     {
         Btn b = new Btn(text, primary);
+        b.UseKeys();
         b.MinWidth = 96;
         b.Clicked += delegate { go(); };
         return b;
@@ -9734,6 +10734,7 @@ partial class MasterWindow : Window
         where.Margin = new Thickness(0, 7, 0, 0);
         main.Children.Add(where);
         Btn open = new Btn("Открыть сайт RUVDS", true);
+        open.UseKeys();
         open.HorizontalAlignment = HorizontalAlignment.Left;
         open.Margin = new Thickness(0, 14, 0, 0);
         open.Clicked += delegate { Site(PhoneCast.Master.Ruvds, say); };
@@ -9809,6 +10810,7 @@ partial class MasterWindow : Window
         r.Orientation = Orientation.Horizontal;
         r.Margin = new Thickness(0, 10, 0, 0);
         Btn copy = new Btn("Скопировать ключ", true);
+        copy.UseKeys();
         TextBlock done = UI.Tx("", T.Cap, T.Link, false);
         done.VerticalAlignment = VerticalAlignment.Center;
         done.Margin = new Thickness(12, 0, 0, 0);
@@ -10048,6 +11050,7 @@ partial class MasterWindow : Window
         r.Orientation = Orientation.Horizontal;
         r.Margin = new Thickness(0, 12, 0, 0);
         goBtn = new Btn("Проверить VPS", true);
+        goBtn.UseKeys();
         goBtn.MinWidth = 120;
         goBtn.Clicked += delegate { Start(); };
         r.Children.Add(goBtn);
@@ -10309,13 +11312,14 @@ partial class MasterWindow : Window
         if (k == "hostkey")
         {
             Btn nb = new Btn("Это новый сервер", false);
+            nb.UseKeys();
             nb.Margin = new Thickness(0, 0, 14, 0);
             nb.Clicked += delegate
             {
                 if (shot || Busy || !showAttempt || Kind != "hostkey") return;
                 string host = PhoneCast.Master.Server;
-                if (MessageBox.Show(this, "Забыть прежний ключ сервера " + host + "? Продолжай, только если сам переустановил этот VPS.",
-                    "Ключ сервера изменился", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+                if (!PcDialog.Ask(this, "Забыть прежний ключ сервера " + host + "? Продолжай, только если сам переустановил этот VPS.",
+                    "Ключ сервера изменился", "Забыть ключ", true)) return;
                 if (!PhoneCast.Master.Forget(host))
                 {
                     et.Text = "Не удалось удалить старый ключ. Проверь журнал программы.";
@@ -10329,6 +11333,7 @@ partial class MasterWindow : Window
         if (k == "denied" && !parol)
         {
             Btn pb = new Btn("Войти по паролю", false);
+            pb.UseKeys();
             pb.Margin = new Thickness(0, 0, 14, 0);
             pb.Clicked += delegate { ToggleAuth(); };
             acts.Children.Add(pb);
@@ -10456,7 +11461,7 @@ partial class MasterWindow : Window
         TextBlock c1 = Note("Открой камеру, наведи на код и выбери «Компьютер рядом». Подтверди свой ПК и войди.");
         c1.Margin = new Thickness(0, 7, 0, 0);
         cap.Children.Add(c1);
-        TextBlock c2 = Note("Нужна версия 0.42 или новее. Установить её можно кнопкой «Поставить на телефон» в главном окне.");
+        TextBlock c2 = Note("Нужна версия 0.42 или новее. На ПК открой «Настройки» → «Скачать на телефон».");
         c2.Margin = new Thickness(0, 8, 0, 0);
         cap.Children.Add(c2);
         Grid.SetColumn(cap, 1); g.Children.Add(cap);
@@ -10468,6 +11473,7 @@ partial class MasterWindow : Window
         tn.Margin = new Thickness(0, 5, 0, 0);
         tl.Children.Add(tn);
         Btn copy = new Btn("Скопировать адрес", false);
+        copy.UseKeys();
         copy.HorizontalAlignment = HorizontalAlignment.Left;
         copy.Margin = new Thickness(0, 10, 0, 0);
         copy.Clicked += delegate
@@ -10642,14 +11648,9 @@ class ChastiWindow : Window
         if (Core.Test) ShowActivated = false;
 
         StackPanel sp = new StackPanel();
-        sp.Margin = new Thickness(26, 22, 26, 20);
-        sp.Children.Add(UI.Tx("Скачиваю нужные части", T.Subtitle, T.Text, true));
-        TextBlock sub = UI.Tx("Экран телефона показывает scrcpy, экран компьютера снимает ffmpeg. Это чужие бесплатные " +
-                              "программы: «Компьютер рядом» их не раздаёт, а берёт с официальных страниц авторов и сверяет " +
-                              "каждый архив по SHA-256. Остальное уже работает, ждать не нужно.", T.Cap, T.SubText, false);
-        sub.TextWrapping = TextWrapping.Wrap;
-        sub.TextTrimming = TextTrimming.None;
-        sub.Margin = new Thickness(0, 5, 0, 14);
+        sp.Children.Add(PcDialog.Heading(PcMenu.Icon.Download, "Загрузка компонентов"));
+        var sub = PcMenu.Description("scrcpy показывает экран телефона, FFmpeg передаёт видео с ПК. Пока идёт загрузка, остальные функции доступны.");
+        sub.Margin = new Thickness(0, 0, 0, 14);
         sp.Children.Add(sub);
 
         StackPanel list = new StackPanel();
@@ -10672,7 +11673,7 @@ class ChastiWindow : Window
             Grid.SetColumn(size, 1); head.Children.Add(size);
             one.Children.Add(head);
 
-            TextBlock src = SettingsWindow.Hint("Откуда: " + p.Site + " · лицензия " + p.Lic);
+            TextBlock src = SettingsWindow.Hint(p.Site + " · " + p.Lic);
             src.MaxWidth = double.PositiveInfinity;
             src.Margin = new Thickness(0, 2, 0, 0);
             one.Children.Add(src);
@@ -10706,32 +11707,31 @@ class ChastiWindow : Window
             list.Children.Add(one);
             rows.Add(r);
         }
-        sp.Children.Add(SettingsWindow.Group("Что скачиваю", list));
+        var card = MainWindow.Card(list);
+        sp.Children.Add(card);
+        var note = PcMenu.Description("Перед распаковкой программа сверяет SHA-256 каждого архива с официальной страницы.");
+        note.Margin = new Thickness(0, 12, 0, 0);
+        sp.Children.Add(note);
 
         total = UI.Tx("", T.Body, T.Text, false);
         total.TextWrapping = TextWrapping.Wrap;
         total.TextTrimming = TextTrimming.None;
-        total.Margin = new Thickness(0, 0, 0, 12);
+        total.Margin = new Thickness(0, 10, 0, 0);
         total.Visibility = Visibility.Collapsed;
         sp.Children.Add(total);
 
         StackPanel bp = new StackPanel();
         bp.Orientation = Orientation.Horizontal;
         bp.HorizontalAlignment = HorizontalAlignment.Right;
-        retry = new Btn("Повторить", true);
-        retry.Margin = new Thickness(0, 0, 10, 0);
-        retry.Clicked += delegate { Begin(); };
-        close = new Btn("Закрыть", false);
-        close.Clicked += delegate { Close(); };
-        cancel = new Btn("Отмена", false);
-        cancel.Clicked += delegate { Close(); };
-        bp.Children.Add(retry);
+        retry = PcMenu.Button("Повторить", true, Begin);
+        retry.Margin = new Thickness(10, 0, 0, 0);
+        close = PcMenu.Button("Закрыть", false, Close);
+        cancel = PcMenu.Button("Отмена", false, Close);
         bp.Children.Add(close);
+        bp.Children.Add(retry);
         bp.Children.Add(cancel);
-        sp.Children.Add(bp);
         Buttons(false);
-
-        Content = sp;
+        PcDialog.Frame(this, sp, bp);
         Closing += delegate
         {
             if (job != null && !over)
@@ -10793,7 +11793,7 @@ class ChastiWindow : Window
                 else bad.Add(rr.P.Log + " — " + why);
                 bool ok = why.Length == 0;
                 string w2 = why;
-                Dispatcher.BeginInvoke(new Action(delegate { Set(rr, ok ? "готово, лежит в папке program" : w2, ok ? 1 : 0, 1, !ok); }));
+                Dispatcher.BeginInvoke(new Action(delegate { Set(rr, ok ? "Готово" : w2, ok ? 1 : 0, 1, !ok); }));
             }
             PhoneCast.Chasti.Finished(bad.Count == 0);
             PhoneCast.Jr.Line(bad.Count == 0 ? "части: готово, всё на месте" : "части: не скачалось: " + string.Join("; ", bad.ToArray()));
@@ -10810,7 +11810,7 @@ class ChastiWindow : Window
         total.Visibility = Visibility.Visible;
         if (ok)
         {
-            total.Text = "Готово: всё на месте, можно пользоваться.";
+            total.Text = "Все компоненты готовы.";
             total.Foreground = T.Text;
             cancel.Visibility = Visibility.Collapsed;
             DispatcherTimer t = new DispatcherTimer();
@@ -10819,8 +11819,7 @@ class ChastiWindow : Window
             t.Start();
             return;
         }
-        total.Text = "Не всё скачалось. Без scrcpy не будет экрана телефона, без ffmpeg — быстрого видео с компьютера. " +
-                     "Проверь интернет и нажми «Повторить»; окно появится и при следующем запуске.";
+        total.Text = "Проверь подключение к интернету и нажми «Повторить». Скачанные компоненты сохранятся.";
         total.Foreground = T.Err;
         Buttons(true);
     }
@@ -10829,7 +11828,7 @@ class ChastiWindow : Window
     public static Window ForShot(bool failed)
     {
         ChastiWindow w = new ChastiWindow(new List<PhoneCast.Chasti.Part>(PhoneCast.Chasti.All));
-        w.Set(w.rows[0], "готово, лежит в папке program", 1, 1, false);
+        w.Set(w.rows[0], "Готово", 1, 1, false);
         if (!failed) { w.Set(w.rows[1], null, 47 * 1048576L, w.rows[1].P.Size, false); return w; }
         w.Set(w.rows[1], "архив не совпал с ожидаемым (SHA-256) — удалён, ничего не распаковано и не запущено", 0, 1, true);
         w.over = true;
@@ -10845,14 +11844,13 @@ class PokazQrWindow : Window
     readonly PhoneCast.Pokaz.Pair p;
     readonly TextBlock st, hint;
     readonly Btn cancel, submit;
-    readonly Btn[] methods = new Btn[3];
+    readonly Seg methods = new Seg(new[] { "0", "1", "2" }, new[] { "По коду", "По USB", "QR-код" });
     readonly TextBox address = new TextBox();
     readonly PasswordBox password = new PasswordBox();
     readonly StackPanel form = new StackPanel();
-    readonly CheckBox allowWifi = new CheckBox { Foreground = T.Text, Margin = new Thickness(0, 4, 0, 10) };
-    readonly TextBox endpoint = new TextBox { MaxLength = 21, FontSize = T.Value, FontFamily = T.Mono,
-        Background = T.Card, Foreground = T.Text, BorderBrush = T.Line, Padding = new Thickness(8, 6, 8, 6),
-        Visibility = Visibility.Collapsed };
+    readonly CheckBox allowWifi = new CheckBox();
+    readonly TextBox endpoint = new TextBox { MaxLength = 21, FontSize = T.Value, FontFamily = T.Mono };
+    readonly Border endpointFrame, wifiFrame;
     readonly Image qr = new Image();
     readonly DispatcherTimer tm = new DispatcherTimer();
 
@@ -10873,20 +11871,14 @@ class PokazQrWindow : Window
         ResizeMode = ResizeMode.CanMinimize;
         Topmost = true;
         if (Core.Test) ShowActivated = false;
-        StackPanel sp = new StackPanel { Margin = new Thickness(24, 20, 24, 18) };
-        sp.Children.Add(UI.Tx("Связать телефон", T.Subtitle, T.Text, true));
-        sp.Children.Add(Note(p.Rejected ? "Android больше не узнаёт этот ПК. Подтверди связь ещё раз."
-            : "Телефон и компьютер должны быть в одной домашней сети.", true));
-        StackPanel tabs = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 4, 0, 10) };
-        string[] labels = { "По коду", "По USB", "QR-код" };
-        for (int i = 0; i < labels.Length; i++)
-        {
-            int which = i;
-            methods[i] = new Btn(labels[i], i == 0) { Margin = new Thickness(0, 0, 8, 0) };
-            methods[i].Clicked += delegate { Mode(which); };
-            tabs.Children.Add(methods[i]);
-        }
-        sp.Children.Add(tabs);
+        var sp = new StackPanel();
+        sp.Children.Add(PcDialog.Heading(PcMenu.Icon.Phone, "Связать телефон"));
+        sp.Children.Add(PcMenu.Description(p.Rejected ? "Android больше не узнаёт этот ПК. Подтверди связь ещё раз."
+            : "Подключи телефон и компьютер к одной домашней сети."));
+        methods.Margin = new Thickness(0, 12, 0, 6);
+        methods.Background = T.Card;
+        methods.Picked += delegate(string key) { Mode(int.Parse(key)); };
+        sp.Children.Add(methods);
         hint = Note("", false);
         sp.Children.Add(hint);
         Grid fields = new Grid();
@@ -10894,19 +11886,17 @@ class PokazQrWindow : Window
         fields.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(145) });
         address.MaxLength = 21;
         password.MaxLength = 6;
-        string[] titles = { "IP-адрес и порт из окна с кодом", "Код из 6 цифр" };
+        string[] titles = { "IP-адрес и порт", "Код из 6 цифр" };
         for (int i = 0; i < 2; i++)
         {
             Control input = i == 0 ? (Control)address : password;
             input.FontFamily = T.Mono;
             input.FontSize = T.Value;
-            input.Padding = new Thickness(8, 6, 8, 6);
-            input.Background = T.Card;
-            input.Foreground = T.Text;
-            input.BorderBrush = T.Line;
-            StackPanel col = new StackPanel();
-            col.Children.Add(Note(titles[i], true));
-            col.Children.Add(input);
+            var col = new StackPanel();
+            var label = UI.Tx(titles[i], T.Note, T.Text, true);
+            label.Margin = new Thickness(0, 4, 0, 5);
+            col.Children.Add(label);
+            col.Children.Add(PcDialog.Field(input, label.Text));
             if (i == 0) col.Margin = new Thickness(0, 0, 12, 0);
             Grid.SetColumn(col, i);
             fields.Children.Add(col);
@@ -10914,9 +11904,18 @@ class PokazQrWindow : Window
         form.Children.Add(fields);
         form.Children.Add(Note("Например, 192.168.1.10:37641. Не закрывай окно с кодом на телефоне.", true));
         sp.Children.Add(form);
-        allowWifi.Content = Note("Разрешить приложению менять системные настройки Android, чтобы оно само включало отладку по Wi-Fi.", true);
-        sp.Children.Add(allowWifi);
-        sp.Children.Add(endpoint);
+        var wifi = new StackPanel();
+        var wifiTitle = UI.Tx("Включать отладку по Wi-Fi автоматически", T.Body, T.Text, true);
+        wifiTitle.TextWrapping = TextWrapping.Wrap;
+        wifi.Children.Add(wifiTitle);
+        wifi.Children.Add(PcMenu.Description("Разрешить приложению менять системные настройки Android для этой функции."));
+        PcDialog.Switch(allowWifi, wifiTitle.Text + ". Требуется изменение системных настроек Android", wifi);
+        wifiFrame = MainWindow.Card(allowWifi);
+        wifiFrame.Padding = new Thickness(14, 12, 14, 12);
+        sp.Children.Add(wifiFrame);
+        endpointFrame = PcDialog.Field(endpoint, "IP-адрес и порт для подключения");
+        endpointFrame.Visibility = Visibility.Collapsed;
+        sp.Children.Add(endpointFrame);
         qr.Width = qr.Height = 200;
         RenderOptions.SetBitmapScalingMode(qr, BitmapScalingMode.NearestNeighbor);
         sp.Children.Add(qr);
@@ -10929,8 +11928,9 @@ class PokazQrWindow : Window
         submit.Clicked += delegate { Submit(); };
         bp.Children.Add(cancel);
         bp.Children.Add(submit);
-        sp.Children.Add(bp);
-        Content = sp;
+        cancel.UseKeys();
+        submit.UseKeys();
+        PcDialog.Frame(this, sp, bp);
         Mode(0);
         tm.Interval = TimeSpan.FromMilliseconds(200);
         tm.Tick += delegate { Tick(); };
@@ -10939,7 +11939,7 @@ class PokazQrWindow : Window
         KeyDown += delegate(object s, KeyEventArgs e)
         {
             if (e.Key == Key.Escape) Close();
-            else if (e.Key == Key.Enter && (p.Mode != 2 || p.NeedEndpoint)) { e.Handled = true; Submit(); }
+            else if (e.Key == Key.Enter && !e.IsRepeat && (p.Mode != 2 || p.NeedEndpoint)) { e.Handled = true; Submit(); }
         };
     }
 
@@ -10951,19 +11951,18 @@ class PokazQrWindow : Window
             if (n != p.Mode) { password.Clear(); p.State = ""; }
             p.Mode = n;
         }
-        for (int i = 0; i < methods.Length; i++) methods[i].SetPrimary(i == n);
+        methods.Set(n.ToString());
         form.Visibility = n == 0 ? Visibility.Visible : Visibility.Collapsed;
-        allowWifi.Visibility = n == 1 ? Visibility.Visible : Visibility.Collapsed;
+        wifiFrame.Visibility = n == 1 ? Visibility.Visible : Visibility.Collapsed;
         qr.Visibility = n == 2 ? Visibility.Visible : Visibility.Collapsed;
         if (n == 2 && qr.Source == null) qr.Source = Qr.Image(PhoneCast.Pokaz.QrText(p));
         submit.Visibility = n == 2 ? Visibility.Collapsed : Visibility.Visible;
         submit.SetText(n == 1 ? "Проверить USB" : "Подключить");
         hint.Text = n == 0 ? "В настройках Android открой «Для разработчиков» → «Отладка по Wi-Fi». Выбери сопряжение с помощью кода."
-            : n == 1 ? "1. Подключи телефон кабелем для передачи данных. Разреши отладку по USB и включи «Отладку по Wi-Fi».\n\n2. Нажми «Проверить USB». ПК сверит, что по USB и Wi-Fi отвечает один и тот же телефон."
+            : n == 1 ? "Подключи телефон кабелем для передачи данных. Разреши отладку по USB и включи «Отладку по Wi-Fi».\n\nНажми «Проверить USB». ПК сверит оба подключения."
             : "Открой «Для разработчиков» → «Отладка по Wi-Fi» и сканируй код через пункт подключения по QR-коду.";
         Tick();
     }
-
     void Submit()
     {
         if (Core.Test || p.Done || p.Working || p.Stop) return;
@@ -10990,16 +11989,21 @@ class PokazQrWindow : Window
     void Tick()
     {
         bool ready = !p.Working && !p.Done && !p.Stop;
-        if (p.NeedEndpoint && endpoint.Visibility != Visibility.Visible)
+        if (p.NeedEndpoint && endpointFrame.Visibility != Visibility.Visible)
         {
-            qr.Visibility = form.Visibility = Visibility.Collapsed;
-            endpoint.Visibility = submit.Visibility = Visibility.Visible;
+            qr.Visibility = form.Visibility = wifiFrame.Visibility = Visibility.Collapsed;
+            endpointFrame.Visibility = submit.Visibility = Visibility.Visible;
             hint.Text = "Сопряжение прошло. На главной странице «Отладка по Wi-Fi» найди строку «IP-адрес и порт». Введи её сюда целиком.";
             submit.SetText("Подключить");
         }
         address.IsEnabled = password.IsEnabled = allowWifi.IsEnabled = endpoint.IsEnabled = ready;
-        foreach (Btn b in methods) b.SetEnabled(ready && !p.NeedEndpoint);
+        if (methods.IsEnabled != (ready && !p.NeedEndpoint))
+        {
+            methods.IsEnabled = ready && !p.NeedEndpoint;
+            methods.Enable(methods.IsEnabled);
+        }
         submit.SetEnabled(ready);
+        submit.IsEnabled = ready;
         st.Text = p.State.Length == 0 ? "На подключение есть 3 минуты." : p.State;
         st.Foreground = p.Done && !p.Ok ? T.Err : T.SubText;
         cancel.SetText(p.Done ? "Закрыть" : p.PairSent ? "Отменить показ" : "Отмена");
@@ -22693,10 +23697,61 @@ static class Pokaz
         return !string.IsNullOrEmpty(expected) && expected == actual;
     }
 
+    // У телефонов с двойным Wi-Fi Android может объявить один порт на двух
+    // адресах. Данные берём у уже проверенного телефона, без поиска по подсети.
+    internal static string PrimaryLink(string selected, string tag, string devices, string networks,
+        Func<string, bool> local, Func<string, string> identify)
+    {
+        if (string.IsNullOrEmpty(tag) || !Endpoint(selected, null)) return selected;
+        string[] split = selected.Split(':');
+        string active = "", primary = "";
+        foreach (string line in (networks ?? "").Split('\n'))
+        {
+            if (!line.Contains("NetworkAgentInfo") || !line.Contains("InterfaceName: wlan")) continue;
+            var addrs = System.Text.RegularExpressions.Regex.Match(line, @"LinkAddresses:\s*\[([^\]]+)\]");
+            var freq = System.Text.RegularExpressions.Regex.Match(line, @"\bFrequency:\s*(\d{4})(?:MHz)?\b");
+            if (!addrs.Success || !freq.Success) continue;
+            int mhz = int.Parse(freq.Groups[1].Value);
+            foreach (System.Text.RegularExpressions.Match match in System.Text.RegularExpressions.Regex.Matches(
+                addrs.Groups[1].Value, @"(?<![\w:.])(\d{1,3}(?:\.\d{1,3}){3})/\d+"))
+            {
+                string ip = match.Groups[1].Value;
+                if (ip == split[0] && mhz >= 2400 && mhz < 2500) active = ip;
+                if (mhz >= 4900 && mhz < 7200 && (line.Contains("IsPrimary: 1") || line.Contains("IsPrimary: true")))
+                    primary = ip + ":" + split[1];
+            }
+        }
+        if (active.Length == 0 || primary == selected || !ValidPairAddress(primary, local) ||
+            !Core.Online(primary, devices) || !SameDevice(tag, identify(primary))) return selected;
+        return primary;
+    }
+    internal static string PreferPrimary(string a, string tag)
+    {
+        if (!Endpoint(a, null) || string.IsNullOrEmpty(tag)) return a;
+        try
+        {
+            string devices = AdbForShow("devices");
+            string suffix = ":" + a.Split(':')[1];
+            foreach (string line in devices.Split('\n'))
+            {
+                string other = line.Trim().Split('\t', ' ')[0];
+                if (other == a || !other.EndsWith(suffix, StringComparison.Ordinal) ||
+                    !Endpoint(other, null) || !Core.Online(other, devices)) continue;
+                string net = Core.Run(Core.Adb, "-s " + a +
+                    " shell \"dumpsys connectivity | grep 'NetworkAgentInfo.*wlan.*Frequency:' | head -8\"", 1800);
+                string better = PrimaryLink(a, tag, devices, net, Gate.InHome, DeviceTag);
+                if (better != a) Jr.Line("экран телефона: выбран основной Wi-Fi 5/6 ГГц вместо 2,4 ГГц");
+                return better;
+            }
+        }
+        catch { } // На старом Android оставляем исходное подключение.
+        return a;
+    }
     static void Show(Req r, string a, bool cable = false, string tag = "")
     {
         System.Windows.Application app = System.Windows.Application.Current;
         if (app == null) { Mark(r, "failed"); return; }
+        if (!cable && !r.Forwarded && SameDevice(SavedTag(), tag)) a = PreferPrimary(a, tag);
         string service = cable ? "" : ServiceMark(AdbForShow("mdns services"), a);
         app.Dispatcher.BeginInvoke(new Action(delegate
         {
@@ -23429,7 +24484,7 @@ static class Gate
             PhoneCast.Jr.Line("вход: parol.txt не записался (" + err + ") — пароль прежний");
             return "Не записался файл txt\\parol.txt (" + err + "). Всё осталось как было.";
         }
-        PhoneCast.Jr.Line("вход: логин и пароль заданы (логин «" + user + "», PBKDF2-SHA256, " + iter + " итераций)");
+        PhoneCast.Jr.Line("вход: логин и пароль заданы (PBKDF2-SHA256, " + iter + " итераций)");
         return "";
     }
 
@@ -29838,6 +30893,8 @@ static class Jr
     public static Func<List<string>> Secrets;
     public static string Scrub(string s)
     {
+        // В старых версиях логин попадал в запись о задании пароля.
+        s = System.Text.RegularExpressions.Regex.Replace(s, @"(вход: логин и пароль заданы) \(логин «[^\r\n]*", "$1");
         s = System.Text.RegularExpressions.Regex.Replace(s, @"([?&](t|tok|token|once|pin|code|p|pass|password)=)[^&\s""']+", "$1•••",
                 System.Text.RegularExpressions.RegexOptions.IgnoreCase);
         List<string> sec = null;
@@ -30327,6 +31384,7 @@ static class PrivateLan
         }
         return false;
     }
+    internal const string HelpPath = "Открой «Настройки» → «Сеть и подключение» → «Телефон не видит ПК?».";
     internal const string TrustHint = "Только для своего домашнего роутера открой в Windows «Параметры» → «Сеть и Интернет» → свойства подключённой сети → «Частная». В гостевой или общей сети профиль не меняй.";
     internal static string Explain(int profile, bool full, bool blocked, int tcp, int udp, out bool canRepair)
     {
@@ -30351,7 +31409,7 @@ static class PrivateLan
     {
         canRepair = false;
         address = "";
-        if (!Srv.Run) return "Включи «Доступ к этому компьютеру» в главном окне.";
+        if (!Srv.Run) return "Включи «Доступ к этому ПК» в главном окне.";
         string ip = Gate.HomeIp();
         if (ip.Length == 0) return "У ПК нет адреса домашней сети с маршрутом через роутер. Проверь Wi-Fi или кабель и повтори проверку.";
         address = "http://" + ip + ":" + Srv.Port + "/";
@@ -30389,11 +31447,11 @@ static class PrivateLan
                     int active = (int)Read(policy, "CurrentProfileTypes");
                     int profile = (active & Private) != 0 && active != Private ? Profile(Gate.HomeIp()) : active;
                     note = profile == 4
-                        ? " У сети общедоступный профиль. Нажми «Телефон не видит ПК?» рядом с QR."
+                        ? " У сети общедоступный профиль. " + HelpPath
                         : Find((System.Collections.IEnumerable)Read(policy, "Rules"), Srv.Port) != 1
                         ? " Проверь разрешение программы в брандмауэре для частной сети, TCP " + Srv.Port + "."
                         : CountRule((System.Collections.IEnumerable)Read(policy, "Rules"), Ryadom.FindPort, true) == 1 ? ""
-                        : " Не хватает разрешения для поиска. Нажми «Телефон не видит ПК?» рядом с QR.";
+                        : " Не хватает разрешения для поиска. " + HelpPath;
                 }
                 catch { note = " Не удалось проверить разрешение в брандмауэре Windows."; }
                 finally { Interlocked.Exchange(ref busy, 0); }
@@ -31742,7 +32800,7 @@ sealed class UpdateService : IUpdateService
         CheckOwner();
         using (var c = new System.ServiceProcess.ServiceController(Svc.Name))
             if (c.Status != ServiceState.Running)
-                throw new IOException("Сначала восстанови полный доступ в главном окне на ПК.");
+                throw new IOException("Открой «Настройки» → «Запуск с Windows» и восстанови полный доступ.");
     }
 
     public void Stop()
@@ -31868,7 +32926,7 @@ static class Upd
 
     // Номер этой версии. Поднимать при каждой выкладке: tools\podpisat.ps1 берёт
     // его отсюда и номер не больше прошлого подписанного не подписывает.
-    public const int Version = 65;
+    public const int Version = 73;
 
     static bool Verify(byte[] data, byte[] sg, string pub)
     {
@@ -32270,14 +33328,6 @@ static class Upd
     // Есть что ставить: в update лежит программа с нашим именем, и она не такая, как наша.
     public static bool Pending() { return Check().Length == 0; }
 
-    // Пока открыто подтверждение, мог начаться новый сеанс.
-    internal static string ConfirmLocal(Func<bool> inUse, Func<bool> confirm, Func<string> begin)
-    {
-        const string wait = "Сначала заверши трансляцию или дождись окончания настройки. Программа продолжает работать.";
-        if (inUse()) return wait;
-        if (!confirm()) return "";
-        return inUse() ? wait : begin();
-    }
 
     // Запустить подмену и выйти. Пустая строка — пошло; иначе причина, почему
     // нет, и тогда мы остаёмся работать как были.

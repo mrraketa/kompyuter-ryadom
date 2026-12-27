@@ -2,7 +2,6 @@ package ru.raketo4ka.ryadom;
 
 import android.Manifest;
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageInfo;
@@ -18,13 +17,11 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.provider.Settings;
-import android.text.TextPaint;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.SurfaceHolder;
-import android.view.VelocityTracker;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.WindowInsets;
@@ -144,7 +141,14 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
     private TextView plaque, stats, tipView;
     private String route = "";
     private View veil, fab;
-    private LinearLayout panel, more, updCard;
+    private LinearLayout more, updCard;
+    private QuickStrip panel;
+    private boolean quickOpen;
+    private int safeL,safeT,safeR;
+    private final java.util.Map<String,LinearLayout> pages=new java.util.LinkedHashMap<>();
+    private String currentPage="";
+    private TextView pageTitle,soundSetting;
+    private View pageBack;
     // Прокрутка листа «Ещё»: при каждом открытии — к началу (openMore).
     private ScrollView moreScroll;
     // Клавиши над клавиатурой (placeMods): modBar выезжает над ней, внутри — два ряда
@@ -153,12 +157,13 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
     private HorizontalScrollView modScroll;
     private final List<View> modKeys = new ArrayList<>();
     private int modPort = -1;
-    private TextView sndLabel, moreFit, moreStats, moreEsc, rightLabel, hint;
-    private View sndIcon, rightIcon, fabIcon, moreWin;
-    private LinearLayout sndTile, escTile, winTile;
-    // Выбор из двух значений в «Ещё» (segBlock): чем перерисовать, если поменялось.
+    private boolean modQuick;
+    private LinearLayout modSound, modRight;
+    private TextView moreFit, moreStats;
+    private View hint;
+    private View fabIcon;
     private IntConsumer modeSeg, cursorSeg, micPlaceSeg, micModeSeg;
-    private final List<TextView> tileLabels = new ArrayList<>();
+
     private boolean rightArmed;
     private KeyCatcher keys;
     private final TextView[] modBtns = new TextView[4];
@@ -174,7 +179,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
     private boolean updBusy, installing;
     private int kbHeight;
     // Нижняя системная полоса и высота панели — над ними круглые кнопки (layoutFabs).
-    private int barBottom, panelH;
+    private int barBottom;
     private OnBackInvokedCallback backCb;
 
     // Микрофон на компьютер (docs/mikrofon.md). Канал /wsm открываем при первом
@@ -655,10 +660,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
                 }
                 beginProfile(session);
                 // Жесты показываем один раз — при первой картинке, а не поверх «Подключаюсь».
-                if (!store.bool("gestures", false)) {
-                    store.putBool("gestures", true);
-                    showGestures();
-                }
+                if (!store.bool("gestures", false)) showGestures();
                 upSince = Net.now();
             } else if (started) {
                 upSince = 0;
@@ -837,7 +839,15 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
     // ---------- вид ----------
 
     private void build() {
-        root = new FrameLayout(this);
+        root = new FrameLayout(this) {
+            @Override protected void onMeasure(int width, int height) {
+                int w=MeasureSpec.getSize(width), h=MeasureSpec.getSize(height);
+                // Перестроить ряды до измерения дочерних видов, иначе при повороте на
+                // один кадр остаются старые размеры и нижний ряд уходит за экран.
+                if (w!=getWidth() || h!=getHeight()) fitPanel(w,h);
+                super.onMeasure(width,height);
+            }
+        };
         root.setBackgroundColor(0xFF000000);
         stage = new Stage(this, this);
         stage.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
@@ -886,20 +896,28 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         tipView.setVisibility(View.GONE);
         // Плашки — поверх круглых кнопок (у тех 4dp): в правом нижнем углу кнопка микрофона
         // иначе закрывала бы конец длинной подсказки. Нажатия плашка не забирает.
-        tipView.setElevation(Ui.dp(this, 8));
+        tipView.setElevation(Ui.dp(this, 16));
         FrameLayout.LayoutParams tlp = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
         tlp.bottomMargin = Ui.dp(this, 110);
         tlp.leftMargin = tlp.rightMargin = Ui.dp(this, 24);
         root.addView(tipView, tlp);
 
         // Подсказка про жесты: сама уходит через 8 с (строк семь — за 6 с не дочитать), касание по ней — сразу.
-        hint = Ui.text(this, GESTURES, 15, Ui.TEXT, false);
-        hint.setGravity(Gravity.CENTER);
-        hint.setLineSpacing(Ui.dp(this, 4), 1f);
-        hint.setPadding(Ui.dp(this, 22), Ui.dp(this, 16), Ui.dp(this, 22), Ui.dp(this, 16));
-        hint.setBackground(Ui.round(0xE617191D, Ui.dp(this, 20)));
+        LinearLayout first = MenuUi.line(this);
+        hint = first;
+        first.setBackground(Ui.round(0xF217191D, Ui.dp(this, 18)));
+        first.setPadding(Ui.dp(this, 14), Ui.dp(this, 8), Ui.dp(this, 4), Ui.dp(this, 8));
+        LinearLayout message = MenuUi.column(this);
+        message.addView(Ui.text(this, "Три пальца открывают клавиатуру", 15, Ui.TEXT, true));
+        MenuUi.gap(message, 4);
+        message.addView(Ui.text(this, "Все жесты", 14, Ui.ACCENT_TEXT, true));
+        message.setMinimumHeight(Ui.dp(this, 48));
+        message.setGravity(Gravity.CENTER_VERTICAL);
+        message.setFocusable(true);
+        message.setOnClickListener(v -> gestureGuide());
+        first.addView(message, new LinearLayout.LayoutParams(0, -2, 1));
+        first.addView(MenuUi.iconButton(this, R.drawable.ic_x, "Скрыть подсказку", this::hideGestureHint));
         hint.setVisibility(View.GONE);
-        hint.setOnClickListener(v -> { ui.removeCallbacks(hintHide); hintHide.run(); });
         hint.setElevation(Ui.dp(this, 8));
         FrameLayout.LayoutParams hlp = new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER);
         hlp.leftMargin = hlp.rightMargin = Ui.dp(this, 24);
@@ -918,6 +936,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         buildPanel();
         buildMore();
         setContentView(root);
+        root.post(()->{fitPanel();refreshControls(false);});
 
         if (Build.VERSION.SDK_INT >= 30) {
             Insets.listen(root, (l, t, r, bt, ime) -> {
@@ -929,7 +948,15 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
                     plp.topMargin = Ui.dp(this, 24) + t;
                     plaque.setLayoutParams(plp);
                 }
+                boolean changed = l!=safeL || r!=safeR || t!=safeT || bt!=barBottom;
+                safeL=l;safeR=r;safeT=t;
                 barBottom = bt;
+                if(changed){
+                    int p=Ui.dp(this,3);
+                    modBar.setPadding(p+safeL,p,p+safeR,p);
+                    fitPanel();
+                    refreshControls(false);
+                }
                 onKeyboardHeight(ime);
             });
         } else {
@@ -956,6 +983,11 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         f.addView(ic, new FrameLayout.LayoutParams(Ui.dp(this, 24), Ui.dp(this, 24), Gravity.CENTER));
         fabIcon = ic;
         f.setContentDescription("Панель");
+        f.setOnClickListener(v->{
+            Ui.buzz(this);
+            if(quickOpen)closePanels();
+            else openPanel();
+        });
         f.setElevation(Ui.dp(this, 4));
         root.addView(f, new FrameLayout.LayoutParams(size, size));
         fab = f;
@@ -982,15 +1014,10 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
                     return true;
                 }
                 case MotionEvent.ACTION_UP:
-                    if (drag[0]) saveSpot(v, "fab");
-                    else {
-                        Ui.buzz(this);
-                        // Открытая панель — на кнопке крестик, и она же панель закрывает: палец уже
-                        // стоит здесь (меню FAB в Material, вложения в Telegram). Раньше повторное
-                        // касание только заново проигрывало выезд панели.
-                        if (panel.getVisibility() == View.VISIBLE) closePanels();
-                        else openPanel();
-                    }
+                    if (drag[0]) {
+                        saveSpot(v,"fab");
+                        if(quickOpen)layoutFabs(false);
+                    } else v.performClick();
                     return true;
                 default:
                     return true;
@@ -998,8 +1025,8 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         });
         root.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
             if (r - l != or - ol || b - t != ob - ot) {
-                layoutFabs(false);
                 fitPanel();
+                refreshControls(false);
             }
         });
     }
@@ -1038,14 +1065,16 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
      * зазором 12dp. Ниже круглым кнопкам нельзя: с elevation они лежат поверх клавиш и
      * забирают нажатия. Снизу ничего нет — низ экрана.
      */
-    private float floorY() {
-        int h = root.getHeight();
-        if (kbHeight > 0) {
-            int rowH = modBar.getVisibility() == View.VISIBLE ? modBar.getHeight() : 0;
-            return h - kbHeight - rowH - Ui.dp(this, 12);
+    private int controlsInset() {
+        int row=0;
+        if(modBar!=null && modBar.getVisibility()==View.VISIBLE){
+            row=modBar.getHeight();
+            if(row==0)row=Ui.dp(this,modPort==1?102:54);
         }
-        if (panel.getVisibility() == View.VISIBLE) return h - panelH - Ui.dp(this, 12);
-        return h;
+        return Math.max(barBottom,kbHeight)+row;
+    }
+    private float floorY() {
+        return root.getHeight()-controlsInset();
     }
 
     /**
@@ -1058,7 +1087,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         if (fab == null || micFab == null || root.getWidth() == 0) return;
         // Сенсорный геймпад: кнопка меню — в верхнем углу, на место, оставленное раскладкой;
         // у правого края она легла бы на кнопки. Микрофон в это время спрятан (micFabShown).
-        if (touchOn && touch.getWidth() > 0) {
+        if (touchOn && touch.getWidth() > 0 && !quickOpen) {
             moveTo(fab, new float[] { touch.menuX(), touch.menuY() }, anim);
             return;
         }
@@ -1069,7 +1098,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         boolean micAbove = b[1] <= a[1];
         a[1] = Math.min(a[1], top);
         b[1] = Math.min(b[1], top);
-        if (lifted && micFab.getVisibility() == View.VISIBLE
+        if (lifted && fab.getVisibility() == View.VISIBLE && micFab.getVisibility() == View.VISIBLE
                 && Math.abs(a[0] - b[0]) < size && Math.abs(a[1] - b[1]) < step) {
             int m = Ui.dp(this, 16);
             float[] up = micAbove ? b : a, low = micAbove ? a : b;
@@ -1084,11 +1113,32 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
                 up[0] = low[0] - gap >= m ? low[0] - gap : low[0] + gap;
             }
         }
+        if(quickOpen && panel.getVisibility()==View.VISIBLE)avoidPanel(a,size);
         moveTo(fab, a, anim);
+        if (micFab.getVisibility()==View.VISIBLE && panel!=null && panel.getVisibility()==View.VISIBLE)
+            avoidPanel(b, size);
         moveTo(micFab, b, anim);
     }
 
+    // Смещение временное. После перемещения панели вернём микрофон на выбранное место.
+    private void avoidPanel(float[] pos,int size) {
+        float maxX=root.getWidth()-safeR-size, maxY=floorY()-size;
+        float x=clamp(pos[0],safeL,maxX), y=clamp(pos[1],safeT,maxY);
+        float gap=Ui.dp(this,8);
+        float l=panel.getX()-size-gap, r=panel.getX()+panel.getMeasuredWidth()+gap;
+        float t=panel.getY()-size-gap, b=panel.getY()+panel.getMeasuredHeight()+gap;
+        if(x<=l || x>=r || y<=t || y>=b)return;
+        float best=Float.MAX_VALUE;
+        pos[0]=x;pos[1]=y;
+        if(l>=safeL){best=x-l;pos[0]=l;}
+        if(r<=maxX && r-x<best){best=r-x;pos[0]=r;}
+        if(t>=safeT && y-t<best){best=y-t;pos[0]=x;pos[1]=t;}
+        if(b<=maxY && b-y<best){pos[0]=x;pos[1]=b;}
+    }
+
     private void moveTo(View v, float[] xy, boolean anim) {
+        xy[0]=clamp(xy[0],safeL,root.getWidth()-safeR-Ui.dp(this,52));
+        xy[1]=clamp(xy[1],safeT,floorY()-Ui.dp(this,52));
         v.animate().cancel();
         if (anim && v.getVisibility() == View.VISIBLE) {
             v.animate().x(xy[0]).y(xy[1]).setDuration(150).start();
@@ -1101,76 +1151,61 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
     private static float clamp(float v, float a, float b) { return Math.max(a, Math.min(b, v)); }
 
     private void buildPanel() {
-        panel = new LinearLayout(this);
-        panel.setOrientation(LinearLayout.HORIZONTAL);
-        int p = Ui.dp(this, 8);
-        panel.setPadding(p, Ui.dp(this, 10), p, Ui.dp(this, 14));
-        float r = Ui.dp(this, 22);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(Ui.SURFACE);
-        bg.setCornerRadii(new float[] { r, r, r, r, 0, 0, 0, 0 });
-        panel.setBackground(bg);
-        panel.setClickable(true);
-        panel.setVisibility(View.GONE);
-        addTile(panel, R.drawable.ic_keyboard, "Клавиатура", () -> { closePanels(); showKb(); });
-        LinearLayout rt = addTile(panel, R.drawable.ic_mouse, "Правый щелчок", this::rightClick);
-        rightIcon = rt.getChildAt(0);
-        rightLabel = (TextView) rt.getChildAt(1);
-        winTile = addTile(panel, R.drawable.ic_windows, "Win", () -> { key(Keys.WIN); tip("Win"); });
-        addTile(panel, R.drawable.ic_switch, "Alt+Tab", () -> { cmd("c=v&k=9&m=a"); tip("Alt+Tab — окно, что было раньше"); });
-        escTile = addTile(panel, R.drawable.ic_esc, "Esc", () -> key(Keys.ESC));
-        sndTile = addTile(panel, soundOn ? R.drawable.ic_volume : R.drawable.ic_volume_off, "Звук", this::toggleSound);
-        sndIcon = sndTile.getChildAt(0);
-        sndLabel = (TextView) sndTile.getChildAt(1);
-        drawSound();
-        addTile(panel, R.drawable.ic_dots, "Ещё", this::openMore);
-        root.addView(panel, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
+        panel=new QuickStrip(this,store,this::quickAction);
+        panel.onMoved(()->layoutFabs(false));
+        root.addView(panel,new FrameLayout.LayoutParams(-2,-2,Gravity.TOP|Gravity.LEFT));
     }
 
-    private LinearLayout addTile(LinearLayout into, int icon, String label, Runnable r) {
-        LinearLayout t = Ui.tile(this, icon, label);
-        t.setOnClickListener(v -> { Ui.buzz(this); r.run(); });
-        into.addView(t, new LinearLayout.LayoutParams(0, -2, 1f));
-        tileLabels.add((TextView) t.getChildAt(1));
-        return t;
+    private int stripStyle() {
+        return touchOn?PanelPrefs.BUTTON:PanelPrefs.style(store);
     }
-
-    /**
-     * Семь кнопок в ряд влезают не везде. Меряем самое длинное СЛОВО подписи: подпись
-     * переносится на вторую строку («Правый / щелчок»). Слово в 12sp не помещается в
-     * седьмую часть ширины — Esc уходит в «Ещё» (он есть и в строке над клавиатурой);
-     * не помещается в шестую даже в 11sp (телефоны около 360dp) — туда же уходит Win.
-     * Мельче 11sp подписи не делаем: это уже крошки.
-     */
     private void fitPanel() {
-        if (escTile == null || moreEsc == null || winTile == null || moreWin == null || root.getWidth() == 0) return;
-        // Поле ячейки — без полей самой плитки, по 2dp с боков (Ui.tile).
-        float w = root.getWidth() - Ui.dp(this, 16), pad = Ui.dp(this, 4);
-        TextPaint p = new TextPaint(tileLabels.get(0).getPaint());
-        p.setTextSize(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 12, getResources().getDisplayMetrics()));
-        float widest = 1;
-        for (TextView t : tileLabels) {
-            for (String word : t.getText().toString().split(" ")) widest = Math.max(widest, p.measureText(word));
+        fitPanel(root.getWidth(),root.getHeight());
+    }
+    private void fitPanel(int w,int h) {
+        if(panel==null || more==null || w==0 || h==0)return;
+        int x=Math.max(0,(w-safeL-safeR-Ui.dp(this,580))/2);
+        more.setPadding(safeL+x,safeT+Ui.dp(this,4),safeR+x,barBottom+Ui.dp(this,8));
+        // Размер и положение плавающей панели не зависят от анимации клавиатуры.
+        panel.layoutFor(w,h,safeL,safeT,safeR,barBottom,stripStyle());
+    }
+    private void refreshControls(boolean anim) {
+        if (more==null || panel==null) return;
+        boolean hidden=padHid || more.getVisibility()==View.VISIBLE;
+        boolean pinned=stripStyle()!=PanelPrefs.BUTTON;
+        boolean space=root.getHeight()-safeT-controlsInset()>=Ui.dp(this,56);
+        // Запоминаем quickOpen до закрытия клавиатуры, в том числе при системном «Назад».
+        boolean typing=kbWanted || kbHeight>0;
+        boolean floating=!hidden && space && !typing;
+        panel.setVisibility(floating && (pinned||quickOpen)?View.VISIBLE:View.GONE);
+        fab.setVisibility(floating && !pinned?View.VISIBLE:View.GONE);
+        drawPanelButton();
+        boolean showMic=!hidden && space && micFabShown() && (typing?micOn:!quickOpen);
+        micFab.setVisibility(showMic?View.VISIBLE:View.GONE);
+        layoutFabs(anim);
+    }
+    private void quickAction(PanelPrefs.Action action) {
+        switch(action){
+            case KEYBOARD: toggleKeyboard();break;
+            case RIGHT: rightClick();break;
+            case WIN: key(Keys.WIN);break;
+            case TAB: cmd("c=v&k=9&m=a");break;
+            case ESC: key(Keys.ESC);break;
+            case SOUND: toggleSound();break;
+            case FN: if(kbWanted)hideKb();showFKeys();break;
+            case MOUSE: openPage("Курсор и жесты");break;
+            case QUALITY: openPage("Качество видео");break;
+            case STATS: toggleStats();break;
+            case PAD: openPage("Геймпад");break;
+            case COPY: cmd("c=v&k=67&m=c");break;
+            case PASTE: cmd("c=v&k=86&m=c");break;
+            case DESKTOP: cmd("c=v&k=68&m=w");break;
+            case FILL: toggleFit();break;
+            case MENU: openMore();break;
         }
-        int n = w / 7f - pad >= widest ? 7 : w / 6f - pad >= widest * 11f / 12f ? 6 : 5;
-        escTile.setVisibility(n == 7 ? View.VISIBLE : View.GONE);
-        moreEsc.setVisibility(n == 7 ? View.GONE : View.VISIBLE);
-        winTile.setVisibility(n == 5 ? View.GONE : View.VISIBLE);
-        moreWin.setVisibility(n == 5 ? View.VISIBLE : View.GONE);
-        float cell = w / n - pad;
-        float sp = Math.max(11f, Math.min(12f, (float) Math.floor(12f * cell / widest * 2) / 2));
-        for (TextView t : tileLabels) t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
     }
 
-    // ---------- правый щелчок ----------
-
-    /**
-     * Как у RustDesk и AnyDesk. В трекпаде курсор уже стоит где надо — щёлкаем сразу.
-     * В касании место ещё не выбрано: кнопка залипает, и следующий тап по картинке
-     * станет правым щелчком. Пока она залипла, круглая кнопка панели — синяя мышь.
-     */
     private void rightClick() {
-        closePanels();
         if (!direct) {
             String m = takeMods();
             cmd("c=k&b=r" + (m.isEmpty() ? "" : "&m=" + m));
@@ -1181,123 +1216,97 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
     }
 
     private void setRightArmed(boolean on) {
-        rightArmed = on;
-        if (rightIcon == null) return;
-        int c = on ? Ui.ACCENT_TEXT : Ui.TEXT;
-        rightIcon.setBackground(Ui.icon(this, R.drawable.ic_mouse, c, Ui.dp(this, 26)));
-        rightLabel.setTextColor(c);
-        // Пока панель открыта, на круглой кнопке крестик — свой значок ей вернёт closePanels.
-        if (panel.getVisibility() == View.VISIBLE) return;
-        // При сенсорном геймпаде «≡» рядом с такой же кнопкой Menu от Xbox путался бы с ней — там «⋯».
-        fabIcon.setBackground(Ui.icon(this, on ? R.drawable.ic_mouse : touchOn ? R.drawable.ic_dots : R.drawable.ic_menu,
-                c, Ui.dp(this, 24)));
+        rightArmed=on;
+        if(panel!=null)panel.update(soundOn,on);
+        updateModActions();
+        drawPanelButton();
     }
-
-    /**
-     * Подпись плитки всегда «Звук», как у переключателей в шторке Android: включено ли — видно
-     * по значку и синему цвету. «Звук вкл.» то называла команду, то описывала состояние.
-     */
-    private void drawSound() {
-        if (sndIcon == null) return;
-        sndIcon.setBackground(Ui.icon(this, soundOn ? R.drawable.ic_volume : R.drawable.ic_volume_off,
-                soundOn ? Ui.ACCENT_TEXT : Ui.TEXT, Ui.dp(this, 26)));
-        sndLabel.setTextColor(soundOn ? Ui.ACCENT_TEXT : Ui.TEXT);
-        sndLabel.setText("Звук");
-        sndTile.setContentDescription(soundOn ? "Звук: включён" : "Звук: выключен");
+    private void drawPanelButton(){
+        if(fabIcon==null)return;
+        int icon=quickOpen?R.drawable.ic_x:rightArmed?R.drawable.ic_mouse:touchOn?R.drawable.ic_dots:R.drawable.ic_menu;
+        fabIcon.setBackground(Ui.icon(this,icon,rightArmed&&!quickOpen?Ui.ACCENT_TEXT:Ui.TEXT,Ui.dp(this,24)));
+        fab.setContentDescription(quickOpen?"Закрыть панель":"Панель");
     }
-
+    private void drawSound(){
+        if(panel!=null)panel.update(soundOn,rightArmed);
+        updateModActions();
+        drawToggle(soundSetting,R.drawable.ic_volume,"Звук с компьютера",soundOn);
+    }
+    private void toggleFit(){
+        if(stage.zoomed())stage.doFit();else stage.doFill();
+        if(more.getVisibility()==View.VISIBLE)closePanels();
+    }
+    private void toggleStats(){
+        statsOn=!statsOn;
+        if(video!=null)video.measure(statsOn);
+        if(statsOn){
+            updateRoute();
+            stats.setText(RouteLabel.statsLine(route));
+        }
+        stats.setVisibility(statsOn?View.VISIBLE:View.GONE);
+        moreStats.setText(statsOn?"Скрыть статистику":"Статистика");
+        ui.removeCallbacks(statTick);
+        if(statsOn){pollStat();ui.post(statTick);}
+        if(more.getVisibility()==View.VISIBLE)closePanels();
+    }
+    private LinearLayout page(String name) {
+        LinearLayout content=MenuUi.column(this);
+        pages.put(name,content);
+        return content;
+    }
+    private void link(LinearLayout parent,int icon,String name) {
+        MenuUi.row(parent,icon,name,()->openPage(name));
+    }
     private void buildMore() {
-        more = new LinearLayout(this);
-        more.setOrientation(LinearLayout.VERTICAL);
-        float r = Ui.dp(this, 22);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(Ui.SURFACE);
-        bg.setCornerRadii(new float[] { r, r, r, r, 0, 0, 0, 0 });
-        more.setBackground(bg);
-        more.setClickable(true);
+        more=MenuUi.column(this);
+        more.setBackgroundColor(Ui.BG);
         more.setVisibility(View.GONE);
-        // Лист — над плашками-подсказками (у них 8dp): подсказка поверх пунктов того же
-        // цвета читалась бы как текст, наехавший на текст.
-        more.setElevation(Ui.dp(this, 12));
-        // Сверху отступ даёт ручка.
-        more.setPadding(0, 0, 0, Ui.dp(this, 12));
+        more.setClickable(true);
+        more.setElevation(Ui.dp(this,12));
+        LinearLayout head=MenuUi.line(this);
+        head.setPadding(Ui.dp(this,6),0,Ui.dp(this,6),0);
+        pageBack=MenuUi.iconButton(this,R.drawable.ic_arrow_left,"Назад",this::onBack);
+        head.addView(pageBack);
+        pageTitle=Ui.text(this,"Трансляция",21,Ui.TEXT,true);
+        head.addView(pageTitle,new LinearLayout.LayoutParams(0,-2,1));
+        head.addView(MenuUi.iconButton(this,R.drawable.ic_x,"Закрыть меню",this::closePanels));
+        more.addView(head,MenuUi.lp(-1,-2));
+        moreScroll=new ScrollView(this);
+        more.addView(moreScroll,new LinearLayout.LayoutParams(-1,0,1));
+        root.addView(more,new FrameLayout.LayoutParams(-1,-1));
 
-        // Ручка и шапка — за них лист тянут вниз, чтобы закрыть (dragMore).
-        LinearLayout top = new LinearLayout(this);
-        top.setOrientation(LinearLayout.VERTICAL);
-        View grip = new View(this);
-        grip.setBackground(Ui.round(0x66FFFFFF, Ui.dp(this, 2)));
-        LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(Ui.dp(this, 32), Ui.dp(this, 4));
-        glp.gravity = Gravity.CENTER_HORIZONTAL;
-        glp.topMargin = Ui.dp(this, 8);
-        glp.bottomMargin = Ui.dp(this, 4);
-        top.addView(grip, glp);
+        LinearLayout main=page("");
+        int p=Ui.dp(this,16);
+        main.setPadding(p,0,p,p);
+        MenuUi.gap(main,12);
+        LinearLayout controls=MenuUi.card(main);
+        link(controls,R.drawable.ic_quality,"Качество видео");
+        link(controls,R.drawable.ic_cursor,"Курсор и жесты");
+        link(controls,R.drawable.ic_keyboard,"Клавиши и буфер обмена");
+        link(controls,R.drawable.ic_mic,"Звук и микрофон");
+        link(controls,R.drawable.ic_gamepad,"Геймпад");
+        moreStats=MenuUi.row(controls,R.drawable.ic_chart,"Статистика",this::toggleStats);
+        MenuUi.gap(main,14);
+        LinearLayout settings=MenuUi.card(main);
+        link(settings,R.drawable.ic_menu,"Панель и быстрые действия");
+        link(settings,R.drawable.ic_settings,"Настройки приложения");
+        MenuUi.gap(main,18);
+        TextView quit=MenuUi.row(MenuUi.card(main),R.drawable.ic_disconnect,"Отключиться",this::askDisconnect);
+        quit.setTextColor(Ui.DANGER);
+        quit.setCompoundDrawablesRelative(Ui.icon(this,R.drawable.ic_disconnect,Ui.DANGER,Ui.dp(this,22)),null,null,null);
 
-        LinearLayout head = new LinearLayout(this);
-        head.setGravity(Gravity.CENTER_VERTICAL);
-        head.setPadding(Ui.dp(this, 20), 0, Ui.dp(this, 8), 0);
-        TextView h = Ui.text(this, "Ещё", 18, Ui.TEXT, true);
-        head.addView(h, new LinearLayout.LayoutParams(0, -2, 1f));
-        // Выйти — сразу из шапки, как в RD Client, Parsec и Chrome Remote Desktop: внизу
-        // «Отключиться» видно только после всего листа. Нижняя строка остаётся.
-        TextView quit = Ui.text(this, "Отключиться", 15, Ui.DANGER, true);
-        quit.setCompoundDrawablesRelative(Ui.icon(this, R.drawable.ic_disconnect, Ui.DANGER, Ui.dp(this, 20)), null, null, null);
-        quit.setCompoundDrawablePadding(Ui.dp(this, 6));
-        quit.setGravity(Gravity.CENTER_VERTICAL);
-        quit.setMinHeight(Ui.dp(this, 48));
-        quit.setPadding(Ui.dp(this, 12), 0, Ui.dp(this, 12), 0);
-        quit.setBackground(Ui.press(Ui.round(0, Ui.dp(this, 24)), Ui.dp(this, 24)));
-        quit.setOnClickListener(v -> { Ui.buzz(this); askDisconnect(); });
-        head.addView(quit, new LinearLayout.LayoutParams(-2, -2));
-        View close = new View(this);
-        close.setBackground(Ui.press(Ui.icon(this, R.drawable.ic_x, Ui.TEXT2, Ui.dp(this, 24)), Ui.dp(this, 24)));
-        close.setContentDescription("Закрыть");
-        close.setOnClickListener(v -> closePanels());
-        FrameLayout cb = new FrameLayout(this);
-        cb.addView(close, new FrameLayout.LayoutParams(Ui.dp(this, 24), Ui.dp(this, 24), Gravity.CENTER));
-        cb.setOnClickListener(v -> closePanels());
-        head.addView(cb, new LinearLayout.LayoutParams(Ui.dp(this, 48), Ui.dp(this, 48)));
-        top.addView(head);
-        dragMore(top);
-        more.addView(top);
-
-        LinearLayout items = new LinearLayout(this);
-        items.setOrientation(LinearLayout.VERTICAL);
-        ScrollView sc = new ScrollView(this);
-        sc.addView(items);
-        moreScroll = sc;
-
-        // Список длинный, поэтому разбит на группы по смыслу, как меню сеанса в Moonlight
-        // и RD Client: картинка, управление, клавиши, микрофон и само приложение.
-        section(items, "Картинка", false);
-        moreFit = row(items, R.drawable.ic_maximize, "Заполнить экран", Ui.TEXT, () -> {
-            if (stage.zoomed()) stage.doFit();
-            else stage.doFill();
-            closePanels();
-        });
+        LinearLayout items=page("Качество видео");
+        moreFit=row(items,R.drawable.ic_maximize,"Заполнить экран",Ui.TEXT,this::toggleFit);
         buildQuality(items);
-        // Статистика — о картинке: кадры, поток, задержка.
-        moreStats = row(items, R.drawable.ic_chart, "Статистика", Ui.TEXT, () -> {
-            statsOn = !statsOn;
-            if (video != null) video.measure(statsOn);
-            if (statsOn) {
-                updateRoute();
-                stats.setText(RouteLabel.statsLine(route));
-            }
-            stats.setVisibility(statsOn ? View.VISIBLE : View.GONE);
-            moreStats.setText(statsOn ? "Скрыть статистику" : "Статистика");
-            if (statsOn) { pollStat(); ui.removeCallbacks(statTick); ui.post(statTick); }
-            closePanels();
-        });
-        section(items, "Управление", true);
-        modeSeg = segBlock(items, R.drawable.ic_pointer, "Управление пальцем", new String[] { "Трекпад", "Касание" },
+        items=page("Курсор и жесты");
+        modeSeg = segBlock(items, 20, R.drawable.ic_pointer, "Управление пальцем", new String[] { "Трекпад", "Касание" },
                 new String[] { "Палец водит курсор, как по тачпаду ноутбука", "Курсор встаёт туда, куда ткнул" },
                 direct ? 1 : 0, k -> { if ((k == 1) != direct) toggleMode(); });
         Pc savedPc = store.savedWithToken(token);
         cursorMode = savedPc == null ? Cursor.PHONE : savedPc.cursorMode;
         stage.setCursorMode(cursorMode);
-        cursorSeg = segBlock(items, R.drawable.ic_cursor, "Курсор", new String[] { "Телефон", "ПК", "Оба" },
-                new String[] { "Быстрая стрелка телефона. Для скрытия стрелки Windows нужна версия ПК 60 или новее",
+        cursorSeg = segBlock(items, 20, R.drawable.ic_cursor, "Курсор", new String[] { "Телефон", "ПК", "Оба" },
+                new String[] { "Стрелка телефона на трансляции. На мониторе курсор остаётся.",
                         "Только стрелка Windows, как на мониторе",
                         "Обе стрелки. При движении курсор Windows может немного отставать" },
                 cursorMode, k -> {
@@ -1309,7 +1318,8 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
                     VideoLink link = video;
                     if (link != null) link.cursorChanged();
                 });
-        row(items, R.drawable.ic_help, "Жесты", Ui.TEXT, () -> { closePanels(); showGestures(); });
+        row(items, R.drawable.ic_help, "Жесты", Ui.TEXT, () -> { closePanels(); gestureGuide(); });
+        items=page("Геймпад");
         touchRow = row(items, R.drawable.ic_gamepad, "Сенсорный геймпад", Ui.TEXT, this::toggleTouch);
         drawToggle(touchRow, R.drawable.ic_gamepad, "Сенсорный геймпад", touchOn);
         // Появляется после первого нажатия на геймпаде: без геймпада пункт только путал бы.
@@ -1318,15 +1328,16 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         drawPadRow();
         // Ctrl+Alt+Del: при включённой службе компьютер посылает настоящее
         // сочетание, без неё — открывает Диспетчер задач (программе Windows его не даёт).
-        section(items, "Клавиши на компьютере", true);
-        // Сюда Esc переезжает с первого уровня, когда там тесно (см. fitPanel).
-        moreEsc = row(items, R.drawable.ic_esc, "Esc", Ui.TEXT, () -> { key(Keys.ESC); closePanels(); });
-        moreEsc.setVisibility(View.GONE);
-        // И Win — на самых узких телефонах. Win в строке над клавиатурой — залипающий
-        // модификатор, «Пуск» им не открыть.
-        moreWin = keyRow(items, R.drawable.ic_windows, "Меню «Пуск»", "Win", () -> { key(Keys.WIN); closePanels(); });
-        moreWin.setVisibility(View.GONE);
-        // Щит с замком — защитный экран Windows, куда ведёт это сочетание.
+        row(items,R.drawable.ic_settings,"Руль и расположение кнопок",Ui.TEXT,()->{
+            if(!touchOn){tip("Сначала включи сенсорный геймпад");return;}
+            closePanels();touchSettings();
+        });
+        items=page("Клавиши и буфер обмена");
+        row(items,R.drawable.ic_keyboard,"Клавиатура",Ui.TEXT,()->{closePanels();showKb();});
+        row(items,R.drawable.ic_mouse,"Правый щелчок",Ui.TEXT,this::rightClick);
+        keyRow(items,R.drawable.ic_switch,"Сменить окно","Alt+Tab",()->{cmd("c=v&k=9&m=a");closePanels();});
+        row(items,R.drawable.ic_esc,"Esc",Ui.TEXT,()->{key(Keys.ESC);closePanels();});
+        keyRow(items,R.drawable.ic_windows,"Меню «Пуск»","Win",()->{key(Keys.WIN);closePanels();});
         row(items, R.drawable.ic_shield_lock, "Ctrl+Alt+Del", Ui.TEXT, () -> {
             cmd("c=v&k=46&m=ca");
             closePanels();
@@ -1339,75 +1350,18 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         keyRow(items, R.drawable.ic_keyboard, "Клавиши F1–F12 и звук", "F5, F9…", () -> { closePanels(); showFKeys(); });
         row(items, R.drawable.ic_copy, "Текст с телефона — на компьютер", Ui.TEXT, () -> { closePanels(); clipToPc(); });
         row(items, R.drawable.ic_paste, "Текст с компьютера — на телефон", Ui.TEXT, () -> { closePanels(); clipFromPc(); });
+        items=page("Звук и микрофон");
+        soundSetting=row(items,R.drawable.ic_volume,"Звук с компьютера",Ui.TEXT,this::toggleSound);
+        drawSound();
         buildMicRows(items);
-        section(items, "Приложение", true);
+        items=page("Настройки приложения");
+        section(items,"Версия "+Updater.myName(this),false);
         buildUpd(items);
-        divider(items);
-        row(items, R.drawable.ic_disconnect, "Отключиться", Ui.DANGER, this::askDisconnect);
-
-        more.addView(sc, new LinearLayout.LayoutParams(-1, -2));
-        // Лист не выше экрана без 72dp: сверху остаётся полоса затемнения — видно, что это
-        // лист поверх картинки, и тап по ней закрывает его (veil), как в Material и Telegram.
-        FrameLayout.LayoutParams mlp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
-        mlp.topMargin = Ui.dp(this, 72);
-        root.addView(more, mlp);
+        items=page("Панель и быстрые действия");
+        items.setPadding(p,0,p,p);
+        // Редактор строим при первом открытии: он не задерживает подключение.
     }
 
-    /**
-     * Лист «Ещё» тянут вниз за ручку или шапку, как нижний лист в Material и Telegram:
-     * утянул дальше 96dp или смахнул быстро — закрылся, иначе вернулся на место.
-     * Скорость меряем по экрану (raw): лист едет за пальцем, и в его собственных
-     * координатах палец почти стоит на месте.
-     */
-    private void dragMore(View handle) {
-        final float[] st = new float[1];
-        final VelocityTracker[] vt = new VelocityTracker[1];
-        handle.setOnTouchListener((v, e) -> {
-            MotionEvent raw = MotionEvent.obtain(e);
-            raw.offsetLocation(e.getRawX() - e.getX(), e.getRawY() - e.getY());
-            try {
-                switch (e.getActionMasked()) {
-                    case MotionEvent.ACTION_DOWN:
-                        st[0] = e.getRawY();
-                        more.animate().cancel();
-                        more.setAlpha(1f);
-                        if (vt[0] != null) vt[0].recycle();
-                        vt[0] = VelocityTracker.obtain();
-                        vt[0].addMovement(raw);
-                        return true;
-                    case MotionEvent.ACTION_MOVE:
-                        if (vt[0] != null) vt[0].addMovement(raw);
-                        more.setTranslationY(Math.max(0, e.getRawY() - st[0]));
-                        return true;
-                    case MotionEvent.ACTION_UP:
-                    case MotionEvent.ACTION_CANCEL: {
-                        float dy = e.getRawY() - st[0], vy = 0;
-                        if (vt[0] != null) {
-                            vt[0].addMovement(raw);
-                            vt[0].computeCurrentVelocity(1000);
-                            vy = vt[0].getYVelocity();
-                            vt[0].recycle();
-                            vt[0] = null;
-                        }
-                        boolean up = e.getActionMasked() == MotionEvent.ACTION_UP;
-                        if (up && (dy > Ui.dp(this, 96) || (dy > 0 && vy > 1000))) {
-                            more.animate().translationY(more.getHeight()).setDuration(150).withEndAction(this::closePanels).start();
-                        } else more.animate().translationY(0).setDuration(150).start();
-                        return true;
-                    }
-                    default:
-                        return true;
-                }
-            } finally {
-                raw.recycle();
-            }
-        });
-    }
-
-    /**
-     * Сочетание клавиш в «Ещё»: сначала что делает, справа серым — какие клавиши, как в
-     * меню Windows 11 и Chrome. Ищут «закрыть окно», а не «Alt».
-     */
     private LinearLayout keyRow(LinearLayout into, int icon, String name, String combo, Runnable r) {
         LinearLayout l = new LinearLayout(this);
         l.setGravity(Gravity.CENTER_VERTICAL);
@@ -1517,7 +1471,8 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
                 final int k = r * 2 + c;
                 TextView b = Ui.text(this, QSet.NAMES[k], 15, Ui.TEXT, true);
                 b.setGravity(Gravity.CENTER);
-                b.setSingleLine(true);
+                b.setMaxLines(1);
+                b.setAutoSizeTextTypeUniformWithConfiguration(11,15,1,TypedValue.COMPLEX_UNIT_SP);
                 b.setMinHeight(Ui.dp(this, 44));
                 b.setClickable(true);
                 b.setOnClickListener(v -> { Ui.buzz(this); setQuality(k); });
@@ -1591,7 +1546,8 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
             final int k = i;
             TextView b = Ui.text(this, names[i], 14, Ui.TEXT, true);
             b.setGravity(Gravity.CENTER);
-            b.setSingleLine(true);
+            b.setMaxLines(1);
+            b.setHorizontallyScrolling(false);
             b.setMinHeight(Ui.dp(this, 40));
             b.setClickable(true);
             b.setOnClickListener(v -> { Ui.buzz(this); pick.accept(k); });
@@ -1653,8 +1609,8 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
 
     /** Сохранить набор; sliding — ползунок ещё тянут, компьютеру позже (onStopTrackingTouch). */
     private void setActive(QSet q, boolean sliding) {
-        if (atHome) { qHome = q; store.putStr("q_home", q.save()); }
-        else { qRoad = q; store.putStr("q_road", q.save()); }
+        if (atHome) { qHome = q; store.putProfile("q_home",q); }
+        else { qRoad = q; store.putProfile("q_road",q); }
         applyLocal(q);
         // Выбор человека: компьютер отдаёт качество этому телефону сразу (pick).
         qPick = true;
@@ -1738,7 +1694,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
     private final Runnable qLive = new Runnable() {
         @Override public void run() {
             ui.removeCallbacks(this);
-            if (!qAdvOpen || more.getVisibility() != View.VISIBLE) return;
+            if (!qAdvOpen || more.getVisibility() != View.VISIBLE || !"Качество видео".equals(currentPage)) return;
             pollStat();
             drawNow();
             ui.postDelayed(this, 1500);
@@ -1890,11 +1846,12 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
      * сегменты (видны все варианты сразу) и пояснение к выбранному. Лист не закрывается.
      * Возвращает, чем перерисовать выбор.
      */
-    private IntConsumer segBlock(LinearLayout items, int icon, String title, String[] names, String[] notes,
+    private IntConsumer segBlock(LinearLayout items, int insetDp, int icon, String title, String[] names, String[] notes,
             int sel, IntConsumer onPick) {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(Ui.dp(this, 20), Ui.dp(this, 6), Ui.dp(this, 20), Ui.dp(this, 10));
+        int px = Ui.dp(this, insetDp);
+        box.setPadding(px, Ui.dp(this, 6), px, Ui.dp(this, 10));
         TextView h = Ui.text(this, title, 16, Ui.TEXT, false);
         h.setCompoundDrawablesRelative(Ui.icon(this, icon, Ui.TEXT, Ui.dp(this, 24)), null, null, null);
         h.setCompoundDrawablePadding(Ui.dp(this, 16));
@@ -1902,23 +1859,22 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         h.setMinHeight(Ui.dp(this, 44));
         box.addView(h, new LinearLayout.LayoutParams(-1, -2));
 
-        LinearLayout seg = new LinearLayout(this);
-        seg.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout seg = MenuUi.choices(this);
         int sp = Ui.dp(this, 4);
         seg.setPadding(sp, sp, sp, sp);
         seg.setBackground(Ui.round(Ui.SURFACE2, Ui.dp(this, 14)));
         final TextView[] btns = new TextView[names.length];
         for (int i = 0; i < names.length; i++) {
             final int k = i;
-            TextView b = Ui.text(this, names[i], 15, Ui.TEXT, true);
+            TextView b = Ui.text(this, names[i], 14, Ui.TEXT, true);
             b.setGravity(Gravity.CENTER);
-            b.setSingleLine(true);
-            if (icon == R.drawable.ic_cursor && android.os.Build.VERSION.SDK_INT >= 26)
-                b.setAutoSizeTextTypeUniformWithConfiguration(11, 15, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
-            b.setMinHeight(Ui.dp(this, 44));
+            b.setPadding(sp, sp, sp, sp);
+            b.setHorizontallyScrolling(false);
+            b.setMinHeight(Ui.dp(this, 48));
+            b.setFocusable(true);
             b.setClickable(true);
             b.setOnClickListener(v -> { Ui.buzz(this); onPick.accept(k); });
-            seg.addView(b, new LinearLayout.LayoutParams(0, -2, 1f));
+            seg.addView(b, new LinearLayout.LayoutParams(0, -1, 1f));
             btns[i] = b;
         }
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-1, -2);
@@ -1948,8 +1904,8 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
 
     /** Подпись группы в «Ещё»: мелко, серым, прописными — не спутать с пунктом. */
     private void section(LinearLayout into, String title, boolean gap) {
-        TextView t = Ui.text(this, title.toUpperCase(), 12, Ui.TEXT2, true);
-        t.setLetterSpacing(0.06f);
+        TextView t = Ui.text(this, title, 14, Ui.TEXT2, true);
+        t.setLetterSpacing(0f);
         t.setPadding(Ui.dp(this, 20), Ui.dp(this, gap ? 18 : 6), Ui.dp(this, 20), Ui.dp(this, 4));
         into.addView(t, new LinearLayout.LayoutParams(-1, -2));
     }
@@ -1989,6 +1945,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         modBar = new LinearLayout(this);
         modBar.setOrientation(LinearLayout.VERTICAL);
         modBar.setBackgroundColor(Ui.SURFACE);
+        modBar.setClickable(true); // Промежутки между клавишами не передают щелчки на ПК.
         // 3dp поля и по 3dp вокруг каждой клавиши: 6dp от края и между клавишами.
         int p = Ui.dp(this, 3);
         modBar.setPadding(p, p, p, p);
@@ -1996,6 +1953,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         modBottom = new LinearLayout(this);
         modScroll = new HorizontalScrollView(this);
         modScroll.setHorizontalScrollBarEnabled(false);
+        modScroll.setFillViewport(true);
         // Полосы прокрутки нет — край ряда затухает, и видно, что за ним ещё клавиши.
         modScroll.setHorizontalFadingEdgeEnabled(true);
         modScroll.setFadingEdgeLength(Ui.dp(this, 32));
@@ -2017,54 +1975,110 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         arrowKey(R.drawable.ic_arrow_down, "Стрелка вниз", Keys.DOWN);
         arrowKey(R.drawable.ic_arrow_right, "Стрелка вправо", Keys.RIGHT);
         modKey("Del", () -> key(Keys.DEL));
+        modKey("Fn", () -> {hideKb();showFKeys();});
+        modKeys.add(MenuUi.iconButton(this,R.drawable.ic_chevrons_down,"Скрыть клавиатуру",this::hideKb));
         modBar.setVisibility(View.GONE);
+        modBar.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{
+            if(kbWanted && (b-t!=ob-ot || r-l!=or-ol)){
+                updateTypingViewport();
+                refreshControls(false);
+            }
+        });
         root.addView(modBar, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
         placeMods();
         drawMods();
     }
 
-    /**
-     * Разложить клавиши над клавиатурой. В портрете — все одиннадцать сразу, двумя рядами
-     * одинаковой ширины, как extra keys в Termux: в прокручиваемом ряду было видно 6,5
-     * клавиши, и ничто не намекало, что за краем ещё «↑ ↓ → Del». В ландшафте два ряда
-     * съели бы половину картинки над клавиатурой — там один ряд с прокруткой.
-     */
     private void placeMods() {
         int port = getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE ? 0 : 1;
         if (port == modPort) return;
         modPort = port;
+        layoutMods();
+    }
+
+    // Быстрые действия заменяют верхний ряд клавиш. Нижний ряд и кнопка сворачивания
+    // не сдвигаются, а высота рабочего стола при переключении не меняется.
+    private void layoutMods() {
         modBar.removeAllViews();
         modTop.removeAllViews();
         modBottom.removeAllViews();
         modRow.removeAllViews();
-        // Порядок в портрете: модификаторы и Esc/Tab сверху, Del и стрелки снизу.
-        int[] order = port == 1 ? new int[] { 0, 1, 2, 3, 4, 5, 10, 6, 7, 8, 9 } : new int[] { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
-        int m = Ui.dp(this, 3), h = Ui.dp(this, 44), pad = port == 1 ? 0 : Ui.dp(this, 12);
-        for (int i = 0; i < order.length; i++) {
-            View k = modKeys.get(order[i]);
-            LinearLayout.LayoutParams lp = port == 1 ? new LinearLayout.LayoutParams(0, h, 1f) : new LinearLayout.LayoutParams(-2, h);
-            lp.setMargins(m, m, m, m);
-            k.setMinimumWidth(port == 1 ? 0 : Ui.dp(this, 52));
-            if (k instanceof TextView) k.setPadding(pad, 0, pad, 0);
-            if (port == 0) modRow.addView(k, lp);
-            else (i < 6 ? modTop : modBottom).addView(k, lp);
+        modScroll.scrollTo(0,0);
+        modRight=modSound=null;
+        boolean portrait=modPort==1;
+        View toggle=MenuUi.iconButton(this,modQuick?R.drawable.ic_keyboard:R.drawable.ic_menu,
+                modQuick?"Вернуть клавиши":"Быстрые действия",()->{
+                    Ui.buzz(this);
+                    modsOff();
+                    modQuick=!modQuick;
+                    layoutMods();
+                });
+        addMod(modTop,toggle);
+        if(modQuick || !portrait){
+            modTop.addView(modScroll,new LinearLayout.LayoutParams(0,-2,portrait?6f:1f));
         }
-        if (port == 1) {
-            modBar.addView(modTop, new LinearLayout.LayoutParams(-1, -2));
-            modBar.addView(modBottom, new LinearLayout.LayoutParams(-1, -2));
-        } else modBar.addView(modScroll, new LinearLayout.LayoutParams(-1, -2));
+        if(modQuick){
+            List<PanelPrefs.Action> actions=PanelPrefs.actions(store.str(PanelPrefs.ITEMS));
+            actions.remove(PanelPrefs.Action.KEYBOARD); // Свернуть можно отдельной кнопкой.
+            actions.add(PanelPrefs.Action.MENU);
+            for(PanelPrefs.Action action:actions){
+                LinearLayout button=MenuUi.iconButton(this,action.icon,action.label,()->{
+                    Ui.buzz(this);
+                    quickAction(action);
+                });
+                drawModAction(button,action.icon,false);
+                if(action==PanelPrefs.Action.SOUND)modSound=button;
+                if(action==PanelPrefs.Action.RIGHT)modRight=button;
+                addMod(modRow,button);
+            }
+            updateModActions();
+        } else if(portrait){
+            for(int i:new int[]{0,1,2,3,5,4}) addMod(modTop,modKeys.get(i));
+        } else {
+            for(int i:new int[]{0,1,2,3,4,5,11,6,7,8,9,10}) addMod(modRow,modKeys.get(i));
+        }
+        modBar.addView(modTop,new LinearLayout.LayoutParams(-1,-2));
+        if(portrait){
+            for(int i:new int[]{11,6,7,8,9,10,12}) addMod(modBottom,modKeys.get(i));
+            modBar.addView(modBottom,new LinearLayout.LayoutParams(-1,-2));
+        } else {
+            addMod(modTop,modKeys.get(12));
+        }
+    }
+
+    private void addMod(LinearLayout row,View key) {
+        boolean fit=modPort==1 && row!=modRow;
+        int m=Ui.dp(this,2), size=Ui.dp(this,44);
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(fit?0:size,size,fit||row==modRow?1f:0f);
+        lp.setMargins(m,m,m,m);
+        row.addView(key,lp);
+    }
+
+    private void updateModActions(){
+        if(modSound!=null){
+            modSound.setContentDescription(soundOn?"Звук включён":"Звук выключен");
+            drawModAction(modSound,soundOn?R.drawable.ic_volume:R.drawable.ic_volume_off,soundOn);
+        }
+        if(modRight!=null)drawModAction(modRight,R.drawable.ic_mouse,rightArmed);
+    }
+    private void drawModAction(LinearLayout button,int icon,boolean active){
+        button.setSelected(active);
+        button.getChildAt(0).setBackground(Ui.icon(this,icon,active?Ui.ACCENT_TEXT:Ui.TEXT,Ui.dp(this,22)));
+        int r=Ui.dp(this,10);
+        button.setBackground(Ui.press(Ui.round(active?Ui.ACCENT_DIM:Ui.SURFACE2,r),r));
     }
 
     @Override public void onConfigurationChanged(Configuration c) {
         super.onConfigurationChanged(c);
-        if (modBar != null) placeMods();
+        if (modBar != null) {placeMods();root.post(()->{fitPanel();refreshControls(false);});}
     }
 
     private TextView modKey(String s, Runnable r) {
         TextView t = Ui.text(this, s, 15, Ui.TEXT, true);
         t.setGravity(Gravity.CENTER);
-        t.setSingleLine(true);
+        t.setMaxLines(1);
         t.setClickable(true);
+        t.setAutoSizeTextTypeUniformWithConfiguration(10,14,1,TypedValue.COMPLEX_UNIT_SP);
         t.setOnClickListener(v -> { Ui.buzz(this); r.run(); });
         float rr = Ui.dp(this, 10);
         t.setBackground(Ui.press(Ui.round(Ui.SURFACE2, rr), rr));
@@ -2131,8 +2145,15 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
     private void key(int vk) { cmd("c=v&k=" + vk + "&m=" + takeMods()); }
 
     private void showKb() {
+        hideGestureHint();
         kbWanted = true;
+        if(modQuick){
+            modQuick=false;
+            layoutMods();
+        }
+        modBar.setTranslationY(-Math.max(barBottom,kbHeight));
         modBar.setVisibility(View.VISIBLE);
+        refreshControls(false);
         keys.requestFocus();
         keys.post(this::kbShowNow);
         // Своё поле — не EditText: на части телефонов клавиатура не успевает «привязаться»
@@ -2142,6 +2163,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
 
     /** Явная просьба (флаг 0), а не SHOW_IMPLICIT: неявную клавиатура вправе проигнорировать. */
     private void kbShowNow() {
+        if(!kbWanted || isFinishing() || isDestroyed())return;
         if (!keys.hasFocus()) keys.requestFocus();
         InputMethodManager imm = getSystemService(InputMethodManager.class);
         if (imm != null) imm.showSoftInput(keys, 0);
@@ -2152,12 +2174,24 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
     }
 
     private void hideKb() {
-        kbWanted = false;
-        modBar.setVisibility(View.GONE);
+        finishTyping();
         InputMethodManager imm = getSystemService(InputMethodManager.class);
         if (imm != null) imm.hideSoftInputFromWindow(keys.getWindowToken(), 0);
         keys.clearFocus();
-        stage.setViewport(root.getWidth(), root.getHeight());
+        if(kbHeight==0)updateTypingViewport();
+    }
+
+    private void finishTyping(){
+        kbWanted = false;
+        modsOff();
+        modBar.setVisibility(View.GONE);
+        refreshControls(false);
+    }
+
+    private void updateTypingViewport(){
+        if(root.getWidth()==0 || root.getHeight()==0)return;
+        int bottom=kbWanted ? Math.max(barBottom,kbHeight)+modBar.getHeight() : kbHeight;
+        stage.setViewport(root.getWidth(),Math.max(1,root.getHeight()-bottom));
     }
 
     private void onKeyboardHeight(int kb) {
@@ -2165,67 +2199,67 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         boolean closed = kb == 0 && kbHeight > 0;
         boolean changed = kb != kbHeight;
         kbHeight = kb;
-        modBar.setTranslationY(-kb);
-        if (closed && kbWanted) {
-            // Клавиатуру убрали кнопкой системы — прячем и свою строку.
-            kbWanted = false;
-            modBar.setVisibility(View.GONE);
-        }
+        modBar.setTranslationY(-Math.max(barBottom,kb));
+        if(!changed)return;
+        if(closed && kbWanted){
+            // Системная кнопка или жест скрытия клавиатуры.
+            finishTyping();
+            keys.clearFocus();
+        } else refreshControls(false);
         root.post(() -> {
-            int rowH = modBar.getVisibility() == View.VISIBLE ? modBar.getHeight() : 0;
-            stage.setViewport(root.getWidth(), Math.max(1, root.getHeight() - kbHeight - rowH));
-            if (opened) stage.panToCursor();
-            // Круглые кнопки — над рядом клавиш; убрали клавиатуру — на свои места.
-            if (changed) layoutFabs(true);
+            updateTypingViewport();
+            if (opened && kbHeight>0) stage.panToCursor();
         });
     }
 
     // ---------- панель ----------
 
     private void openPanel() {
-        if (kbWanted) hideKb();
+        hideGestureHint();
+        if(stripStyle()!=PanelPrefs.BUTTON){openMore();return;}
+        padHid=false;
+        quickOpen=true;
         more.setVisibility(View.GONE);
         fitPanel();
-        slideIn(panel);
-        veil.setVisibility(View.VISIBLE);
-        // Из правого нижнего угла кнопки легли бы на панель — поднимаем над ней. Высоту
-        // меряем сами: до первого показа у панели её ещё нет.
-        panel.measure(View.MeasureSpec.makeMeasureSpec(root.getWidth(), View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
-        panelH = panel.getMeasuredHeight();
-        layoutFabs(true);
-        fabIcon.setBackground(Ui.icon(this, R.drawable.ic_x, Ui.TEXT, Ui.dp(this, 24)));
-        fab.setContentDescription("Закрыть панель");
+        // Рабочий стол вокруг быстрых действий остаётся доступным для ввода.
+        veil.setVisibility(View.GONE);
+        refreshControls(false);
     }
-
-    private void openMore() {
-        // Круглая кнопка лежит поверх всего и закрывала пункты открытой панели.
-        fab.setVisibility(View.GONE);
-        micFab.setVisibility(View.GONE);
-        panel.setVisibility(View.GONE);
-        fitPanel();
-        onZoomChanged();
-        // Лист живёт всё время просмотра и помнил, докуда его пролистали: открыл снова —
-        // а «Картинка» вверху уже не видна, и кажется, что пункты пропали. Меню открывается
-        // с начала, как лист действий в Telegram и меню сеанса в Moonlight.
-        moreScroll.scrollTo(0, 0);
-        slideIn(more);
+    private void openMore() { openPage(""); }
+    private void openPage(String name) {
+        hideGestureHint();
+        if(kbWanted)hideKb();
+        padHid=false;
+        currentPage=name;
+        LinearLayout content=pages.get(name);
+        if(content==null){closePanels();return;}
+        if("Панель и быстрые действия".equals(name) && content.getChildCount()==0)
+            PanelPrefs.editor(content,store,this::fitPanel);
+        if("Качество видео".equals(name)){onZoomChanged();drawQuality();}
+        pageTitle.setText(name.isEmpty()?"Трансляция":name);
+        pageBack.setVisibility(name.isEmpty()?View.GONE:View.VISIBLE);
+        pageTitle.setPadding(name.isEmpty()?Ui.dp(this,12):0,0,0,0);
+        moreScroll.removeAllViews();
+        moreScroll.addView(content,new ScrollView.LayoutParams(-1,-2));
+        moreScroll.scrollTo(0,0);
         veil.setVisibility(View.VISIBLE);
+        if(more.getVisibility()!=View.VISIBLE)slideIn(more);
+        refreshControls(false);
+        ui.removeCallbacks(qLive);
+        if(qAdvOpen && "Качество видео".equals(name))qLive.run();
     }
-
     private void closePanels() {
-        padHid = false;
-        fab.setVisibility(View.VISIBLE);
-        micFab.setVisibility(micFabShown() ? View.VISIBLE : View.GONE);
-        panel.setVisibility(View.GONE);
+        padHid=false;
+        // При возврате из «Ещё» не теряем открытую сетку. Крестик самой сетки и Назад сворачивают её.
+        quickOpen=quickOpen && more.getVisibility()==View.VISIBLE && stripStyle()==PanelPrefs.BUTTON && !touchOn;
+        currentPage="";
+        more.animate().cancel();
         more.setVisibility(View.GONE);
-        // Лист могли утянуть пальцем вниз (dragMore) — в следующий раз он выезжает целиком.
         more.setTranslationY(0);
         veil.setVisibility(View.GONE);
-        layoutFabs(true);
-        // Вместо крестика — снова «≡», или синяя мышь, если ждём касания для правого щелчка.
-        setRightArmed(rightArmed);
-        fab.setContentDescription("Панель");
+        ui.removeCallbacks(qLive);
+        fitPanel();
+        refreshControls(!quickOpen);
     }
 
     private void slideIn(View v) {
@@ -2237,7 +2271,8 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
 
     private void onBack() {
         if (kbWanted) hideKb();
-        else if (more.getVisibility() == View.VISIBLE || panel.getVisibility() == View.VISIBLE) closePanels();
+        else if (more.getVisibility()==View.VISIBLE && !currentPage.isEmpty()) openMore();
+        else if (more.getVisibility()==View.VISIBLE || quickOpen) closePanels();
         else if (touch != null && touch.editing()) touch.endEdit();     // Назад в редакторе кнопок — как «Готово»
         else if (touch != null && touch.coaching()) touch.endCoach();   // и под подсказкой — закрыть её
         else openPanel();
@@ -2247,11 +2282,9 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
     @Override public void onBackPressed() { onBack(); }
 
     private void askDisconnect() {
-        Ui.show(new AlertDialog.Builder(this)
-                .setTitle("Отключиться от «" + pcName + "»?")
-                .setMessage("Картинка и управление остановятся. Подключиться снова можно из списка.")
-                .setPositiveButton("Отключиться", (d, w) -> finish())
-                .setNegativeButton("Остаться", null));
+        new MenuDialog(this, R.drawable.ic_disconnect, "Отключиться от ПК?")
+                .message("Трансляция и управление компьютером «" + pcName + "» остановятся. Войти снова можно из списка.")
+                .destructive("Отключиться", this::finish).close("Остаться").open();
     }
 
     // ---------- звук ----------
@@ -2407,7 +2440,10 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
                 }
                 case MotionEvent.ACTION_UP:
                     ui.removeCallbacks(talk);
-                    if (drag[0]) saveSpot(v, "mic");
+                    if (drag[0]) {
+                        saveSpot(v, "mic");
+                        layoutFabs(false);
+                    }
                     else if (micHold) {
                         if (talking[0]) {
                             talking[0] = false;
@@ -2443,11 +2479,11 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
             toggleMic();
             closePanels();
         });
-        micPlaceSeg = segBlock(items, R.drawable.ic_mic_button, "Кнопка микрофона", new String[] { "На экране", "В меню" },
+        micPlaceSeg = segBlock(items, 20, R.drawable.ic_mic_button, "Кнопка микрофона", new String[] { "На экране", "В меню" },
                 new String[] { "Кнопка микрофона — на экране, её можно перетащить", "Кнопка микрофона — здесь, в «Ещё»" },
                 micMenu ? 1 : 0, k -> { if ((k == 1) != micMenu) toggleMicPlace(); });
         micLockRow = row(items, R.drawable.ic_lock, "Закрепить кнопку", Ui.TEXT, this::toggleMicLock);
-        micModeSeg = segBlock(items, R.drawable.ic_finger, "Как включать микрофон", new String[] { "Нажал — включён", "Пока держу" },
+        micModeSeg = segBlock(items, 20, R.drawable.ic_finger, "Как включать микрофон", new String[] { "Нажал — включён", "Пока держу" },
                 new String[] { "Нажал — микрофон включён, нажал ещё раз — выключен", "Держи кнопку — компьютер слышит, отпустил — нет" },
                 micHold ? 1 : 0, k -> { if ((k == 1) != micHold) toggleMicMode(); });
         // Волны, а не динамик: динамик уже у «Звука» на панели.
@@ -2471,6 +2507,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
     }
 
     private void drawMic() {
+        if(kbWanted || kbHeight>0)refreshControls(false);
         // Заглушённый системой — не синий и перечёркнутый: компьютер его не слышит.
         boolean live = micOn && !micBusy;
         if (micFab != null) {
@@ -2483,7 +2520,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         if (micRow == null) return;
         micRow.setText(!micOn ? "Микрофон: выключен" : micBusy ? "Микрофон: занят другим приложением" : "Микрофон: включён");
         drawToggle(micRow, R.drawable.ic_mic, "Микрофон", micOn);
-        micRow.setVisibility(micMenu ? View.VISIBLE : View.GONE);
+        micRow.setVisibility(micMenu || touchOn ? View.VISIBLE : View.GONE);
         micPlaceSeg.accept(micMenu ? 1 : 0);
         drawToggle(micLockRow, R.drawable.ic_lock, "Закрепить кнопку", micLock);
         micModeSeg.accept(micHold ? 1 : 0);
@@ -2686,21 +2723,18 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
 
     /** Разрешение на микрофон запрещено насовсем — путь к нему в настройках приложения. */
     private void micPermSettings() {
-        Ui.show(new AlertDialog.Builder(this)
-                .setTitle("Микрофон запрещён")
-                .setMessage("Телефон больше не спрашивает сам. В настройках приложения открой "
-                        + "«Разрешения» → «Микрофон» и выбери «Разрешить только во время использования», "
-                        + "потом вернись и нажми кнопку микрофона ещё раз.")
-                .setPositiveButton("Открыть настройки", (d, w) -> {
+        new MenuDialog(this, R.drawable.ic_mic, "Нужен доступ к микрофону")
+                .message("Открой «Разрешения» → «Микрофон» и разреши доступ во время использования. "
+                        + "Вернись в трансляцию и снова нажми кнопку микрофона.")
+                .primary("Открыть настройки", () -> {
                     try {
                         startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                                 Uri.parse("package:" + getPackageName())));
                     } catch (RuntimeException e) {
                         Zhurnal.w("микрофон: настройки приложения не открылись — " + e);
-                        tip("Не открылось — найди «Рядом» в настройках телефона, раздел «Приложения»");
+                        tip("В настройках телефона открой «Приложения» → «Компьютер рядом»");
                     }
-                })
-                .setNegativeButton("Отмена", null));
+                }).close("Отмена").open();
     }
 
     // ---------- геймпад ----------
@@ -2746,9 +2780,10 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
             padSeen = true;
             drawPadRow();
         }
-        if (fab.getVisibility() == View.VISIBLE && panel.getVisibility() != View.VISIBLE
+        if (!quickOpen && (fab.getVisibility()==View.VISIBLE || panel.getVisibility()==View.VISIBLE)
                 && more.getVisibility() != View.VISIBLE) {
             padHid = true;
+            panel.setVisibility(View.GONE);
             fab.setVisibility(View.GONE);
             micFab.setVisibility(View.GONE);
         }
@@ -2756,14 +2791,10 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
 
     private void padShowFabs() {
         if (!padHid) return;
-        padHid = false;
-        if (more.getVisibility() == View.VISIBLE) return;      // при открытом «Ещё» их и так нет
-        fab.setVisibility(View.VISIBLE);
-        micFab.setVisibility(micFabShown() ? View.VISIBLE : View.GONE);
-        layoutFabs(false);
+        padHid=false;
+        refreshControls(false);
     }
 
-    /** «Всё отпущено» и моторы стоп: свернули приложение, ушёл фокус, отключился геймпад. */
     private void padRelease() {
         pad.reset();
         pad.rumble(0, 0);
@@ -2882,11 +2913,9 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
             @Override public void savePlaces(String key, String json) { store.putStr("tp_places:" + key, json); }
 
             @Override public void onEditReset() {
-                Ui.show(new AlertDialog.Builder(ViewActivity.this)
-                        .setTitle("Вернуть кнопки на места?")
-                        .setMessage("Все кнопки встанут на прежние места в прежнем размере, скрытые снова появятся.")
-                        .setPositiveButton("Сбросить", (d, w) -> touch.resetPlaces())
-                        .setNegativeButton("Отмена", null));
+                new MenuDialog(ViewActivity.this, R.drawable.ic_move, "Сбросить расположение?")
+                        .message("Кнопки вернутся на исходные места и примут прежний размер. Скрытые кнопки появятся снова.")
+                        .destructive("Сбросить", () -> touch.resetPlaces()).close("Отмена").open();
             }
 
             @Override public void onEditDone() {
@@ -2937,6 +2966,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
     private void toggleTouch() {
         touchOn = !touchOn;
         store.putBool("touchpad", touchOn);
+        drawMic();
         drawToggle(touchRow, R.drawable.ic_gamepad, "Сенсорный геймпад", touchOn);
         touch.setVisibility(touchOn ? View.VISIBLE : View.GONE);
         // Боком, пока он на экране; выключили — как повернёт сам человек.
@@ -3001,14 +3031,13 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(0, Ui.dp(this, 4), 0, 0);
-        final AlertDialog[] dlg = new AlertDialog[1];
+        MenuDialog dialog = new MenuDialog(this, R.drawable.ic_gamepad, "Сенсорный геймпад");
 
-        section(box, "Руль", false);
         final IntConsumer[] steerSeg = new IntConsumer[1], lockSeg = new IntConsumer[1], travelSeg = new IntConsumer[1];
         String[] notes = STEER_NOTES.clone();
         if (!tilt.usable()) notes[0] = "В этом телефоне нет датчика наклона — руль работает ползунком";
         final View[] sens = new View[2];
-        steerSeg[0] = segBlock(box, R.drawable.ic_steering_wheel, "Чем рулить", STEER_NAMES, notes,
+        steerSeg[0] = segBlock(box, 0, R.drawable.ic_steering_wheel, "Чем рулить", STEER_NAMES, notes,
                 tpSteer, k -> {
                     tpSteer = k;
                     store.putLong("tp_steer", k);
@@ -3016,7 +3045,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
                     showSens(sens);
                     touchSync();
                 });
-        lockSeg[0] = segBlock(box, R.drawable.ic_settings, "Полный поворот при наклоне",
+        lockSeg[0] = segBlock(box, 0, R.drawable.ic_settings, "Полный поворот при наклоне",
                 new String[] { "20°", "30°", "40°", "50°" },
                 new String[] { "Очень чутко: хватает лёгкого наклона", "Обычно", "Спокойнее: наклонять нужно сильнее",
                         "Плавно: для точной езды" },
@@ -3027,7 +3056,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
                     lockSeg[0].accept(k);
                 });
         sens[0] = box.getChildAt(box.getChildCount() - 1);
-        travelSeg[0] = segBlock(box, R.drawable.ic_settings, "Ход ползунка",
+        travelSeg[0] = segBlock(box, 0, R.drawable.ic_settings, "Ход ползунка",
                 new String[] { "Короткий", "Средний", "Длинный" },
                 new String[] { "До упора — чуть-чуть пальцем", "Обычно", "Точнее: вести пальцем дальше" },
                 tpTravel, k -> {
@@ -3039,10 +3068,10 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         sens[1] = box.getChildAt(box.getChildCount() - 1);
         showSens(sens);
 
-        section(box, "Педали", true);
+        MenuUi.section(box, "Педали");
         final IntConsumer[] pedalSeg = new IntConsumer[1];
-        pedalSeg[0] = segBlock(box, R.drawable.ic_chevrons_up, "Газ и тормоз", new String[] { "Плавно", "До упора" },
-                new String[] { "Чем выше палец на педали, тем сильнее; верхняя половина — до упора",
+        pedalSeg[0] = segBlock(box, 0, R.drawable.ic_chevrons_up, "Газ и тормоз", new String[] { "Плавно", "До упора" },
+                new String[] { "Веди палец вверх, чтобы нажать сильнее. В верхней половине педаль нажата до упора.",
                         "Любое касание — педаль до упора" },
                 tpPedal, k -> {
                     tpPedal = k;
@@ -3051,9 +3080,9 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
                     pedalSeg[0].accept(k);
                 });
 
-        section(box, "Вид", true);
+        MenuUi.section(box, "Вид");
         final IntConsumer[] sizeSeg = new IntConsumer[1], opSeg = new IntConsumer[1];
-        sizeSeg[0] = segBlock(box, R.drawable.ic_maximize, "Размер кнопок",
+        sizeSeg[0] = segBlock(box, 0, R.drawable.ic_maximize, "Размер кнопок",
                 new String[] { "Мелкие", "Средние", "Крупные" },
                 new String[] { "Меньше всего закрывают игру", "Обычно", "Проще попадать пальцем" },
                 (int) store.lnum("tp_size", 1), k -> {
@@ -3061,7 +3090,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
                     sizeSeg[0].accept(k);
                     applyLook();
                 });
-        opSeg[0] = segBlock(box, R.drawable.ic_settings, "Прозрачность кнопок",
+        opSeg[0] = segBlock(box, 0, R.drawable.ic_settings, "Прозрачность кнопок",
                 new String[] { "Слабая", "Средняя", "Сильная" },
                 new String[] { "Кнопки хорошо видны", "Игру видно сквозь кнопки", "Кнопки почти незаметны, пока их не трогаешь" },
                 (int) store.lnum("tp_op", 1), k -> {
@@ -3070,25 +3099,21 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
                     applyLook();
                 });
 
-        section(box, "Расположение", true);
-        row(box, R.drawable.ic_move, "Изменить расположение кнопок", Ui.TEXT, () -> {
-            if (dlg[0] != null) dlg[0].dismiss();
+        MenuUi.section(box, "Расположение");
+        LinearLayout layout = MenuUi.card(box);
+        MenuUi.row(layout, R.drawable.ic_move, "Изменить расположение кнопок", () -> {
+            dialog.dismiss();
             touch.startEdit();
             // Плашка «Подключаюсь» висит как раз над верхней панелью редактора — на время правки прячем.
             plaque.setAlpha(0f);
             tip("Перетаскивай кнопки пальцем. Нажми на кнопку — появятся размер и «Скрыть»");
         });
-        row(box, R.drawable.ic_help, "Подсказка по управлению", Ui.TEXT, () -> {
-            if (dlg[0] != null) dlg[0].dismiss();
+        MenuUi.row(layout, R.drawable.ic_help, "Подсказка по управлению", () -> {
+            dialog.dismiss();
             touch.showCoach();
             plaque.setAlpha(0f);
         });
-        ScrollView sc = new ScrollView(this);
-        sc.addView(box);
-        dlg[0] = Ui.show(new AlertDialog.Builder(this)
-                .setTitle("Сенсорный геймпад")
-                .setView(sc)
-                .setPositiveButton("Готово", null));
+        dialog.content(box).close("Готово").open();
     }
 
     /**
@@ -3097,10 +3122,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
      * из строки над клавиатурой действуют и здесь (Shift+F5 и т. п.).
      */
     private void showFKeys() {
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        int pad = Ui.dp(this, 16);
-        box.setPadding(pad, Ui.dp(this, 8), pad, 0);
+        LinearLayout box = MenuUi.column(this);
         for (int r = 0; r < 3; r++) {
             LinearLayout line = new LinearLayout(this);
             for (int c = 0; c < 4; c++) {
@@ -3109,9 +3131,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
             }
             box.addView(line, new LinearLayout.LayoutParams(-1, -2));
         }
-        TextView snd = Ui.text(this, "Звук и музыка на компьютере", 14, Ui.TEXT2, false);
-        snd.setPadding(Ui.dp(this, 4), Ui.dp(this, 16), 0, Ui.dp(this, 4));
-        box.addView(snd);
+        MenuUi.section(box, "Звук и воспроизведение");
         LinearLayout vol = new LinearLayout(this);
         fkBtn(vol, "Тише", () -> cmd("c=v&k=174&m="));
         fkBtn(vol, "Без звука", () -> cmd("c=v&k=173&m="));
@@ -3122,16 +3142,18 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         fkBtn(med, "Пауза", () -> cmd("c=v&k=179&m="));
         fkBtn(med, "Дальше", () -> cmd("c=v&k=176&m="));
         box.addView(med, new LinearLayout.LayoutParams(-1, -2));
-        Ui.show(new AlertDialog.Builder(this)
-                .setTitle("Клавиши")
-                .setView(box)
-                .setPositiveButton("Готово", null));
+        new MenuDialog(this, R.drawable.ic_keyboard, "Клавиши ПК").content(box).close("Готово").open();
     }
 
     private void fkBtn(LinearLayout into, String label, Runnable r) {
         TextView b = Ui.button(this, label, false);
+        b.setPadding(Ui.dp(this, 2), Ui.dp(this, 4), Ui.dp(this, 2), Ui.dp(this, 4));
+        b.setMinHeight(Ui.dp(this, 48));
+        b.setMaxLines(label.startsWith("F") ? 1 : 2);
+        b.setHorizontallyScrolling(false);
+        b.setAutoSizeTextTypeUniformWithConfiguration(12, 15, 1, TypedValue.COMPLEX_UNIT_SP);
         b.setOnClickListener(v -> { Ui.buzz(this); r.run(); });
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, Ui.dp(this, 48), 1f);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -1, 1f);
         int m = Ui.dp(this, 3);
         lp.setMargins(m, m, m, m);
         into.addView(b, lp);
@@ -3224,18 +3246,28 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
     // Все жесты Stage.onTouchEvent, в словах страницы («касание», «правый щелчок»). Без
     // «удержи и веди» не догадаться, как сдвинуть окно или выделить текст. Прокрутка и щипок —
     // разными строками: вместе строка не влезала в ширину и рвалась после «щипок —».
-    private static final String GESTURES = "Касание — щелчок\nДва касания — двойной щелчок\n"
-            + "Касание двумя пальцами — правый щелчок\nУдержи и отпусти — правый щелчок\n"
-            + "Удержи и веди — перетащить\nДва пальца — прокрутка\nЩипок — приближение\n"
-            + "Три пальца — клавиатура";
-
     private final Runnable hintHide = () -> hint.animate().alpha(0f).setDuration(250)
             .withEndAction(() -> hint.setVisibility(View.GONE)).start();
 
+    private void hideGestureHint() {
+        ui.removeCallbacks(hintHide);
+        hint.animate().cancel();
+        hint.setVisibility(View.GONE);
+    }
+
+    private void gestureGuide() {
+        hideGestureHint();
+        LinearLayout guide = MenuUi.column(this);
+        MenuUi.gestures(guide);
+        new MenuDialog(this, R.drawable.ic_finger, "Жесты").content(guide).close("Готово").open();
+    }
+
     private void showGestures() {
+        if (kbWanted || quickOpen || more.getVisibility() == View.VISIBLE || touchOn) return;
         hint.animate().cancel();
         hint.setAlpha(1f);
         hint.setVisibility(View.VISIBLE);
+        store.putBool("gestures", true);
         ui.removeCallbacks(hintHide);
         ui.postDelayed(hintHide, 8000);
     }
@@ -3763,31 +3795,30 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
     /** Обновлять автоматически выключено — как раньше: карточка «Есть новая версия — Обновить». */
     private void showUpdate(Url u, Map<String, Object> info) {
         if (updCard != null || isFinishing()) return;
-        LinearLayout c = new LinearLayout(this);
-        c.setOrientation(LinearLayout.HORIZONTAL);
-        c.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout c = MenuUi.column(this);
         int p = Ui.dp(this, 12);
-        c.setPadding(Ui.dp(this, 16), p, Ui.dp(this, 6), p);
+        c.setPadding(p, p, p, p);
         c.setBackground(Ui.round(0xF217191D, Ui.dp(this, 18)));
         c.setElevation(Ui.dp(this, 6));
         String nm = Json.str(info, "name", "");
-        updCardIdle = "Есть новая версия" + (nm.isEmpty() ? "" : " " + nm);
-        TextView t = Ui.text(this, updCardIdle, 15, Ui.TEXT, false);
-        c.addView(t, new LinearLayout.LayoutParams(0, -2, 1f));
+        updCardIdle = nm.isEmpty() ? "Доступно обновление" : "Доступна версия " + nm;
+        LinearLayout head = MenuUi.line(this);
+        TextView t = Ui.text(this, updCardIdle, 15, Ui.TEXT, true);
+        t.setCompoundDrawablePadding(Ui.dp(this, 10));
+        t.setCompoundDrawablesRelative(Ui.icon(this, R.drawable.ic_download, Ui.ACCENT_TEXT, Ui.dp(this, 21)), null, null, null);
+        t.setGravity(Gravity.CENTER_VERTICAL);
+        t.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        head.addView(t, new LinearLayout.LayoutParams(0, -2, 1f));
         updCardText = t;
+        head.addView(MenuUi.iconButton(this, R.drawable.ic_x, "Скрыть обновление", () -> root.removeView(c)));
+        c.addView(head, MenuUi.lp(-1, -2));
         TextView go = Ui.button(this, "Обновить", true);
-        go.setMinHeight(Ui.dp(this, 44));
-        c.addView(go, new LinearLayout.LayoutParams(-2, -2));
-        FrameLayout x = new FrameLayout(this);
-        View xi = new View(this);
-        xi.setBackground(Ui.icon(this, R.drawable.ic_x, Ui.TEXT2, Ui.dp(this, 22)));
-        x.addView(xi, new FrameLayout.LayoutParams(Ui.dp(this, 22), Ui.dp(this, 22), Gravity.CENTER));
-        x.setContentDescription("Скрыть");
-        x.setOnClickListener(v -> { root.removeView(c); });
-        c.addView(x, new LinearLayout.LayoutParams(Ui.dp(this, 44), Ui.dp(this, 44)));
+        go.setMinHeight(Ui.dp(this, 46));
+        c.addView(go, MenuUi.lp(-1, -2));
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        lp.topMargin = Ui.dp(this, 16);
-        lp.leftMargin = lp.rightMargin = Ui.dp(this, 16);
+        lp.topMargin = safeT + Ui.dp(this, 12);
+        lp.leftMargin = safeL + Ui.dp(this, 16);
+        lp.rightMargin = safeR + Ui.dp(this, 16);
         root.addView(c, root.indexOfChild(veil), lp);
         updCard = c;
         go.setOnClickListener(v -> {
