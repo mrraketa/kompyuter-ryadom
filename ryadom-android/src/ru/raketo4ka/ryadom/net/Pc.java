@@ -24,7 +24,7 @@ public final class Pc {
     // Шлём его при новом входе: компьютер обновит ту же запись об этом телефоне.
     public String prev = "";
     public long last;
-    public boolean videoCursorOnly; // Встроенная в видео стрелка, отдельно для каждого ПК.
+    public int cursorMode = Cursor.PHONE; // Отдельно для каждого ПК.
     public long lastConnection; // Только подтверждённая связь. last меняется и при неудачной попытке.
     // Этот компьютер хоть раз подтвердил себя подписью при поиске: значит, на нём
     // новая программа, и ответ без подписи от его адреса — уже не он (docs/poisk.md).
@@ -175,7 +175,8 @@ public final class Pc {
         m.put("prev", prev);
         m.put("last", (double) last);
         if (lastConnection > 0) m.put("connected", (double) lastConnection);
-        if (videoCursorOnly) m.put("videoCursorOnly", true);
+        if (cursorMode == Cursor.PC) m.put("videoCursorOnly", true); // Совместимость с 0.64.
+        if (cursorMode == Cursor.BOTH) m.put("bothCursors", true);
         if (sig) m.put("sig", true);
         if (linked) m.put("linked", true);
         if (training) m.put("training", true);
@@ -189,7 +190,8 @@ public final class Pc {
         p.prev = Json.str(m, "prev", "");
         p.last = Json.num(m, "last", 0);
         p.lastConnection = Json.num(m, "connected", 0);
-        p.videoCursorOnly = Boolean.TRUE.equals(m.get("videoCursorOnly"));
+        p.cursorMode = Boolean.TRUE.equals(m.get("videoCursorOnly")) ? Cursor.PC
+                : Boolean.TRUE.equals(m.get("bothCursors")) ? Cursor.BOTH : Cursor.PHONE;
         p.sig = Json.num(m, "sig", 0) != 0;
         p.linked = Json.num(m, "linked", 0) != 0;
         p.training = Boolean.TRUE.equals(m.get("training"));

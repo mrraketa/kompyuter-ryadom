@@ -62,7 +62,7 @@ public final class CursorCheck {
         Cursor c = link.cursor;
         int[] redraws = {0};
         link.setListener(() -> redraws[0]++);
-        check(!c.shouldDraw(false), "no position");
+        check(!c.shouldDraw(Cursor.PHONE), "no position");
         class Peer {
             void send(String s) throws java.io.IOException {
                 link.onMessage(null, new Ws.Msg(true, s.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
@@ -70,44 +70,62 @@ public final class CursorCheck {
         }
         Peer pc = new Peer();
         pc.send("p 100 200 1280 720 0 1");
-        check(c.shouldDraw(false) && !c.shouldDraw(true), "auto and video only");
+        check(c.shouldDraw(Cursor.PHONE) && !c.shouldDraw(Cursor.PC), "phone and video only");
         pc.send("p 100 200 1280 720 0 0");
-        check(!c.shouldDraw(false) && c.known() && redraws[0] == 2, "hide at rest");
+        check(!c.shouldDraw(Cursor.PHONE) && c.known() && redraws[0] == 2, "hide at rest");
         c.move(6, -2);
-        check(c.x() == 106 && !c.shouldDraw(false) && c.takeMove() != null, "hidden movement");
+        check(c.x() == 106 && !c.shouldDraw(Cursor.PHONE) && c.takeMove() != null, "hidden movement");
         pc.send("p 106 198 1280 720 1 0");
-        check(c.pending() == 0 && !c.shouldDraw(false), "hidden ack");
+        check(c.pending() == 0 && !c.shouldDraw(Cursor.PHONE), "hidden ack");
         c.setAbs(150, 210);
-        check(!c.shouldDraw(false), "tap must not reveal");
+        check(!c.shouldDraw(Cursor.PHONE), "tap must not reveal");
         pc.send("p 150 210 1280 720 1 1");
-        check(c.shouldDraw(false) && !c.shouldDraw(true) && c.x() == 150, "restore");
+        check(c.shouldDraw(Cursor.PHONE) && !c.shouldDraw(Cursor.PC) && c.x() == 150, "restore");
         pc.send("p 150 210 1280 720 1 0");
         pc.send("p 150 210 1280 720 1");
-        check(c.shouldDraw(false), "legacy peer with sequence");
+        check(c.shouldDraw(Cursor.PHONE), "legacy peer with sequence");
         pc.send("p 150 210 1280 720 1 0");
         pc.send("p 150 210 1280 720");
-        check(c.shouldDraw(false) && !c.shouldDraw(true), "oldest peer");
+        check(c.shouldDraw(Cursor.PHONE) && !c.shouldDraw(Cursor.PC), "oldest peer");
         pc.send("p 150 210 1280 720 1 0");
         c.resetSeq();
-        check(!c.shouldDraw(false), "do not flash on reconnect");
+        check(!c.shouldDraw(Cursor.PHONE), "do not flash on reconnect");
         pc.send("p 150 210 1280 720 0 1");
-        check(c.shouldDraw(false), "reconnect");
+        check(c.shouldDraw(Cursor.PHONE), "reconnect");
     }
 
     private static void savedMode() {
         java.util.List<Pc> list = Pc.listFromJson("[{\"name\":\"A\"},{\"name\":\"B\"}]");
-        check(list.size() == 2 && !list.get(0).videoCursorOnly, "legacy cursor default");
-        list.get(0).videoCursorOnly = true;
+        check(list.size() == 2 && list.get(0).cursorMode == Cursor.PHONE, "legacy default");
+        check(Pc.listFromJson("[{\"videoCursorOnly\":true}]").get(0).cursorMode == Cursor.PC, "upgrade 0.64");
+        list.get(0).cursorMode = Cursor.PC;
         list.get(0).lastConnection = 12345;
+        list.get(1).cursorMode = Cursor.BOTH;
         java.util.List<Pc> loaded = Pc.listFromJson(Pc.listToJson(list));
-        check(loaded.get(0).videoCursorOnly && !loaded.get(1).videoCursorOnly, "separate displays");
+        check(loaded.get(0).cursorMode == Cursor.PC && loaded.get(1).cursorMode == Cursor.BOTH, "separate displays");
         check(loaded.get(0).lastConnection == 12345, "metadata");
         Cursor c = new Cursor();
         c.onServer(12, 24, 1280, 720, 0);
-        check(!c.shouldDraw(loaded.get(0).videoCursorOnly) && c.shouldDraw(loaded.get(1).videoCursorOnly),
-                "one pointer after reopening");
-        loaded.get(0).videoCursorOnly = false;
-        check(!Pc.listFromJson(Pc.listToJson(loaded)).get(0).videoCursorOnly, "back to auto");
+        check(!c.shouldDraw(loaded.get(0).cursorMode) && c.shouldDraw(loaded.get(1).cursorMode), "reopen");
+        loaded.get(0).cursorMode = Cursor.PHONE;
+        check(Pc.listFromJson(Pc.listToJson(loaded)).get(0).cursorMode == Cursor.PHONE, "back to phone");
+        int[] requested = {-1};
+        VideoLink v = new VideoLink(new Session(java.util.Collections.singletonList(new Url(false, "127.0.0.1", 8787)), "localtest"), new VideoLink.Sink() {
+            public int cursorMode() { return requested[0]; }
+            public void onFrame(Frame f) {}
+            public void onTiles(Frame.Tiles t) {}
+            public void onVideoOpen() {}
+        });
+        check(!v.path().contains("cursor="), "old viewer");
+        for (int mode : new int[]{Cursor.PHONE, Cursor.PC, Cursor.BOTH, Cursor.PHONE}) {
+            requested[0] = mode;
+            check(v.path().contains("&cursor=" + (mode == Cursor.PHONE ? 0 : 1)), "server pointer " + mode);
+            check(c.shouldDraw(mode) == (mode != Cursor.PC), "local pointer " + mode);
+            check(!c.shouldDrawServer(mode, false) && c.shouldDrawServer(mode, true) == (mode != Cursor.PHONE),
+                    "shared video " + mode);
+        }
+        c.move(30, 10);
+        check(c.serverX() == 12 && c.serverY() == 24 && c.x() == 42, "prediction is not server position");
     }
 
     public static void main(String[] args) throws java.io.IOException {

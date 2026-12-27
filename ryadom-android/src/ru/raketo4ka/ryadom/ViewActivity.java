@@ -132,6 +132,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
     private volatile Session session;
     private volatile InputLink input;
     private volatile VideoLink video;
+    private volatile int cursorMode = Cursor.PHONE;
     private volatile AudioLink audio;
     private volatile AudioOut aout;
     private VideoDec dec;
@@ -591,6 +592,10 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         Session s = session;
         if (s == null || video != null || !surfaceReady) return;
         VideoLink v = new VideoLink(s, new VideoLink.Sink() {
+            @Override public int cursorMode() { return ViewActivity.this.cursorMode; }
+            @Override public void onSeparateCursor(boolean separate) {
+                if (s == session) stage.setSeparateCursor(separate);
+            }
             private boolean showingTiles;
             // dec.feed завершает копирование в MediaCodec до возврата.
             @Override public boolean borrowFrames() { return true; }
@@ -1289,15 +1294,20 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
                 new String[] { "Палец водит курсор, как по тачпаду ноутбука", "Курсор встаёт туда, куда ткнул" },
                 direct ? 1 : 0, k -> { if ((k == 1) != direct) toggleMode(); });
         Pc savedPc = store.savedWithToken(token);
-        boolean videoOnly = savedPc != null && savedPc.videoCursorOnly;
-        stage.setVideoCursorOnly(videoOnly);
-        cursorSeg = segBlock(items, R.drawable.ic_cursor, "Курсор", new String[] { "Авто", "Только ПК" },
-                new String[] { "Если видишь две стрелки, выбери «Только ПК»",
-                        "Для этого компьютера стрелка телефона скрыта. Если курсор пропал, верни «Авто»" },
-                videoOnly ? 1 : 0, k -> {
-                    stage.setVideoCursorOnly(k == 1);
-                    store.setVideoCursorOnly(token, k == 1);
+        cursorMode = savedPc == null ? Cursor.PHONE : savedPc.cursorMode;
+        stage.setCursorMode(cursorMode);
+        cursorSeg = segBlock(items, R.drawable.ic_cursor, "Курсор", new String[] { "Телефон", "ПК", "Оба" },
+                new String[] { "Быстрая стрелка телефона. Для скрытия стрелки Windows нужна версия ПК 60 или новее",
+                        "Только стрелка Windows, как на мониторе",
+                        "Обе стрелки. При движении курсор Windows может немного отставать" },
+                cursorMode, k -> {
+                    if (k == cursorMode) return;
+                    cursorMode = k;
+                    stage.setCursorMode(k);
+                    store.setCursorMode(token, k);
                     cursorSeg.accept(k);
+                    VideoLink link = video;
+                    if (link != null) link.cursorChanged();
                 });
         row(items, R.drawable.ic_help, "Жесты", Ui.TEXT, () -> { closePanels(); showGestures(); });
         touchRow = row(items, R.drawable.ic_gamepad, "Сенсорный геймпад", Ui.TEXT, this::toggleTouch);
@@ -1903,6 +1913,8 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
             TextView b = Ui.text(this, names[i], 15, Ui.TEXT, true);
             b.setGravity(Gravity.CENTER);
             b.setSingleLine(true);
+            if (icon == R.drawable.ic_cursor && android.os.Build.VERSION.SDK_INT >= 26)
+                b.setAutoSizeTextTypeUniformWithConfiguration(11, 15, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
             b.setMinHeight(Ui.dp(this, 44));
             b.setClickable(true);
             b.setOnClickListener(v -> { Ui.buzz(this); onPick.accept(k); });

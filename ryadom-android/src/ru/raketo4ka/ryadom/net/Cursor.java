@@ -16,14 +16,28 @@ public final class Cursor {
     public Cursor() { this(null); }
     Cursor(Runnable moveReady) { this.moveReady = moveReady; }
     private double curX, curY, tgtX, tgtY;
+    // Последняя подтверждённая позиция Windows до локального предсказания.
+    private double serverX, serverY;
+    public synchronized double serverX() { return serverX; }
+    public synchronized double serverY() { return serverY; }
+    public synchronized boolean shouldDrawServer(int mode, boolean separate) {
+        return separate && known && systemVisible && (mode == PC || mode == BOTH);
+    }
     private int scrW, scrH;
     private boolean tiles;
     private boolean known;
     private boolean systemVisible = true;
 
     /** Отрисовка независима от координат, жестов и подтверждения движений. */
-    public synchronized boolean shouldDraw(boolean videoOnly) {
-        return known && systemVisible && !videoOnly;
+    public static final int PHONE = 0, PC = 1, BOTH = 2;
+
+    // Меняется только источник видео. «ПК» и «Оба» используют один и тот же поток.
+    static int capture(int mode) {
+        return mode == PHONE ? 0 : mode == PC || mode == BOTH ? 1 : -1;
+    }
+
+    public synchronized boolean shouldDraw(int mode) {
+        return known && systemVisible && (mode == PHONE || mode == BOTH);
     }
     /** Накопитель сдвигов, ещё не отправленных (дробные остатки тоже здесь). */
     private double dx, dy;
@@ -51,6 +65,8 @@ public final class Cursor {
     public synchronized void setScreen(int w, int h, boolean tilesMode) {
         if (w <= 0 || h <= 0) return;
         if (scrW > 0 && (w != scrW || h != scrH)) {
+            serverX = serverX * w / scrW;
+            serverY = serverY * h / scrH;
             curX = curX * w / scrW;
             curY = curY * h / scrH;
             tgtX = tgtX * w / scrW;
@@ -77,6 +93,8 @@ public final class Cursor {
                 y = y * scrH / h;
             }
         }
+        serverX = clamp(x, scrW);
+        serverY = clamp(y, scrH);
         double nx = x, ny = y;
         if (s >= 0) {
             while (!pend.isEmpty() && seqLe(pend.peekFirst()[0], s)) pend.pollFirst();

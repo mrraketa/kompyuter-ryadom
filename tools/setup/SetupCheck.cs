@@ -130,6 +130,25 @@ class SetupCheck
         rejected=false;
         try { Invoke(enc,"GdiGrab",30,10,0,800,600,800,600); } catch(ArgumentOutOfRangeException){rejected=true;}
         Check(rejected,"reject out-of-display GDI area");
+        Check((string)Invoke(enc,"CleanGrab",12L,120,0,0,1920,1080,1920,1080) ==
+            "gfxcapture=hmonitor=12:capture_cursor=0:max_framerate=120","phone pointer with cursorless frames");
+        Check(((string)Invoke(enc,"CleanGrab",12L,60,40,30,1280,720,1920,1080)).EndsWith(
+            ":crop_left=40:crop_top=30:crop_right=600:crop_bottom=330"),"phone zoom");
+        Check(Invoke(enc,"CleanGrab",0L,60,0,0,800,600,800,600)==null &&
+            Invoke(enc,"CleanGrab",12L,60,10,0,800,600,800,600)==null,"invalid capture fallback");
+        Check(((string)Invoke(enc,"DesktopGrab",60,"",2)).EndsWith("draw_mouse=1") &&
+              ((string)Invoke(enc,"DesktopGrab",60,"",0)).EndsWith("draw_mouse=0") &&
+              ((string)Invoke(enc,"DesktopGrab",60,"",1)).EndsWith("draw_mouse=0"),"native, legacy, fallback");
+        object aCursor=new object(), bCursor=new object();
+        var requested=enc.GetField("requestedCursor",flags);
+        Invoke(enc,"Who",aCursor,"one",2);
+        Check((int)requested.GetValue(null)==2,"native viewer");
+        Invoke(enc,"Who",bCursor,"two",1);
+        Check((int)requested.GetValue(null)==1,"clean wins on shared capture");
+        Invoke(enc,"Who",bCursor,null,0);
+        Check((int)requested.GetValue(null)==2,"restore native");
+        Invoke(enc,"Who",aCursor,null,0);
+        Check((int)requested.GetValue(null)==0,"no viewer state leaked");
         for(int i=0;i<names.Length;i++)
         {
             Invoke(enc,"Av1Can",i);

@@ -11347,13 +11347,28 @@ static class Enc
     // Кто смотрит и что умеет — для /stat. Один зритель без AV1 держит на H.264
     // всех, и без этого списка не понять, кто именно.
     static readonly Dictionary<object, string> who = new Dictionary<object, string>();
-    public static void Who(object k, string v) { lock (who) { if (v == null) who.Remove(k); else who[k] = v; } }
+    // Один кодер для всех. Старые клиенты сами рисуют курсор и не присылают параметр.
+    public const int Clean = 1, Native = 2;
+    static readonly Dictionary<object,int> cursorRequests = new Dictionary<object,int>();
+    static volatile int requestedCursor, currentCursor;
+    public static bool CursorSeparate { get { return currentCursor == Clean; } }
+    public static void Who(object k, string v, int cursor = 0)
+    {
+        lock (who)
+        {
+            if (v == null) { who.Remove(k); cursorRequests.Remove(k); }
+            else { who[k] = v; cursorRequests[k] = cursor; }
+            bool native = cursorRequests.ContainsValue(Native);
+            requestedCursor = cursorRequests.ContainsValue(Clean) || (native && cursorRequests.ContainsValue(0))
+                ? Clean : native ? Native : 0;
+        }
+    }
     public static string WhoList() { lock (who) return string.Join("; ", new List<string>(who.Values).ToArray()); }
 
     // Состав зрителей сменился — если кодер жмёт не тем кодеком, перезапускаем.
     public static bool CodecStale()
     {
-        return want && Clients > 0 && (WantAv1() && Av1Can(EncIdx)) != Av1Now;
+        return want && Clients > 0 && (currentCursor != requestedCursor || (WantAv1() && Av1Can(EncIdx)) != Av1Now);
     }
 
     static readonly object lk = new object();
@@ -11659,6 +11674,7 @@ static class Enc
             {
                 if (want) return;
                 Kbps = kbps; want = true;
+                currentCursor = requestedCursor;
                 Seq = 0; FirstKey = -1; lastKey = -1; Gen++;
                 my = ++runGen;
                 for (int i = 0; i < Ring; i++) ring[i] = null;
@@ -11985,9 +12001,18 @@ static class Enc
             // и в итоге упирался в самый медленный способ, в процессор.
             int ep = stopEpoch;
             bool got = false;
-            try { got = One(exe, my); }
+            bool gfx = false;
+            try { got = One(exe, my, ref gfx); }
             catch (Exception ex) { LastWhy = "ffmpeg не запустился: " + ex.GetType().Name + ": " + Jr.OneLine(ex.Message); }
             bool deliberate = stopEpoch != ep || Svc.LocalPause;
+            if (gfx && !deliberate && Mine(my))
+            {
+                // Старые Windows, сборки ffmpeg без gfxcapture и неподдерживаемый рабочий стол.
+                // Не помечаем сам кодек и видеокарту неисправными из-за отказа источника.
+                gfxFailedAt = Tk.Now;
+                Jr.Rare("кодер:gfx", 60000, "видео: захват без стрелки недоступен, возвращаю обычный захват");
+                if (!got) { Av1Now = false; continue; }
+            }
             if (got)
             {
                 // Выбор рабочего способа — одной строкой на процесс (и после нового поиска).
@@ -12061,7 +12086,25 @@ static class Enc
         }
     }
 
-    static bool One(string exe, int my)
+    [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(System.Drawing.Point pt, uint flags);
+    static volatile int gfxFailedAt = Tk.Now - 600000;
+    static volatile bool gfxActive;
+    public static void GfxStalled()
+    {
+        if (gfxActive) gfxFailedAt = Tk.Now;
+    }
+    internal static string DesktopGrab(int fr, string area, int cursor)
+    {
+        return "ddagrab=output_idx=0:framerate=" + fr + ":draw_mouse=" + (cursor == Native ? "1" : "0") + area;
+    }
+    internal static string CleanGrab(long monitor, int fr, int x, int y, int w, int h, int sw, int sh)
+    {
+        if (monitor == 0 || x < 0 || y < 0 || w < 2 || h < 2 || x > sw-w || y > sh-h) return null;
+        string src = "gfxcapture=hmonitor=" + unchecked((ulong)monitor) + ":capture_cursor=0:max_framerate=" + fr;
+        if (sw == w && sh == h) return src;
+        return src + ":crop_left=" + x + ":crop_top=" + y + ":crop_right=" + (sw-w-x) + ":crop_bottom=" + (sh-h-y);
+    }
+    static bool One(string exe, int my, ref bool gfx)
     {
         int mr = Math.Max(Floor, Math.Min(100000, Kbps));
         int fr = Math.Max(5, Math.Min(MaxFps, Fps));
@@ -12074,11 +12117,11 @@ static class Enc
             area = ":video_size=" + CropW + "x" + CropH +
                    ":offset_x=" + CropX + ":offset_y=" + CropY;
 
-        // draw_mouse=0 намеренно: курсор рисует телефон у себя, иначе он
-        // опаздывал бы вместе с картинкой и палец ощущался бы вязким.
-        // High-профиль: жмёт заметно лучше constrained baseline и поддержан
-        // аппаратно всеми телефонами последних лет.
-        string grab = "ddagrab=output_idx=0:framerate=" + fr + ":draw_mouse=0" + area;
+        // Desktop Duplication иногда уже содержит системную стрелку даже при draw_mouse=0.
+        // Для быстрой стрелки телефона исключаем курсор в Windows Graphics Capture.
+        // На мониторе, экране входа и в настройках мыши ничего не меняем.
+        int cursor = currentCursor;
+        string grab = DesktopGrab(fr, area, cursor);
         int idx = EncIdx;
         if (idx == GdiIndex) fr = Math.Min(30, fr);
         bool av1 = WantAv1() && Av1Can(idx);
@@ -12092,8 +12135,18 @@ static class Enc
             int w = Inp.ScreenW, h = Inp.ScreenH;
             bool cropped = CropW > 0 && CropH > 0;
             grab = GdiGrab(fr, cropped ? CropX : 0, cropped ? CropY : 0, sw0, sh0, w, h);
+            if (cursor == Native) grab = grab.Replace("-draw_mouse 0", "-draw_mouse 1");
             sw0 &= ~1; sh0 &= ~1;
         }
+        else if (cursor == Clean && Svc.DeskName == "Default" && unchecked((uint)(Tk.Now - gfxFailedAt)) >= 60000)
+        {
+            bool cropped = CropW > 0 && CropH > 0;
+            long monitor = MonitorFromPoint(new System.Drawing.Point(0, 0), 1).ToInt64();
+            string clean = CleanGrab(monitor, fr, cropped ? CropX : 0, cropped ? CropY : 0,
+                sw0, sh0, Inp.ScreenW, Inp.ScreenH);
+            if (clean != null) { grab = clean; gfx = true; }
+        }
+        if (Mine(my)) gfxActive = gfx;
         int th = Res == 1 ? 0 : Res == 0 ? (mr < 1500 ? 720 : mr < 4000 ? 1080 : 0) : Res;
         string dn = "";
         OutW = sw0; OutH = sh0;
@@ -12147,9 +12200,9 @@ static class Enc
         // Оставляем время на H.264, даже когда AV1 завис без ошибки.
         // Поиск H.264 на неизвестном железе сохраняет прежний срок.
         bool[] any = new bool[1], wdKill = new bool[1];
-        if (!EncLocked || av1)
+        if (!EncLocked || av1 || gfx)
         {
-            int ticks = av1 ? 20 : 50;
+            int ticks = gfx ? 30 : av1 ? 20 : 50;
             Thread wd = new Thread(delegate()
             {
                 for (int i = 0; i < ticks && !any[0] && Mine(my); i++) Thread.Sleep(100);
@@ -16426,6 +16479,7 @@ static class Srv
     // Пропуск только для проверки на ПК. Не вставлять в страницу и ссылки.
     [ThreadStatic] static string curTok;
     [ThreadStatic] static bool curTs;
+    [ThreadStatic] static int curCursor;
     [ThreadStatic] static bool curVps;
     [ThreadStatic] static Uri curSite;    // внешний адрес запроса для Origin, cookie и CSP
     // Весь заголовок — за 10 секунд от начала соединения (аудит 03.11, С-3).
@@ -16819,6 +16873,7 @@ static class Srv
 
             curTok = null;
             curTs = false;
+            curCursor = 0;
             bool ok;
             string admittedDevice = null;
             if (Gate.PerDev)
@@ -17027,6 +17082,8 @@ static class Srv
                 bool av1 = h264 && cv.Contains(",av1,");
                 curAddr = ipSay;
                 curTs = S(q, "t") == "1";
+                string pointer = S(q, "cursor");
+                curCursor = pointer == "0" ? Enc.Clean : pointer == "1" ? Enc.Native : 0;
                 // Экран под телефон (Vdd): включить его под размер экрана зрителя
                 // до запуска кодера — тот сразу снимет уже его.
                 if (h264) Vdd.Viewer(I(q, "sw", 0), I(q, "sh", 0));
@@ -17660,6 +17717,7 @@ f.addEventListener('input',chk);chk();
         // байте бит 2, в 14..17 — время выхода кадра из кодера, мс (u32 LE). По нему
         // приложение показывает кадры ровно («Плавность», docs\kachestvo.md).
         public bool ts;
+        public int cursor;
         public Queue<InF> fl = new Queue<InF>();
         public long inBytes, acked;
         public int sentN, ackN, keyN, keyAckAt, lastAck, badSince;
@@ -17999,7 +18057,7 @@ f.addEventListener('input',chk);chk();
         // секунды иначе могут потерять единицу, и окно будет врать про «смотрят».
         se.h264 = true;
         if (se.av1ok) Enc.Av1Viewer(1);
-        Enc.Who(se, se.addr + (se.av1ok ? " av1" : " h264"));
+        Enc.Who(se, se.addr + (se.av1ok ? " av1" : " h264"), se.cursor);
         bool joining = Enc.Bump(1) > 1;
         // Пришёл зритель без AV1, а жмём AV1 (или наоборот: все умеют, а жмём
         // H.264) — перезапуск сразу на нужном кодеке; опорный кадр он и даст.
@@ -18022,6 +18080,7 @@ f.addEventListener('input',chk);chk();
             long next = -1;
             int waitingKey = Tk.Now;
             int myGen = Enc.Gen;
+            bool separatePointer = false;
             int keySentAt = 0;
             int waitAt = 0;     // с какой поры ждём следующий кадр от кодера
             int pausedGen = -1, noticeAt = 0;
@@ -18126,6 +18185,7 @@ f.addEventListener('input',chk);chk();
                         else if (Tk.Now - waitAt > 2500 && Tk.Now - Enc.LastRestart > 2500)
                         {
                             waitAt = 0;
+                            Enc.GfxStalled();
                             Jr.Line("видео: 2,5 с без кадра от кодера (" + Enc.EncNow + ") — перезапускаю его");
                             Enc.Restart(Enc.Kbps);
                             continue;
@@ -18245,6 +18305,13 @@ f.addEventListener('input',chk);chk();
                     if (u.Key) { se.keyN = se.sentN; se.keyAckAt = now - 100000; keySentAt = now; }
                 }
                 Enc.NoteAge(age);
+                // Когда захват общий, один зритель может запросить кадры без стрелки.
+                // Остальным новым клиентам отдаём подтверждённую позицию через канал ввода.
+                if (se.cursor == Enc.Native && separatePointer != Enc.CursorSeparate)
+                {
+                    separatePointer = Enc.CursorSeparate;
+                    if (!WsWrite(se, Encoding.ASCII.GetBytes(separatePointer ? "cursor:separate" : "cursor:video"), 1)) break;
+                }
                 if (!WsWrite(se, msg, u.Data, 2)) { WriteFailed(se, "кадра"); break; }
                 next++;
             }
@@ -18279,6 +18346,7 @@ f.addEventListener('input',chk);chk();
         {
             // Простой считаем по часам: без таймера кодера Sleep(2) длится ~15,6 мс, и
             // «раз в 10 с» по счёту вызовов выходило раз в ~78 с (П-9, сторож клиентов).
+            if (se.cursor == Enc.Native && !WsWrite(se, Encoding.ASCII.GetBytes("cursor:separate"), 1)) return;
             int last = -1, still = Tk.Now;
             while (Run && !se.dead)
             {
@@ -18389,6 +18457,7 @@ f.addEventListener('input',chk);chk();
         if (curAddr != null) se.addr = curAddr;
         se.tok = curTok;
         se.ts = curTs;
+        se.cursor = curCursor;
         // Звук выключен или нечем жать — говорим это словом и закрываем. Молча
         // закрытое соединение страница приняла бы за обрыв и стучалась бы снова.
         if (mode == 3 && !Snd.CanServe)
@@ -31578,7 +31647,7 @@ static class Upd
 
     // Номер этой версии. Поднимать при каждой выкладке: tools\podpisat.ps1 берёт
     // его отсюда и номер не больше прошлого подписанного не подписывает.
-    public const int Version = 59;
+    public const int Version = 60;
 
     static bool Verify(byte[] data, byte[] sg, string pub)
     {

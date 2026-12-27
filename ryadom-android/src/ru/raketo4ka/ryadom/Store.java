@@ -7,6 +7,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 
+import ru.raketo4ka.ryadom.net.Cursor;
 import ru.raketo4ka.ryadom.net.Pc;
 import ru.raketo4ka.ryadom.net.Url;
 
@@ -42,12 +43,13 @@ final class Store {
     }
 
     // Не ищем по IP: по тому же адресу может оказаться другой компьютер.
-    synchronized void setVideoCursorOnly(String token, boolean only) {
+    synchronized void setCursorMode(String token, int mode) {
+        if (mode < Cursor.PHONE || mode > Cursor.BOTH) return;
         if (token == null || token.isEmpty()) return;
         List<Pc> all = pcs();
         for (Pc p : all) if (token.equals(p.token)) {
-            if (p.videoCursorOnly != only) {
-                p.videoCursorOnly = only;
+            if (p.cursorMode != mode) {
+                p.cursorMode = mode;
                 savePcs(all);
             }
             return;
@@ -92,7 +94,7 @@ final class Store {
             if (!n.token.equals(hit.token)) {
                 // Новый пропуск: подписью его ещё не проверяли, а пришёл ли он
                 // ссылкой — знает только тот, кто его принёс.
-                if (into == null && !hit.token.isEmpty()) hit.videoCursorOnly = false;
+                if (into == null && !hit.token.isEmpty()) hit.cursorMode = Cursor.PHONE;
                 hit.sig = false;
                 hit.linked = n.linked;
             } else if (!n.linked) hit.linked = false;

@@ -67,6 +67,8 @@ public final class VideoLink extends Link {
          * переподключение: если декодер AV1 сломался, следующий заход — только H.264.
          */
         default boolean wantAv1() { return false; }
+        default int cursorMode() { return -1; }
+        default void onSeparateCursor(boolean separate) {}
     }
 
     private final Sink sink;
@@ -214,11 +216,18 @@ public final class VideoLink extends Link {
         this.sink = sink;
     }
 
+    private volatile int askedCursor = -1;
+    public void cursorChanged() {
+        if (isUp() && askedCursor != Cursor.capture(sink.cursorMode())) reconnect();
+    }
+
     @Override protected String path() {
         boolean av1 = sink.wantAv1();
         askedAv1 = av1;
+        askedCursor = Cursor.capture(sink.cursorMode());
         // t=1 — время кадра для плавного показа; прежний компьютер его не знает и не шлёт.
         return (av1 ? "/wsv?v=h264,av1&t=1" : "/wsv?v=h264&t=1")
+                + (askedCursor < 0 ? "" : "&cursor=" + askedCursor)
                 + (screenW > 0 ? "&sw=" + screenW + "&sh=" + screenH : "");
     }
 
@@ -226,6 +235,7 @@ public final class VideoLink extends Link {
     public static volatile int screenW, screenH;
 
     @Override protected void onOpen(Ws w) {
+        if (askedCursor != Cursor.capture(sink.cursorMode())) { reconnect(w); return; }
         if (sink.borrowFrames()) w.borrowVideoFrames();
         timing.reset();
         gaps.reset();
@@ -233,10 +243,18 @@ public final class VideoLink extends Link {
         openFrames = 0;
         gotFirst = false;
         sink.onVideoOpen();
+        sink.onSeparateCursor(false);
     }
 
     @Override protected void onMessage(Ws w, Ws.Msg m) throws IOException {
-        if (m.text) return;
+        if (m.text) {
+            if (askedCursor == 1 && m.length <= 16) {
+                String signal = m.str();
+                if ("cursor:separate".equals(signal)) sink.onSeparateCursor(true);
+                else if ("cursor:video".equals(signal)) sink.onSeparateCursor(false);
+            }
+            return;
+        }
         // Срок тишины сбрасывают только распознанные кадры с данными.
         long received = Net.now();
         int mark = -1;

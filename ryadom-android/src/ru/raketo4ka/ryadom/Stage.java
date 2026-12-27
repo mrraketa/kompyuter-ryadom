@@ -352,10 +352,16 @@ final class Stage extends FrameLayout {
         }
     }
 
-    // Только внешний вид: координаты и передача движений работают в обоих режимах.
-    private boolean videoCursorOnly;
-    void setVideoCursorOnly(boolean only) {
-        videoCursorOnly = only;
+    // Только внешний вид: координаты и передача движений работают во всех трёх режимах.
+    private int cursorMode;
+    private volatile boolean separateCursor;
+    void setSeparateCursor(boolean separate) {
+        if (separateCursor == separate) return;
+        separateCursor = separate;
+        cursorLayer.postInvalidateOnAnimation();
+    }
+    void setCursorMode(int mode) {
+        cursorMode = mode;
         cursorLayer.invalidate();
     }
     private void drawCursor(Canvas c) {
@@ -364,17 +370,21 @@ final class Stage extends FrameLayout {
         long dt = lastDraw == 0 ? 16 : now - lastDraw;
         lastDraw = now;
         boolean moving = cur.step(dt);
-        if (cur.shouldDraw(videoCursorOnly) && scrW > 0 && curIcon != null && cur.scrW() > 0) {
-            float px = ox + (float) cur.x() * zoom, py = oy + (float) cur.y() * zoom;
-            // Острие стрелки Tabler «pointer» — около (3.3, 3.3) из 24.
-            float tip = curSize * 3.3f / 24f;
-            c.save();
-            c.translate(px - tip, py - tip);
-            curIcon.draw(c);
-            c.restore();
+        if (scrW > 0 && curIcon != null && cur.scrW() > 0) {
+            if (cur.shouldDrawServer(cursorMode, separateCursor)) drawArrow(c, cur.serverX(), cur.serverY());
+            if (cur.shouldDraw(cursorMode)) drawArrow(c, cur.x(), cur.y());
         }
         if (moving) cursorLayer.postInvalidateOnAnimation();
         else lastDraw = 0;
+    }
+    private void drawArrow(Canvas c, double x, double y) {
+        float px = ox + (float) x * zoom, py = oy + (float) y * zoom;
+        // Острие стрелки Tabler «pointer» — около (3.3, 3.3) из 24.
+        float tip = curSize * 3.3f / 24f;
+        c.save();
+        c.translate(px - tip, py - tip);
+        curIcon.draw(c);
+        c.restore();
     }
 
     // ---------- жесты ----------
