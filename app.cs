@@ -11111,19 +11111,31 @@ static class Inp
     [StructLayout(LayoutKind.Sequential)] struct CINFO { public int cbSize; public int flags; public IntPtr hCursor; public int x, y; }
     [DllImport("user32.dll")] static extern bool GetCursorInfo(ref CINFO ci);
 
-    /// Виден ли курсор. Игры с видом от первого лица его прячут — по этому
-    /// программа для ноутбука сама включает захват мыши, как Parsec и Moonlight.
-    public static bool CursorShown()
+    [DllImport("user32.dll", EntryPoint = "LoadCursorW", ExactSpelling = true)]
+    static extern IntPtr LoadCursor(IntPtr module, IntPtr id);
+    // Общий курсор Windows. Освобождать такой дескриптор не нужно.
+    static readonly IntPtr iBeam = LoadCursor(IntPtr.Zero, new IntPtr(32513)); // IDC_IBEAM
+    internal static int CursorKind(int flags, IntPtr handle)
+    {
+        if ((flags & 1) == 0) return 0;
+        return handle != IntPtr.Zero && handle == iBeam ? 2 : 1;
+    }
+    internal static string CursorSuffix(int kind)
+    {
+        // Поле видимости 0/1 остаётся прежним для старых клиентов.
+        return kind == 0 ? "0" : kind == 2 ? "1 i" : "1";
+    }
+    public static int CursorState()
     {
         try
         {
             Svc.Desk();
             CINFO ci = new CINFO();
             ci.cbSize = Marshal.SizeOf(typeof(CINFO));
-            if (!GetCursorInfo(ref ci)) return true;
-            return (ci.flags & 1) != 0;   // CURSOR_SHOWING
+            if (!GetCursorInfo(ref ci)) return 1;
+            return CursorKind(ci.flags, ci.hCursor);
         }
-        catch { return true; }
+        catch { return 1; }
     }
 
     // Время последнего инъецированного ввода. Его шлёт только удалённый клиент
@@ -11563,6 +11575,21 @@ static class Enc
         return type == 6 || type == 7 || type == 8 || type == 9;
     }
 
+    // При GDI каждый кадр копируется через ОЗУ даже при аппаратном сжатии.
+    // Учитываем размер захватываемой области до масштабирования. Ввод идёт отдельно.
+    internal static int BackupFps(int requested, int w, int h)
+    {
+        long pixels = (long)w * h;
+        int limit = pixels > 4096L * 1024 ? 20 : pixels > 1920L * 1080 ? 30 :
+                    pixels > 1280L * 720 ? 45 : 60;
+        return Math.Min(requested, limit);
+    }
+
+    internal static ProcessPriorityClass CapturePriority(bool memoryFrames)
+    {
+        return memoryFrames ? ProcessPriorityClass.Normal : ProcessPriorityClass.High;
+    }
+
     internal static string GdiGrab(int fr, int x, int y, int w, int h, int screenW, int screenH)
     {
         if (w < 2 || h < 2 || x < 0 || y < 0 || x > screenW - w || y > screenH - h)
@@ -11588,6 +11615,7 @@ static class Enc
         // чёткость следующими кадрами, GOP бесконечный.
         int buf = Math.Max(16, mr / Math.Max(1, fr));
         bool memoryFrames = grab.StartsWith("-f gdigrab ", StringComparison.Ordinal);
+        if (memoryFrames) grab = "-filter_threads 1 " + grab;
         if (idx == GdiIndex || (memoryFrames && encKind[idx] == "cpu"))
         {
             // GdiGrab всегда ограничивает область основным монитором.
@@ -12156,9 +12184,10 @@ static class Enc
         }
         // При отказе WGC не возвращаемся к Desktop Duplication в режиме «Телефон».
         // GDI копирует рабочий стол без указателя, а сжатие остаётся аппаратным.
-        if (idx == GdiIndex || (cursor == Clean && !gfx))
+        bool memoryFrames = idx == GdiIndex || (cursor == Clean && !gfx);
+        if (memoryFrames)
         {
-            fr = Math.Min(fr, 60);
+            if (cursor == Clean) fr = BackupFps(fr, sw0, sh0);
             grab = GdiGrab(fr, left, top, sw0, sh0, Inp.ScreenW, Inp.ScreenH);
             if (cursor == Native) grab = grab.Replace("-draw_mouse 0", "-draw_mouse 1");
             sw0 &= ~1; sh0 &= ~1;
@@ -12211,9 +12240,8 @@ static class Enc
             try { so.Dispose(); q.Dispose(); } catch { }
             return false;
         }
-        // Кодер — с высоким приоритетом, как у Sunshine на время стрима: на
-        // загруженном компьютере (игра) он иначе ждёт очереди к процессору.
-        try { if (idx != GdiIndex) q.PriorityClass = ProcessPriorityClass.High; } catch { }
+        // Копирование через GDI не должно вытеснять приложения и ввод на ПК.
+        try { q.PriorityClass = CapturePriority(memoryFrames); } catch { }
 
         // Оставляем время на H.264, даже когда AV1 завис без ошибки.
         // Поиск H.264 на неизвестном железе сохраняет прежний срок.
@@ -12228,7 +12256,7 @@ static class Enc
                 if (!any[0] && Mine(my)) { try { if (!q.HasExited) { wdKill[0] = true; q.Kill(); } } catch { } }
                 else if (any[0] && cursor == Clean && Mine(my))
                     Jr.Rare("видео:без-стрелки:" + cleanSource, 30000,
-                        "видео: первый кадр без стрелки Windows, " + cleanSource + ", " + (av1 ? "AV1" : "H.264"));
+                        "видео: первый кадр без стрелки Windows, " + cleanSource + ", " + (av1 ? "AV1" : "H.264") + ", до " + fr + " к/с");
             });
             wd.IsBackground = true;
             wd.Start();
@@ -17996,7 +18024,7 @@ f.addEventListener('input',chk);chk();
 
     static void CursorFeed(WsSess se)
     {
-        int lx = -1, ly = -1, ls = -1, lv = -1, sq;
+        int lx = -1, ly = -1, ls = -1, lastKind = -1, sq;
         while (Run && !se.dead)
         {
             try
@@ -18004,15 +18032,15 @@ f.addEventListener('input',chk);chk();
                 int x, y;
                 bool ok;
                 lock (se.mlk) { ok = Inp.CursorAt(out x, out y); sq = se.mseq; se.cursorSample = Tk.Now; }
-                // Седьмое поле — виден ли курсор (1/0): старые устройства его не читают.
-                int vis = Inp.CursorShown() ? 1 : 0;
+                // Форма может поменяться и у неподвижного курсора, например при прокрутке.
+                int kind = Inp.CursorState();
                 // Шлём и тогда, когда курсор упёрся в край и не сдвинулся: телефон
                 // должен узнать, что его сдвиги применены, иначе он копит их у себя
                 // и при следующем движении накладывает всю пачку разом.
-                if (ok && (x != lx || y != ly || sq != ls || vis != lv))
+                if (ok && (x != lx || y != ly || sq != ls || kind != lastKind))
                 {
-                    lx = x; ly = y; ls = sq; lv = vis;
-                    string m = "p " + x + " " + y + " " + Inp.ScreenW + " " + Inp.ScreenH + " " + sq + " " + vis;
+                    lx = x; ly = y; ls = sq; lastKind = kind;
+                    string m = "p " + x + " " + y + " " + Inp.ScreenW + " " + Inp.ScreenH + " " + sq + " " + Inp.CursorSuffix(kind);
                     if (!WsWrite(se, Encoding.UTF8.GetBytes(m), 1)) { InputWriteFailed(se); break; }
                 }
 
@@ -31669,7 +31697,7 @@ static class Upd
 
     // Номер этой версии. Поднимать при каждой выкладке: tools\podpisat.ps1 берёт
     // его отсюда и номер не больше прошлого подписанного не подписывает.
-    public const int Version = 61;
+    public const int Version = 62;
 
     static bool Verify(byte[] data, byte[] sg, string pub)
     {

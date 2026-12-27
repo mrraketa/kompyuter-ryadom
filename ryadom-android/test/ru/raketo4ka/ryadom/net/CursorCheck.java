@@ -94,6 +94,38 @@ public final class CursorCheck {
         check(c.shouldDraw(Cursor.PHONE), "reconnect");
     }
 
+    private static void textShape() throws java.io.IOException {
+        InputLink input = new InputLink(null);
+        Cursor c = input.cursor;
+        int[] redraws = { 0 };
+        input.setListener(() -> redraws[0]++);
+        class Peer {
+            void send(String suffix) throws java.io.IOException {
+                input.onMessage(null, new Ws.Msg(true, ("p 123 456 1280 720 0" + suffix)
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+            }
+        }
+        Peer pc = new Peer();
+        pc.send(" 1");
+        check(!c.isText(), "legacy arrow");
+        pc.send(" 1 i");
+        check(c.isText() && redraws[0] == 2 && c.x() == 123 && c.y() == 456, "stationary I-beam");
+        check(c.shouldDraw(Cursor.PHONE) && c.shouldDraw(Cursor.BOTH) && !c.shouldDraw(Cursor.PC),
+                "text shape does not change mode");
+        c.move(5, 4);
+        pc.send(" 1");
+        check(!c.isText() && c.x() == 128 && c.y() == 460, "no snap on shape change");
+        pc.send(" 0 i");
+        check(!c.isText() && !c.shouldDraw(Cursor.PHONE), "hidden overrides shape");
+        pc.send(" 1 unknown");
+        check(!c.isText(), "unknown shape");
+        pc.send(" 1 i");
+        c.resetSeq();
+        check(!c.isText(), "shape reset on disconnect");
+        pc.send(" 1 i");
+        pc.send("");
+        check(!c.isText() && c.shouldDraw(Cursor.PHONE), "old server");
+    }
     private static void savedMode() {
         java.util.List<Pc> list = Pc.listFromJson("[{\"name\":\"A\"},{\"name\":\"B\"}]");
         check(list.size() == 2 && list.get(0).cursorMode == Cursor.PHONE, "legacy default");
@@ -130,6 +162,7 @@ public final class CursorCheck {
 
     public static void main(String[] args) throws java.io.IOException {
         visibility();
+        textShape();
         savedMode();
         int bad = 0;
         for (int hz : new int[]{60, 120}) {

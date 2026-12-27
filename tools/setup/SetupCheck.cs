@@ -25,6 +25,19 @@ class SetupCheck
     {
         var lan=a.GetType("PhoneCast.PrivateLan",true);
         var enc=a.GetType("PhoneCast.Enc",true);
+        var inp=a.GetType("PhoneCast.Inp",true);
+        var beam=(IntPtr)inp.GetField("iBeam",flags).GetValue(null);
+        Check(beam!=IntPtr.Zero && (int)Invoke(inp,"CursorKind",1,beam)==2 &&
+              (int)Invoke(inp,"CursorKind",0,beam)==0 && (int)Invoke(inp,"CursorKind",1,IntPtr.Zero)==1,
+              "Windows I-beam only when visible");
+        Check((string)Invoke(inp,"CursorSuffix",2)=="1 i" && (string)Invoke(inp,"CursorSuffix",1)=="1" &&
+              (string)Invoke(inp,"CursorSuffix",0)=="0","compatible cursor visibility and text shape");
+        Check((int)Invoke(enc,"BackupFps",59,2560,1440)==30 && (int)Invoke(enc,"BackupFps",120,3840,2160)==20 &&
+              (int)Invoke(enc,"BackupFps",60,1920,1080)==45 && (int)Invoke(enc,"BackupFps",120,1280,720)==60 &&
+              (int)Invoke(enc,"BackupFps",15,2560,1440)==15,"limit GDI work by source size and requested fps");
+        Check((System.Diagnostics.ProcessPriorityClass)Invoke(enc,"CapturePriority",true)==System.Diagnostics.ProcessPriorityClass.Normal &&
+              (System.Diagnostics.ProcessPriorityClass)Invoke(enc,"CapturePriority",false)==System.Diagnostics.ProcessPriorityClass.High,
+              "memory capture does not compete with foreground input at high priority");
         var machine=(string)a.GetType("PhoneCast.UserSetup",true).GetProperty("MachineExe",flags).GetValue(null,null);
         var r=new Rule{InterfaceTypes="All",LocalAddresses="*",RemotePorts="*"}; Invoke(lan,"Configure",r,machine,8878);
         Check(r.ApplicationName==machine && r.Protocol==6 && r.LocalPorts=="8878" && r.Direction==1 &&
@@ -125,7 +138,7 @@ class SetupCheck
         string grab=(string)Invoke(enc,"GdiGrab",30,20,40,801,601,1200,900);
         var names=(string[])enc.GetField("EncNames",flags).GetValue(null);
         string args=(string)Invoke(enc,"Args",Array.IndexOf(names,"gdi"),grab,4500,25,false,30,"640:480");
-        Check(args.Contains("gdigrab") && args.Contains(" -draw_mouse 0 -offset_x 20 -offset_y 40 -video_size 800x600") &&
+        Check(args.Contains("-filter_threads 1 -f gdigrab ") && args.Contains(" -draw_mouse 0 -offset_x 20 -offset_y 40 -video_size 800x600") &&
               args.Contains("scale=640:480") && args.Contains("libx264") && !args.Contains("d3d11"),"bounded CPU capture, resize and one cursor");
         rejected=false;
         try { Invoke(enc,"GdiGrab",30,10,0,800,600,800,600); } catch(ArgumentOutOfRangeException){rejected=true;}

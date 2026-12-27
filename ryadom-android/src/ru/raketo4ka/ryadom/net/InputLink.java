@@ -220,7 +220,8 @@ public final class InputLink extends Link {
                 int sw = Integer.parseInt(a[3]), sh = Integer.parseInt(a[4]);
                 int sq = a.length > 5 ? Integer.parseInt(a[5]) : -1;
                 // На старых ПК нет флага видимости. Там оставляем прежнее поведение.
-                cursor.onServer(x, y, sw, sh, sq, a.length < 7 || !"0".equals(a[6]));
+                cursor.onServer(x, y, sw, sh, sq, a.length < 7 || !"0".equals(a[6]),
+                        a.length >= 8 && "i".equals(a[7]));
                 cursorMsgs++;
                 lastSeqEcho = sq;
                 if (fastRoute()) motion.ack(sq, System.nanoTime());

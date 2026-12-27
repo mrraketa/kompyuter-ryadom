@@ -27,6 +27,8 @@ public final class Cursor {
     private boolean tiles;
     private boolean known;
     private boolean systemVisible = true;
+    private boolean textPointer;
+    public synchronized boolean isText() { return textPointer; }
 
     /** Отрисовка независима от координат, жестов и подтверждения движений. */
     public static final int PHONE = 0, PC = 1, BOTH = 2;
@@ -82,8 +84,13 @@ public final class Cursor {
         onServer(x, y, w, h, s, true);
     }
 
-    public synchronized void onServer(double x, double y, int w, int h, int s, boolean visible) {
+    public void onServer(double x, double y, int w, int h, int s, boolean visible) {
+        onServer(x, y, w, h, s, visible, false);
+    }
+
+    public synchronized void onServer(double x, double y, int w, int h, int s, boolean visible, boolean text) {
         systemVisible = visible;
+        textPointer = visible && text;
         if (w > 0) {
             if (scrW == 0 || !tiles) {
                 scrW = w;
@@ -179,6 +186,7 @@ public final class Cursor {
 
     /** Разрыв связи: старые номера больше ничего не значат. */
     public synchronized void resetSeq() {
+        textPointer = false;
         pend.clear();
         dx = 0;
         dy = 0;

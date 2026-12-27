@@ -66,6 +66,31 @@ final class Stage extends FrameLayout {
     private String lastView = "";
 
     private final Drawable curIcon;
+    private final TextPointer textPointer;
+
+    // Острие обычной стрелки и центр текстового указателя указывают на одну точку.
+    static final class TextPointer {
+        private final Paint outline = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final float[] lines;
+        TextPointer(float density) {
+            float w = 3.5f * density, h = 8.5f * density;
+            lines = new float[] {0, -h, 0, h, -w, -h, w, -h, -w, h, w, h};
+            outline.setColor(0xED000000);
+            outline.setStrokeWidth(3.4f * density);
+            outline.setStrokeCap(Paint.Cap.ROUND);
+            stroke.setColor(0xFFFFFFFF);
+            stroke.setStrokeWidth(1.45f * density);
+            stroke.setStrokeCap(Paint.Cap.ROUND);
+        }
+        void draw(Canvas canvas, float x, float y) {
+            canvas.save();
+            canvas.translate(x, y);
+            canvas.drawLines(lines, outline);
+            canvas.drawLines(lines, stroke);
+            canvas.restore();
+        }
+    }
     private final int curSize;
     private long lastDraw;
 
@@ -89,6 +114,7 @@ final class Stage extends FrameLayout {
         sv = new SurfaceView(c);
         addView(sv, new LayoutParams(1, 1));
         curSize = Ui.dp(c, 22);
+        textPointer = new TextPointer(density);
         curIcon = c.getDrawable(R.drawable.ic_cursor);
         if (curIcon != null) curIcon.setBounds(0, 0, curSize, curSize);
         cursorLayer = new View(c) {
@@ -371,14 +397,19 @@ final class Stage extends FrameLayout {
         lastDraw = now;
         boolean moving = cur.step(dt);
         if (scrW > 0 && curIcon != null && cur.scrW() > 0) {
-            if (cur.shouldDrawServer(cursorMode, separateCursor)) drawArrow(c, cur.serverX(), cur.serverY());
-            if (cur.shouldDraw(cursorMode)) drawArrow(c, cur.x(), cur.y());
+            boolean text = cur.isText();
+            if (cur.shouldDrawServer(cursorMode, separateCursor)) drawPointer(c, cur.serverX(), cur.serverY(), text);
+            if (cur.shouldDraw(cursorMode)) drawPointer(c, cur.x(), cur.y(), text);
         }
         if (moving) cursorLayer.postInvalidateOnAnimation();
         else lastDraw = 0;
     }
-    private void drawArrow(Canvas c, double x, double y) {
+    private void drawPointer(Canvas c, double x, double y, boolean text) {
         float px = ox + (float) x * zoom, py = oy + (float) y * zoom;
+        if (text) {
+            textPointer.draw(c, px, py);
+            return;
+        }
         // Острие стрелки Tabler «pointer» — около (3.3, 3.3) из 24.
         float tip = curSize * 3.3f / 24f;
         c.save();
