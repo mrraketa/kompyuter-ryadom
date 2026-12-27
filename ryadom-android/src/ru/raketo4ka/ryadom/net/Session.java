@@ -22,6 +22,7 @@ public final class Session {
     private int cur;
     volatile long generation;
     private final String token;
+    public final StreamPolicy.AudioHistory audioHistory = new StreamPolicy.AudioHistory();
     private volatile Listener listener;
     private final List<Link> links = new ArrayList<>();
     private Thread timer;
@@ -62,6 +63,19 @@ public final class Session {
     public long networkGeneration() { return generation; }
     public synchronized boolean waitingLan() { return waitingLan; }
 
+    private final List<Net.Dial> requests = new ArrayList<>();
+
+    Http.Resp request(Url via, long expected, String path, int timeout) throws java.io.IOException {
+        Net.Dial dial = new Net.Dial();
+        synchronized (this) {
+            if (stopped || waitingLan || generation != expected || !via.equals(url()))
+                throw new java.io.IOException("маршрут изменён");
+            requests.add(dial);
+        }
+        try { return Http.get(via, path, token, timeout, null, null, 4 << 20, dial); }
+        finally { synchronized (this) { requests.remove(dial); } }
+    }
+
     public void changeNetwork(List<Url> routes) {
         List<Net.Dial> old = new ArrayList<>();
         synchronized (this) {
@@ -74,6 +88,8 @@ public final class Session {
             }
             fails = refusedMiss = 0;
             generation++;
+            old.addAll(requests);
+            requests.clear();
             for (Link l : links) {
                 Net.Dial d = l.networkChanged();
                 if (d != null) old.add(d);
@@ -111,7 +127,14 @@ public final class Session {
     public void stop() {
         stopped = true;
         List<Link> copy;
-        synchronized (this) { lastUp = false; copy = new ArrayList<>(links); }
+        List<Net.Dial> old;
+        synchronized (this) {
+            lastUp = false;
+            copy = new ArrayList<>(links);
+            old = new ArrayList<>(requests);
+            requests.clear();
+        }
+        for (Net.Dial d : old) d.cancel();
         for (Link l : copy) l.stop();
         Thread t = timer;
         if (t != null) t.interrupt();

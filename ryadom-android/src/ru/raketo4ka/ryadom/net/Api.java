@@ -226,7 +226,14 @@ public final class Api {
     }
 
     public static Map<String, Object> stat(Url u, String token) throws IOException {
-        Http.Resp r = Http.get(u, "/stat", token, TIMEOUT);
+        return parseStats(Http.get(u, "/stat", token, TIMEOUT));
+    }
+
+    public static Map<String, Object> stat(Session s, Url u, long gen, boolean brief) throws IOException {
+        return parseStats(s.request(u, gen, brief ? "/stat?brief=1" : "/stat", TIMEOUT));
+    }
+
+    private static Map<String, Object> parseStats(Http.Resp r) throws IOException {
         if (r.code == 401) throw new AuthException("нужен код доступа", false);
         if (r.code != 200) throw new IOException("компьютер ответил " + r.code);
         return Json.obj(r.text());
@@ -238,9 +245,13 @@ public final class Api {
      * и перезапускает кодер, только если что-то поменялось; ответ — 204.
      */
     public static void quality(Url u, String token, int kbps, int fps, int cq, int res, boolean adapt, boolean pick) throws IOException {
-        // res и adapt — расширенное качество (docs/kachestvo.md); прежний компьютер их пропускает.
-        Http.Resp r = Http.get(u, "/q?kbps=" + kbps + "&fps=" + fps + "&cq=" + cq + "&res=" + res
-                + "&adapt=" + (adapt ? 1 : 0) + (pick ? "&pick=1" : ""), token, TIMEOUT);
+        quality(null, u, 0, token, kbps, fps, cq, res, adapt, pick);
+    }
+
+    public static void quality(Session s, Url u, long gen, String token, int kbps, int fps, int cq, int res, boolean adapt, boolean pick) throws IOException {
+        String path = "/q?kbps=" + kbps + "&fps=" + fps + "&cq=" + cq + "&res=" + res
+                + "&adapt=" + (adapt ? 1 : 0) + (pick ? "&pick=1" : "");
+        Http.Resp r = s == null ? Http.get(u, path, token, TIMEOUT) : s.request(u, gen, path, TIMEOUT);
         if (r.code == 401) throw new AuthException("нужен код доступа", false);
         if (r.code != 204 && r.code != 200) throw new IOException("компьютер ответил " + r.code);
     }

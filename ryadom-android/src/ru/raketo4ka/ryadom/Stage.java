@@ -447,7 +447,7 @@ final class Stage extends FrameLayout {
                     if (armed) {
                         host.takeRight();   // удержание и так правый щелчок — кнопку просто снимаем
                         click("r");
-                    } else if (moved < slop && dt < 300) {
+                    } else if (moved < slop) {
                         if (host.direct()) absTo(sx, sy);
                         click(host.takeRight() ? "r" : "l");
                     }
@@ -622,11 +622,11 @@ final class Stage extends FrameLayout {
 
     /** Накопленный сдвиг пальцев → щелчки колеса по 120, как на странице. Возвращает остаток. */
     private float wheel(float acc, String c, boolean horizontal) {
-        while (Math.abs(acc) >= step) {
-            int v = acc > 0 ? 120 : -120;
-            if (horizontal) v = -v;
-            host.cmd("c=" + c + "&d=" + v);
-            acc -= acc > 0 ? step : -step;
+        // Суммируем деления только из одного события, сохраняя ось, знак и остаток.
+        int ticks = (int) (acc / step);
+        if (ticks != 0) {
+            host.cmd("c=" + c + "&d=" + (ticks * (horizontal ? -120 : 120)));
+            acc -= ticks * step;
         }
         return acc;
     }

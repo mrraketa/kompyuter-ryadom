@@ -226,11 +226,16 @@ public final class Discovery {
     }
 
     public static Found direct(Url u, String token) {
+        return direct(u, token, true);
+    }
+
+    /** При наличии рабочего запасного пути проверяем именно доступность TCP. */
+    public static Found direct(Url u, String token, boolean allowUdp) {
         if (u.tls || !u.key.isEmpty() || !u.privateV4() || token.isEmpty()) return null;
         String n = hex(16);
         try {
             // С ПК 41 работает и при закрытом UDP. Никогда не передаём Cookie.
-            Http.Resp r = Http.get(u, "/auth?lan=" + n + "&k=" + tokId(token), null, 1800, null, null, 2048);
+            Http.Resp r = Http.get(u, "/auth?lan=" + n + "&k=" + tokId(token), null, allowUdp ? 1800 : 850, null, null, 2048);
             if (r.code == 200) {
                 Found f = confirmed(u, token, n, r.text());
                 if (f != null) return f;
@@ -238,6 +243,7 @@ public final class Discovery {
         } catch (IOException | RuntimeException ignored) { }
         // Прежние ПК умеют подписывать только ответы UDP. Роутер может глушить
         // широковещательный поиск, но пропускать запрос по конкретному адресу.
+        if (!allowUdp) return null;
         try (DatagramSocket d = new DatagramSocket()) {
             InetAddress ip = InetAddress.getByName(u.host);
             Net.Lan l = Net.lan;

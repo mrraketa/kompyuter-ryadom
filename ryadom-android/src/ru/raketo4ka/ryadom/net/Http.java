@@ -57,7 +57,12 @@ public final class Http {
     /** С sink тело пишется туда, а не в память (скачивание обновления). */
     public static Resp get(Url u, String path, String token, int timeoutMs,
                            OutputStream sink, Progress pr, int maxBody) throws IOException {
-        try (Socket s = Net.open(u, timeoutMs)) {
+        return get(u, path, token, timeoutMs, sink, pr, maxBody, null);
+    }
+
+    static Resp get(Url u, String path, String token, int timeoutMs,
+                    OutputStream sink, Progress pr, int maxBody, Net.Dial dial) throws IOException {
+        try (Socket s = Net.open(u, timeoutMs, dial)) {
             StringBuilder rq = new StringBuilder();
             rq.append("GET ").append(path).append(" HTTP/1.1\r\n");
             rq.append("Host: ").append(u.hostHeader()).append("\r\n");

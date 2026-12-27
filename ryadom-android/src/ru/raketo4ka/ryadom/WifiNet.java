@@ -78,9 +78,14 @@ final class WifiNet extends ConnectivityManager.NetworkCallback implements Net.L
         }
     }
 
-    @Override public void onLinkPropertiesChanged(Network n, LinkProperties lp) { nets.put(n, lp); }
+    private static final java.util.concurrent.atomic.AtomicLong epoch = new java.util.concurrent.atomic.AtomicLong();
+    static long epoch() { return epoch.get(); }
+    @Override public void onLinkPropertiesChanged(Network n, LinkProperties lp) {
+        LinkProperties old = nets.put(n, lp);
+        if (old == null || !old.getLinkAddresses().equals(lp.getLinkAddresses())) epoch.incrementAndGet();
+    }
 
-    @Override public void onLost(Network n) { nets.remove(n); }
+    @Override public void onLost(Network n) { nets.remove(n); epoch.incrementAndGet(); }
 
     @Override public Object wifi(InetAddress a) {
         if (nets.isEmpty()) return null;

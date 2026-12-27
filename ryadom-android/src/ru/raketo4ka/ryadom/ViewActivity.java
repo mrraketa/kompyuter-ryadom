@@ -463,9 +463,16 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
 
     private void connect() {
         if (session != null) return;
+        resetProfile();
         Session s = new Session(urls, token, true);
-        s.setListener(this);
+        s.setListener(new Session.Listener() {
+            @Override public void onLinkState(boolean up) { if (s == session) ViewActivity.this.onLinkState(up); }
+            @Override public void onAuthFailed() { if (s == session) ViewActivity.this.onAuthFailed(); }
+        });
         InputLink in = new InputLink(s);
+        in.diagnostics = diagOn;
+        android.view.Display display = stage.getDisplay();
+        in.fastDisplay = display != null && display.getRefreshRate() >= 90f;
         in.setListener(() -> stage.cursorLayer.postInvalidateOnAnimation());
         in.setPadListener(new InputLink.PadListener() {
             @Override public void onRumble(int large, int small) {
@@ -489,7 +496,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         updateRoute();
         // Выбор качества — сразу, пока открывается картинка: так компьютер чаще
         // успевает взять его до запуска кодера и не перезапускает его ради нас.
-        pushQuality();
+        beginProfile(s);
         if (surfaceReady) startVideo();
         if (soundOn) startSound();
         if (everUp) scheduleReconnectNotice();
@@ -526,6 +533,8 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
     }
 
     private void disconnect() {
+        resetProfile();
+        upSince = 0;
         Session s = session;
         session = null;
         video = null;
@@ -599,7 +608,9 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
     }
 
     @Override public void onLinkState(boolean up) {
+        Session origin = session;
         ui.post(() -> {
+            if (origin == null || origin != session) return;
             updateRoute();
             if (up) downAt = 0;
             else if (downAt == 0) downAt = System.currentTimeMillis();
@@ -616,21 +627,16 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
                     InputLink in = input;
                     if (in != null) in.pad(padLast);
                 }
-                // И после каждого подключения: компьютер мог перезапуститься и забыть
-                // выбор, а если ничего не поменялось, кодер он не трогает. Сеть могла
-                // смениться (ушёл из дома) — какой набор, спрашиваем заново.
-                homeKnown = false;
-                pushQuality();
+                beginProfile(session);
                 // Жесты показываем один раз — при первой картинке, а не поверх «Подключаюсь».
                 if (!store.bool("gestures", false)) {
                     store.putBool("gestures", true);
                     showGestures();
                 }
-                if (!updChecked) {
-                    updChecked = true;
-                    checkUpdate();
-                }
+                upSince = Net.now();
             } else if (started) {
+                upSince = 0;
+                resetProfile();
                 scheduleReconnectNotice();
             }
         });
@@ -1611,6 +1617,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
     private void applyLocal(QSet q) {
         AudioOut.mode = q.sound;
         VideoDec.smooth = q.smooth;
+        if (dec != null) dec.homeAuto = homeKnown && atHome && q.smooth == 0;
         VideoLink v = video;
         boolean want = VideoDec.av1Usable() && q.codec != 2;
         if (v != null && v.isUp() && v.askedAv1 != want) v.reconnect();
@@ -1674,6 +1681,8 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
             b.append("\nКачество задаёт: ").append(ow.isEmpty() ? "другое устройство" : ow)
                     .append(" — коснись экрана, и оно перейдёт сюда");
         }
+        long age = (Net.now() - lastStatAt) / 1000;
+        if (age >= 3) b.append("\nДанные получены ").append(age).append(" с назад");
         qNow.setText(b.toString());
     }
 
@@ -1699,6 +1708,37 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
      * нажатия подряд: запросы не обгоняют друг друга, и последним уходит последний выбор.
      * Первым делом в сеансе — /stat: дома ли телефон (какой набор) и сколько кадров даёт монитор.
      */
+    private volatile long profileEpoch;
+    private long upSince, nextAddressPoll;
+    private Url profileUrl;
+    private long profileGeneration;
+    private volatile boolean hasProgress;
+
+    private void resetProfile() {
+        profileEpoch++;
+        profileUrl = null;
+        homeKnown = false;
+        lastStat = null;
+        nextAddressPoll = 0;
+        hasProgress = false;
+        if (dec != null) dec.homeAuto = false;
+    }
+
+    // Начало просмотра и готовность каналов часто приходят почти одновременно.
+    private void beginProfile(Session s) {
+        if (s == null || s.waitingLan()) return;
+        if (s.url().equals(profileUrl) && profileGeneration == s.networkGeneration()) return;
+        resetProfile();
+        profileUrl = s.url();
+        profileGeneration = s.networkGeneration();
+        pushQuality();
+    }
+
+    private boolean sameRoute(Session s, Url u, long gen, long epoch) {
+        return s == session && epoch == profileEpoch && !s.waitingLan()
+                && gen == s.networkGeneration() && u.equals(s.url());
+    }
+
     private void pushQuality() {
         synchronized (qLock) {
             qDirty = true;
@@ -1713,27 +1753,45 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
                 }
                 Session s = session;
                 if (s == null || s.waitingLan()) continue;
+                final long epoch = profileEpoch, gen = s.networkGeneration();
                 Url u = s.url();
                 if (!homeKnown) {
                     try {
-                        Map<String, Object> st = Api.stat(u, token);
-                        lastStat = st;
-                        readdr(u, st);
+                        Map<String, Object> st = Api.stat(s, u, gen, true);
+                        if (!sameRoute(s, u, gen, epoch)) continue;
+                        hasProgress = st.containsKey("vseq");
+                        if (st.containsKey("lanurl")) {
+                            lastStatAt = Net.now();
+                            lastStat = st;
+                            readdr(u, st);
+                        }
                         atHome = Json.num(st, "athome", 0) == 1;
                         maxFps = (int) Math.max(30, Json.num(st, "maxfps", 60));
                         homeKnown = true;
-                        ui.post(() -> { applyLocal(active()); drawQuality(); });
+                        ui.post(() -> {
+                            if (!sameRoute(s, u, gen, epoch)) return;
+                            applyLocal(active());
+                            drawQuality();
+                        });
                     } catch (IOException e) {
                         Zhurnal.often("stat сбой", "качество: /stat не ответил — " + e.getMessage());
+                        ui.postDelayed(() -> {
+                            if (!sameRoute(s, u, gen, epoch) || homeKnown) return;
+                            if (s.isUp()) pushQuality();
+                            else profileUrl = null;
+                        }, 3000);
+                        continue;
                     }
                 }
+                if (!sameRoute(s, u, gen, epoch)) continue;
                 QSet q = active();
                 boolean pick = qPick;
                 qPick = false;
                 // Разрешение — не выше того, что тянет декодер телефона (Т-4); набор не меняется.
                 int res = resForPc(q);
                 try {
-                    Api.quality(u, token, q.kbps, Math.min(q.fps, maxFps), q.cq, res, q.adapt, pick);
+                    Api.quality(s, u, gen, token, q.kbps, Math.min(q.fps, maxFps), q.cq, res, q.adapt, pick);
+                    if (!sameRoute(s, u, gen, epoch)) continue;
                     qSentRes = res;
                     // В журнал — только когда выбор сменился: шлём его после каждого подключения.
                     String ql = "«" + q.name() + "» (" + (atHome ? "дома" : "в дороге") + ", " + q.save()
@@ -2174,7 +2232,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
                     aout = null;
                 }
                 if (old != null) old.close();
-                AudioOut n = new AudioOut(rate, ch);
+                AudioOut n = new AudioOut(rate, ch, s.audioHistory, s.url(), s.networkGeneration());
                 if (!n.start()) {
                     ui.post(() -> {
                         if (soundOwner == this && s == session && aout == null)
@@ -3144,6 +3202,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
     private VideoLink dVideo;
     private boolean dCable;
     private volatile Map<String, Object> lastStat;
+    private volatile long lastStatAt;
 
     /**
      * Режим проверки: строка за секунду (Diag). Видео — пришло/показано кадров, кбит/с,
@@ -3184,6 +3243,8 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
                     if (fl > dFlush) b.append(" СБРОС очереди");
                 }
             } else b.append(" | звук выкл");
+            InputLink controls = input;
+            if (controls != null) b.append(controls.takeTiming());
             int fresh = v == null ? -1 : v.frameMs(true);
             if (fresh >= 0) b.append(" | запрос→кадр ").append(fresh).append("мс");
             Session s = session;
@@ -3217,6 +3278,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
 
     private void toggleDiag() {
         diagOn = !diagOn;
+        if (input != null) input.diagnostics = diagOn;
         store.putBool(Diag.KEY, diagOn);
         dT = 0;
         drawToggle(diagRow, R.drawable.ic_chart, "Записывать для проверки", diagOn);
@@ -3245,6 +3307,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         String event = next.isEmpty() ? "жду подписанный ответ ПК" : "открываю каналы заново";
         Zhurnal.w("просмотр: сеть сменилась, " + event);
         if (diagOn && diag != null) diag.add("смена сети — " + event);
+        resetProfile();
         s.changeNetwork(next);
         if (!training) {
             probeAt = 0;
@@ -3264,6 +3327,19 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
             AudioLink a = audio;
             long decd = dec.decoded, frames = v != null ? v.frames : 0, bytes = v != null ? v.bytes : 0;
             long pk = a != null ? a.packets : 0;
+            Session activeSession = session;
+            if (activeSession != null && activeSession.isUp() && v != null && frames > 0 && upSince > 0) {
+                long stable = Net.now() - upSince;
+                if (homeKnown && lastStat == null && stable >= 700 && Net.now() >= nextAddressPoll && !statBusy) {
+                    nextAddressPoll = Net.now() + 15000;
+                    pollStat();
+                }
+                if (!updChecked && stable >= 4000 && resumed && v.recentFrame()) {
+                    updChecked = true;
+                    checkUpdate();
+                }
+                if (hasProgress) v.checkProgress();
+            }
             if (lastT > 0 && statsOn) {
                 double sec = Math.max(0.001, (now - lastT) / 1000.0);
                 boolean tl = stage.isTiles();
@@ -3381,8 +3457,11 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
             final long generation = s.networkGeneration();
             new Thread(() -> {
                 String lanNow = null;
-                try { lanNow = findSigned(tok); }
-                catch (RuntimeException e) { Zhurnal.w("просмотр: сбой поиска по ходу просмотра", e); }
+                try {
+                    lanNow = findSigned(tok);
+                    if (!down && lanNow != null && Discovery.direct(Url.parse(lanNow), tok, false) == null)
+                        lanNow = null;
+                } catch (IOException | RuntimeException e) { lanNow = null; Zhurnal.w("просмотр: сбой поиска по ходу просмотра", e); }
                 probeBusy = false;
                 final String l = lanNow;
                 if (l != null) ui.post(() -> {
@@ -3446,9 +3525,16 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         if (s == null || s.waitingLan() || statBusy) return;
         statBusy = true;
         final Url u = s.url();
+        final long epoch = profileEpoch, gen = s.networkGeneration();
         new Thread(() -> {
-            try { lastStat = Api.stat(u, token); } catch (IOException ignored) { }
-            statBusy = false;
+            try {
+                Map<String, Object> st = Api.stat(s, u, gen, false);
+                if (!sameRoute(s, u, gen, epoch)) return;
+                if (lastStat == null) readdr(u, st);
+                lastStatAt = Net.now();
+                lastStat = st;
+            } catch (IOException ignored) { }
+            finally { statBusy = false; }
         }, "ryadom-stat").start();
     }
 

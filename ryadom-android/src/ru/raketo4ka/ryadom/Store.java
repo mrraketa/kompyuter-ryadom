@@ -30,6 +30,11 @@ final class Store {
     }
 
     /** Пропуска сохранённых компьютеров, свежие первыми — для подписи поиска. */
+    synchronized Pc savedWithToken(String token) {
+        if (!token.isEmpty()) for (Pc p : pcs()) if (token.equals(p.token)) return p;
+        return null;
+    }
+
     synchronized List<String> tokens() {
         List<String> r = new ArrayList<>();
         for (Pc p : pcs()) if (!p.token.isEmpty()) r.add(p.token);
@@ -57,7 +62,8 @@ final class Store {
         n.applyTrainingPolicy();
         List<Pc> l = pcs();
         Pc hit = null;
-        if (into != null) for (Pc p : l) if (p.same(into.lan, into.home, into.relay)) { hit = p; break; }
+        if (!n.token.isEmpty()) for (Pc p : l) if (n.token.equals(p.token)) { hit = p; break; }
+        if (hit == null && into != null) for (Pc p : l) if (p.same(into.lan, into.home, into.relay)) { hit = p; break; }
         if (hit == null) for (Pc p : l) if (p.same(n.lan, n.home, n.relay)) { hit = p; break; }
         if (hit == null) {
             hit = new Pc();

@@ -11359,6 +11359,13 @@ static class Enc
     static readonly object lk = new object();
     static readonly Unit[] ring = new Unit[Ring];
     public static long Seq;            // номер последнего готового кадра
+    public static string Progress()
+    {
+        int generation;
+        long current;
+        lock (lk) { generation = Gen; current = Seq; }
+        return ",\"gen\":" + generation + ",\"vseq\":" + current;
+    }
     public static long FirstKey = -1;  // с какого номера можно начинать смотреть
     // Последний опорный кадр. Опорный у нас один на запуск кодера, но если ffmpeg
     // упал и поднялся сам, новый опорный приходит посреди того же поколения —
@@ -17153,7 +17160,13 @@ static class Srv
             // Служебное: живые числа, чтобы смотреть задержку не открывая окно приложения
             if (path == "/stat")
             {
-                byte[] jb = Encoding.UTF8.GetBytes(
+                // Короткий ответ только после общей проверки доступа. Без обхода сетевых
+                // интерфейсов, строк диагностики и сведений об адресах в момент первого кадра.
+                byte[] jb;
+                if (S(q, "brief") == "1")
+                    jb = Encoding.ASCII.GetBytes("{\"athome\":" + (homeNear ? 1 : 0) +
+                        ",\"maxfps\":" + Enc.MaxFps + ",\"ec\":" + Enc.Clients + Enc.Progress() + "}");
+                else jb = Encoding.UTF8.GetBytes(
                     "{\"clients\":" + (Grab.Clients + Enc.Clients) +
                     ",\"gc\":" + Grab.Clients + ",\"ec\":" + Enc.Clients +
                     ",\"gen\":" + Enc.Gen + ",\"kbps\":" + Enc.Kbps +
@@ -18578,7 +18591,17 @@ f.addEventListener('input',chk);chk();
             if (cmd == "k" || cmd == "d" || cmd == "u" || cmd == "w" || cmd == "h") Smooth.Flush();
             HeldNote(se, cmd, q);
             if (cmd == "a") Inp.MoveAbs(D(q, "x", 0), D(q, "y", 0));
-            else if (cmd == "k") Inp.Click(S(q, "b"), S(q, "m"));
+            else if (cmd == "k")
+            {
+                // Точка и щелчок идут вместе даже по запасному HTTP.
+                if (S(q, "at") == "1")
+                {
+                    double px = D(q, "x", -1), py = D(q, "y", -1);
+                    if (!(px >= 0 && px <= 1 && py >= 0 && py <= 1)) return;
+                    Inp.MoveAbs(px, py);
+                }
+                Inp.Click(S(q, "b"), S(q, "m"));
+            }
             else if (cmd == "d") Inp.Down(S(q, "b"));
             else if (cmd == "u") Inp.Up(S(q, "b"));
             else if (cmd == "w") Inp.Wheel(I(q, "d", 0));
@@ -19751,7 +19774,7 @@ setInterval(function(){
   send('c=m&x='+sx+'&y='+sy+'&s='+mseq+(locked&&smoothOn?'&sm=1':''));
 },12);
 
-var t0=0,moved=0,sx=0,sy=0,lx=0,ly=0,fingers=0,held=false,lastTap=0,pinch=0,px=0,py=0,scrollAcc=0,lpTimer=null;
+var t0=0,moved=0,sx=0,sy=0,tapX=0,tapY=0,lx=0,ly=0,fingers=0,held=false,pinch=0,px=0,py=0,scrollAcc=0,lpTimer=null;
 var g2=null,pinch0=0,accY=0,accX=0,hAcc=0,g3=0;   /* какой жест двумя пальцами опознан в этом касании */
 
 function pt(e,i){return {x:e.touches[i].clientX,y:e.touches[i].clientY};}
@@ -19762,12 +19785,15 @@ pad.addEventListener('touchstart',function(e){
   fingers=e.touches.length;
   if(fingers==1){
     var p=pt(e,0);t0=Date.now();moved=0;sx=lx=p.x;sy=ly=p.y;
+    // Пока палец на экране, скрытие панели меняет размеры окна. Цель берём при касании.
+    tapX=scrW?Math.max(0,Math.min(1,(sx-ox)/(scrW*zoom))):0;
+    tapY=scrH?Math.max(0,Math.min(1,(sy-oy)/(scrH*zoom))):0;
     lpTimer=setTimeout(function(){
       if(moved>=12)return;
       /* В режиме «Касание» курсор стоит там, куда ткнули в прошлый раз.
          Зажать кнопку, не подведя его сюда, значит потащить не то. */
       if(direct&&scrW){
-        var nx0=(sx-ox)/(scrW*zoom),ny0=(sy-oy)/(scrH*zoom);
+        var nx0=tapX,ny0=tapY;
         send('c=a&x='+nx0.toFixed(5)+'&y='+ny0.toFixed(5));
         tgtX=curX=nx0*scrW; tgtY=curY=ny0*scrH; drawCur();
       }
@@ -19791,7 +19817,7 @@ pad.addEventListener('touchmove',function(e){
     var p=pt(e,0);var mx=p.x-lx,my=p.y-ly;lx=p.x;ly=p.y;
     /* Расстояние от точки старта, а не сумма шагов: дрожащий палец накапливал
        сумму и мешал долгому нажатию, хотя с места не двигался. */
-    moved=Math.hypot(p.x-sx,p.y-sy);
+    moved=Math.max(moved,Math.hypot(p.x-sx,p.y-sy));
     if(direct){
       var nx=(p.x-ox)/(scrW*zoom),ny=(p.y-oy)/(scrH*zoom);
       send('c=a&x='+nx.toFixed(5)+'&y='+ny.toFixed(5));
@@ -19849,6 +19875,11 @@ pad.addEventListener('touchmove',function(e){
   }
 },{passive:false});
 
+pad.addEventListener('touchcancel',function(){
+  clearTimeout(lpTimer);
+  if(held)send('c=u&b=l');
+  held=false;fingers=0;pinch=0;g2=null;
+},{passive:false});
 pad.addEventListener('touchend',function(e){
   e.preventDefault();
   clearTimeout(lpTimer);
@@ -19859,18 +19890,15 @@ pad.addEventListener('touchend',function(e){
     if(e.touches.length==0){fingers=0;pinch=0;g2=null;}
     return;
   }
-  if(fingers==1&&e.touches.length==0&&moved<12&&Date.now()-t0<260){
+  if(fingers==1&&e.touches.length==0&&moved<12){
     if(direct){
-      var nx=(sx-ox)/(scrW*zoom),ny=(sy-oy)/(scrH*zoom);
-      send('c=a&x='+nx.toFixed(5)+'&y='+ny.toFixed(5));
+      if(!scrW||!scrH){fingers=0;return;}
+      var nx=tapX,ny=tapY;
+      send('c=k&b=l&at=1&x='+nx.toFixed(5)+'&y='+ny.toFixed(5));
       /* Свой курсор ставим сразу, не дожидаясь ответа компьютера, — иначе
          в режиме «Касание» стрелка прыгала туда с опозданием на всю дорогу. */
       if(scrW){ tgtX=curX=nx*scrW; tgtY=curY=ny*scrH; drawCur(); follow(); }
-      setTimeout(function(){send('c=k&b=l');},20);
     } else send('c=k&b=l');
-    var now=Date.now();
-    if(now-lastTap<300)setTimeout(function(){send('c=k&b=l');},40);
-    lastTap=now;
   /* Правая кнопка — это КАСАНИЕ двумя пальцами, а не любое их снятие.
      Раньше moved считался только в однопальцевой ветке и после щипка оставался
      нулём: приблизил картинку — и на компьютере выскочило контекстное меню. */
@@ -31524,7 +31552,7 @@ static class Upd
 
     // Номер этой версии. Поднимать при каждой выкладке: tools\podpisat.ps1 берёт
     // его отсюда и номер не больше прошлого подписанного не подписывает.
-    public const int Version = 55;
+    public const int Version = 56;
 
     static bool Verify(byte[] data, byte[] sg, string pub)
     {
@@ -31807,7 +31835,7 @@ static class Upd
     public static volatile bool Auto;
     public static volatile string News = "";
     static volatile int readyVersion;
-    static int checking, nextCheck, idleSince;
+    static int checking, nextCheck, idleSince, busyCheckAt;
     public static bool Checking { get { return Interlocked.CompareExchange(ref checking, 0, 0) != 0; } }
     public static bool CanFetch { get { return !Core.Shot && !Core.Test && !Vstraivanie.Rezhim; } }
     public static void Schedule()
@@ -31877,7 +31905,18 @@ static class Upd
     public static void Tick(bool hidden, Func<bool> inUse)
     {
         if (!CanFetch || !Auto || LocalOnly) return;
-        if (!Checking && Tk.Now - nextCheck >= 0) CheckOnline(false);
+        if (!Checking && Tk.Now - nextCheck >= 0)
+        {
+            // Не начинаем загрузку одновременно со стартом трансляции. Долгий просмотр
+            // не должен отключать обновления. Ручная проверка не проходит через Tick.
+            int now = Tk.Now;
+            if (inUse() && busyCheckAt == 0) busyCheckAt = now | 1;
+            if (busyCheckAt == 0 || !inUse() || now - busyCheckAt >= 90000)
+            {
+                busyCheckAt = 0;
+                CheckOnline(false);
+            }
+        }
         if (!IdleWindow(!Checking && readyVersion > 0 && hidden && !inUse(), Tk.Now, ref idleSince)) return;
         idleSince = 0;
         int version = readyVersion;

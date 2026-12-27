@@ -297,9 +297,9 @@ public abstract class Link {
         }
     }
 
-    protected boolean send(String s) {
-        Ws w = ws();
-        if (w == null) return false;
+    protected boolean send(String s) { return send(s, ws()); }
+    protected boolean send(String s, Ws w) {
+        if (w == null || w != ws()) return false;
         try {
             w.sendText(s);
             return true;

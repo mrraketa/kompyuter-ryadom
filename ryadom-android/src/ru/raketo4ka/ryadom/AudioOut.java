@@ -1,5 +1,8 @@
 package ru.raketo4ka.ryadom;
 
+import ru.raketo4ka.ryadom.net.StreamPolicy;
+import ru.raketo4ka.ryadom.net.Url;
+
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioTrack;
@@ -64,9 +67,11 @@ final class AudioOut {
     private long written;           // кадров (отсчёт на все каналы) записано с последнего сброса
     private boolean playing;
     private byte[] pcm = new byte[0];
-    // Запас прошлого подключения: при переподключении (а в мобильной сети оно частое)
-    // не начинаем снова с 60 мс — запись 20.10.2026: два провала из семи сразу после него.
-    private static volatile int lastTarget = START_MS;
+    private final StreamPolicy.AudioHistory history;
+    private final Url path;
+    private final long generation;
+    private long steadyAt, savedAt;
+    private int savedTarget, savedMode;
     /**
      * Режим звука (docs/kachestvo.md): 0 — авто (как выше), 1 — без заминок (запас не
      * меньше 150 мс, до 500: звук позже картинки, зато почти не прерывается), 2 — вплотную
@@ -93,10 +98,15 @@ final class AudioOut {
     private int jCurMin = Integer.MAX_VALUE, jCurMax = Integer.MIN_VALUE, jPrev;
     private long jAt;
 
-    AudioOut(int rate, int channels) {
+    AudioOut(int rate, int channels, StreamPolicy.AudioHistory history, Url path, long generation) {
         this.rate = rate > 0 ? rate : 48000;
         this.channels = channels == 1 ? 1 : 2;
-        target = targetMs = Math.max(lo(), Math.min(hi(), Math.max(START_MS, lastTarget)));
+        this.path = path;
+        this.history = history;
+        this.generation = generation;
+        steadyAt = SystemClock.uptimeMillis();
+        int start = history.initial(path, generation, mode, SystemClock.elapsedRealtime(), START_MS);
+        target = targetMs = Math.max(lo(), Math.min(hi(), start));
     }
 
     boolean start() {
@@ -324,7 +334,7 @@ final class AudioOut {
                     synchronized (this) { j = Math.max(jPrev, jCurMax >= jCurMin ? jCurMax - jCurMin : 0); }
                     target = Math.min(top(), Math.max(target + UP_MS, j + UP_MS));
                 } else flushes++;
-                calmAt = now;
+                steadyAt = calmAt = now;
                 t.pause();
                 t.flush();
                 synchronized (this) { lastHead = 0; }
@@ -334,7 +344,8 @@ final class AudioOut {
             } else {
                 if (target > top()) target = top();
                 if (target < lo()) target = lo();
-                if (now - calmAt >= CALM_MS && target > lo()) {
+                if (ahead < 45 || (now - winAt >= 1000 && noisy())) steadyAt = now;
+                if (target > lo() && now - calmAt >= StreamPolicy.calmMs(mode, target, now - steadyAt, CALM_MS)) {
                     target = Math.max(lo(), target - DOWN_MS);
                     calmAt = now;
                 }
@@ -356,7 +367,12 @@ final class AudioOut {
         targetMs = target;
         // В следующее подключение переносим только цель, с которой дорожка играет:
         // не заигравшая (Т-5) не должна застрять и там.
-        if (playing) lastTarget = target;
+        if (playing && (now - savedAt >= 1000 || savedTarget != target || savedMode != mode)) {
+            savedTarget = target;
+            savedAt = now;
+            savedMode = mode;
+            history.remember(path, generation, savedMode, SystemClock.elapsedRealtime(), target);
+        }
         int w = t.write(data, 0, n, AudioTrack.WRITE_NON_BLOCKING);
         if (w > 0) written += w / frameBytes;
         // Запуск — по цели, а если дорожка уже полна (взяла не всё), то сразу: ждать
@@ -371,6 +387,9 @@ final class AudioOut {
     }
 
     /** Потолок цели: в режиме, но не выше ёмкости дорожки минус запас (и не ниже нижней границы режима). */
+    private synchronized boolean noisy() {
+        return jPrev >= 20 || (jCurMax >= jCurMin && jCurMax - jCurMin >= 20);
+    }
     private int top() { return top(lo(), hi(), capMs); }
 
     static int top(int lo, int hi, int capMs) {

@@ -105,3 +105,32 @@ async function tick(ms) {
     assert(attempts[3].url.endsWith('/wsv'));
     console.log('Web: AV1 -> H.264 -> H.264 -> JPEG OK');
 })().catch(e=>{ console.error(e);process.exitCode=1; });
+
+// Касания без часов системы и нажатий в Windows.
+for (const direct of [false,true]) {
+    const ev={}, timers=new Map(), log=[];
+    let clock=1000, id=0;
+    const env={direct, pad:{addEventListener:(k,f)=>ev[k]=f}, send:m=>log.push(m),
+        Date:{now:()=>clock}, setTimeout:(f,ms)=>{timers.set(++id,[clock+ms,f]);return id},
+        clearTimeout:i=>timers.delete(i), scrW:100,scrH:100,ox:0,oy:0,zoom:1,dx:0,dy:0,
+        tip(){},follow(){},drawCur(){},nudgeCur(){}};
+    vm.runInNewContext(block('var t0=0,moved=0','function buzz()'),env);
+    function step(ms){clock+=ms;for(const [k,[at,f]] of timers)if(at<=clock){timers.delete(k);f()}}
+    function fire(k,x=10){ev['touch'+k]({preventDefault(){},touches:x==null?[]:[{clientX:x,clientY:20}]})}
+    function tap(ms){fire('start');step(ms);fire('end',null);step(50)}
+    tap(50);tap(50);
+    const keys=()=>log.filter(m=>/^c=[kdu]&/.test(m)).map(m=>m.slice(2,3)).join('');
+    assert.equal(keys(),'kk','двойное касание');
+    if(direct) assert(log.every(m=>m.includes('x=0.10000')&&m.includes('y=0.20000')));
+    if(direct){
+        log.length=0;fire('start');env.oy=40;step(60);fire('end',null);
+        assert.equal(log.length,1);assert(log[0].includes('y=0.20000'));
+        env.oy=0;
+    }
+    log.length=0;tap(285);tap(429);assert.equal(keys(),'kk');
+    log.length=0;tap(500);assert.equal(keys(),'du');
+    log.length=0;fire('start');fire('move',55);fire('move',10);fire('end',null);step(500);assert.equal(keys(),'');
+    fire('start');fire('cancel',null);step(500);assert.equal(keys(),'');
+    fire('start');step(500);fire('cancel',null);assert.equal(keys(),'du');
+}
+console.log('OK touch: taps, coordinates, drag, cancel');

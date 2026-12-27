@@ -74,6 +74,11 @@ public final class MainActivity extends Activity {
     private Store store;
     private Discovery discovery;
     private int savedAttempt;
+    private long foundEpoch;
+    private boolean launchingViewer;
+    private java.util.concurrent.FutureTask<Discovery.Found> warm;
+    private String warmLan, warmToken;
+    private long warmEpoch;
     private final Map<String, Discovery.Found> found = new LinkedHashMap<>();
     // Когда начали искать (elapsedRealtime) и перерисовка по истечении SEARCH_MS.
     private long searchFrom;
@@ -190,6 +195,7 @@ public final class MainActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         resumed = true;
+        launchingViewer = false;
         Updater.onNote = updNote;
         // Вернулись из окна установщика — значит, отменил или не встало (встало бы — процесс бы убили).
         boolean back = installing;
@@ -206,10 +212,15 @@ public final class MainActivity extends Activity {
         if (!back && !ask) scheduleAuto();
         // Не доверяем результату подписанного поиска из предыдущей сети.
         found.clear();
-        discovery = new Discovery(f -> ui.post(() -> addFound(f)));
+        foundEpoch = WifiNet.epoch();
+        discovery = new Discovery(f -> {
+            long net = WifiNet.epoch();
+            ui.post(() -> { if (resumed && net == WifiNet.epoch()) addFound(f); });
+        });
         discovery.tokens = store::tokens;
         Zhurnal.often("поиск", "поиск: ищу компьютеры в этой сети, сеть: " + Diag.net(this));
         try { discovery.start(); } catch (IOException e) { Zhurnal.w("поиск: не запустился — " + e.getMessage()); }
+        warmLast();
         ui.postDelayed(pruneFound, 2000);
         // Вернулся в список (из просмотра, из другого приложения) — ищем заново и снова
         // честно пишем «Ищу…»: сеть могла смениться.
@@ -251,6 +262,8 @@ public final class MainActivity extends Activity {
         if (!installing) hideUpdating();
         if (discovery != null) discovery.stop();
         discovery = null;
+        warm = null;
+        warmLan = warmToken = null;
         ui.removeCallbacks(pruneFound);
         ui.removeCallbacks(searchDone);
         ui.removeCallbacks(bootHint);
@@ -263,7 +276,41 @@ public final class MainActivity extends Activity {
      * на прежний запрос без подписи и на новый с подписью: ответ без подписи не повод
      * забыть подпись, сошедшуюся только что.
      */
+    private void refreshNetwork() {
+        long net = WifiNet.epoch();
+        if (foundEpoch != net) { found.clear(); foundEpoch = net; }
+    }
+
+    /** Только последний сохранённый ПК и только тот же Wi-Fi. Сам пропуск не передаётся. */
+    private void warmLast() {
+        if (installing) return;
+        for (Pc p : store.pcs()) {
+            if (p.training || p.lan.isEmpty() || p.token.isEmpty()) continue;
+            final String address = warmLan = p.lan, key = warmToken = p.token;
+            final long net = warmEpoch = WifiNet.epoch();
+            final Discovery search = discovery;
+            warm = new java.util.concurrent.FutureTask<>(() -> {
+                try {
+                    Url u = Url.parse(address);
+                    if (u.tls || !u.privateV4() || !u.key.isEmpty()) return null;
+                    java.net.InetAddress peer = java.net.InetAddress.getByName(u.host);
+                    if (!WifiNet.onSubnet(peer) || net != WifiNet.epoch()) return null;
+                    Discovery.Found hit = Discovery.direct(u, key, false);
+                    if (hit == null || !WifiNet.onSubnet(peer) || net != WifiNet.epoch()) return null;
+                    ui.post(() -> {
+                        if (resumed && search == discovery && net == WifiNet.epoch() && store.tokens().contains(key))
+                            addFound(hit);
+                    });
+                    return hit;
+                } catch (IOException | RuntimeException ignored) { return null; }
+            });
+            new Thread(warm, "ryadom-local").start();
+            break;
+        }
+    }
+
     private void addFound(Discovery.Found f) {
+        refreshNetwork();
         String k = f.ip + ":" + f.port;
         Discovery.Found old = found.get(k);
         if (old != null) {
@@ -376,7 +423,8 @@ public final class MainActivity extends Activity {
             final Pc sv = s;
             String name = s != null && !s.name.isEmpty() ? s.name : f.name;
             card(name, f.ip, "в этой сети", Ui.OK, () -> {
-                if (sv != null && !sv.token.isEmpty()) connect(sv, f.lan());
+                if (sv != null && !sv.token.isEmpty())
+                    connect(sv, f.signed.contains(sv.token) && Net.now() - f.sigAt < FOUND_TTL ? f.lan() : null);
                 else if (sv != null) {
                     Target t = Target.of(sv);
                     t.lan = f.lan();
@@ -1289,10 +1337,24 @@ public final class MainActivity extends Activity {
     }
 
     /** Автопоиск не обязателен. Без подписи с этого адреса пропуск не отправляем. */
-    private void checkSaved(Pc p, int attempt) {
+    private void checkSaved(Pc p, int attempt, boolean backup) {
         final String token = p.token;
+        final long net = WifiNet.epoch();
+        final java.util.concurrent.FutureTask<Discovery.Found> pending =
+                warm != null && !warm.isDone() && net == warmEpoch && p.lan.equals(warmLan)
+                && token.equals(warmToken) ? warm : null;
         final String name = p.name.isEmpty() ? shortAddr(p.lan) : p.name;
-        tip("Проверяю сохранённый адрес…");
+        if (backup) {
+            // Дадим локальному подтверждению короткую фору. Обе ветви заканчиваются на UI,
+            // connect увеличивает savedAttempt и тем самым отменяет запоздавший ответ.
+            ui.postDelayed(() -> {
+                if (!resumed || installing || attempt != savedAttempt || isFinishing() || isDestroyed()
+                        || pinView != null || authBusy) return;
+                Pc current = store.savedWithToken(token);
+                if (current != null && !current.training && token.equals(current.token))
+                    connect(current, null, true);
+            }, 120);
+        } else tip("Проверяю сохранённый адрес…");
         new Thread(() -> {
             Discovery.Found proof = null;
             boolean local = false;
@@ -1302,7 +1364,10 @@ public final class MainActivity extends Activity {
                     java.net.InetAddress peer = java.net.InetAddress.getByName(u.host);
                     local = WifiNet.onSubnet(peer);
                     if (local) {
-                        proof = Discovery.direct(u, token);
+                        if (pending != null && backup) {
+                            try { proof = pending.get(120, java.util.concurrent.TimeUnit.MILLISECONDS); }
+                            catch (Exception ignored) { }
+                        } else proof = Discovery.direct(u, token, !backup);
                         if (!WifiNet.onSubnet(peer)) { proof = null; local = false; }
                     }
                 }
@@ -1312,10 +1377,11 @@ public final class MainActivity extends Activity {
             ui.post(() -> {
                 if (!resumed || installing || attempt != savedAttempt || isFinishing() || isDestroyed()
                         || pinView != null || authBusy) return;
-                Pc current = store.find(p.lan, "");
+                Pc current = store.savedWithToken(token);
                 if (current == null || current.training || !token.equals(current.token)) return;
                 // Пока шла прямая проверка, ПК мог ответить на обычный поиск с новым IP.
-                Discovery.Found hit = verified;
+                refreshNetwork();
+                Discovery.Found hit = net == foundEpoch ? verified : null;
                 if (hit == null) for (Discovery.Found f : found.values())
                     if (f.signed.contains(token) && Net.now() - f.sigAt < FOUND_TTL) { hit = f; break; }
                 if (hit != null && hit.signed.contains(token) && Net.now() - hit.sigAt < FOUND_TTL) {
@@ -1324,6 +1390,7 @@ public final class MainActivity extends Activity {
                     connect(current, hit.lan());
                     return;
                 }
+                if (backup) { connect(current, null, true); return; }
                 Zhurnal.w("сохранённый ПК: " + (sameSubnet ? "подпись не получена" : "адрес вне подключённой сети Wi-Fi"));
                 String why = sameSubnet
                         ? "ПК не подтвердил сохранённый адрес. Проверь, что доступ открыт. Если включён VPN, проверь доступ к локальной сети. Если адрес изменился, отсканируй QR-код заново."
@@ -1337,7 +1404,14 @@ public final class MainActivity extends Activity {
         }, "ryadom-saved").start();
     }
 
-    private void connect(Pc p, String lanNow) {
+    private void connect(Pc p, String lanNow) { connect(p, lanNow, false); }
+
+    private void connect(Pc p, String lanNow, boolean tried) {
+        if (launchingViewer) return;
+        if (WifiNet.epoch() != foundEpoch) {
+            refreshNetwork();
+            if (!p.token.isEmpty()) lanNow = null;
+        }
         int attempt = ++savedAttempt;
         if (installing) {
             tip("Сейчас ставится обновление — подожди пару секунд");
@@ -1346,17 +1420,27 @@ public final class MainActivity extends Activity {
         ui.removeCallbacks(autoGo);
         hideUpdating();
         String fl = lanNow;
-        if (fl == null) {
-            for (Discovery.Found f : found.values()) if (p.mine(f)) { fl = f.lan(); break; }
+        if (fl == null && !tried) {
+            for (Discovery.Found f : found.values()) {
+                if (!p.mine(f)) continue;
+                if (!p.token.isEmpty() && (!f.signed.contains(p.token) || Net.now() - f.sigAt >= FOUND_TTL)) continue;
+                fl = f.lan();
+                break;
+            }
         }
         List<Url> order = p.order(fl);
         // Телефон на кабеле у этого компьютера — сначала кабель (CableReceiver). Метку
         // кабеля охрана петли спросит до первого запроса с пропуском.
         Url cab = p.training ? null : CableReceiver.cableFor(this, store, p.lan);
         if (cab != null) order.add(0, cab);
+        if (!tried && fl == null && cab == null && !p.training && !order.isEmpty()
+                && !p.lan.isEmpty() && !p.token.isEmpty()) {
+            checkSaved(p, attempt, true);
+            return;
+        }
         if (order.isEmpty()) {
             if (p.training) { tip("Открой «Проверка VPS» на ПК и отсканируй новый QR-код"); return; }
-            if (!p.lan.isEmpty() && !p.token.isEmpty()) checkSaved(p, attempt);
+            if (!p.lan.isEmpty() && !p.token.isEmpty()) checkSaved(p, attempt, false);
             else tip(notHere(p.name.isEmpty() ? shortAddr(p.lan) : p.name));
             return;
         }
@@ -1373,7 +1457,9 @@ public final class MainActivity extends Activity {
         i.putExtra(ViewActivity.X_HOME, p.home);
         i.putExtra(ViewActivity.X_RELAY, p.relay);
         i.putExtra(ViewActivity.X_TRAINING, p.training);
-        startActivityForResult(i, REQ_VIEW);
+        launchingViewer = true;
+        try { startActivityForResult(i, REQ_VIEW); }
+        catch (RuntimeException e) { launchingViewer = false; throw e; }
     }
 
     @Override protected void onActivityResult(int req, int res, Intent data) {

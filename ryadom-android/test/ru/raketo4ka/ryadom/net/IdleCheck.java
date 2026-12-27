@@ -37,6 +37,12 @@ public final class IdleCheck {
         set(Link.class,link,"up",true);
         set(Link.class,link,"openedGeneration",session.generation);
         set(Link.class,link,"ws",w);
+        link.cmd("discard-before-reconnect");
+        var old=w;
+        w=ctor.newInstance(socket,InputStream.nullInputStream(),out);
+        set(Link.class,link,"ws",w);
+        check(!link.send("wrong-socket",old),"old socket");
+        link.diagnostics=true;
         Thread t=startWriter(link),m=startWriter(mic);
         Thread.sleep(150);
         var mx=ManagementFactory.getThreadMXBean();
@@ -57,6 +63,8 @@ public final class IdleCheck {
         check(link.sent<20,"unbounded drag "+link.sent);
         link.cmd("end");
         Thread.sleep(100);
+        String stats=link.takeTiming();
+        check(!stats.isEmpty() && !stats.contains("test-queue") && link.takeTiming().isEmpty(),"diagnostics");
         link.stop();mic.stop();
         t.join(500);m.join(500);
         check(!t.isAlive() && !m.isAlive(),"thread leak");

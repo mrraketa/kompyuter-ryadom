@@ -44,6 +44,9 @@ public final class InputLink extends Link {
 
     private final Object work = new Object();
     private boolean movePending;
+    public volatile boolean fastDisplay;
+    private final StreamPolicy.Motion motion = new StreamPolicy.Motion();
+    private volatile boolean localMoves;
     public final Cursor cursor = new Cursor(this::wakeMove);
 
     private void wakeMove() {
@@ -54,7 +57,9 @@ public final class InputLink extends Link {
     }
 
     private void enqueue(String text) {
-        if (q.offer(text)) synchronized (work) { work.notifyAll(); }
+        Ws target = ws();
+        if (target != null && q.offer(new Command(text, target, diagnostics ? System.nanoTime() : 0)))
+            synchronized (work) { work.notifyAll(); }
     }
 
     // Движение после простоя отправляем сразу. При перетаскивании объединяем
@@ -63,7 +68,9 @@ public final class InputLink extends Link {
         synchronized (work) {
             while (!isStopped() && q.isEmpty()) {
                 if (!movePending) { work.wait(); continue; }
-                long left = 12_000_000L - (System.nanoTime() - lastMoveNs);
+                // Не брать монитор Cursor под work: пробуждение движения идёт в обратном порядке.
+                long now = System.nanoTime();
+                long left = motion.interval(now, localMoves && fastDisplay) - (now - lastMoveNs);
                 if (lastMoveNs == 0 || left <= 0) break;
                 work.wait(left / 1_000_000L, (int) (left % 1_000_000L));
             }
@@ -72,7 +79,26 @@ public final class InputLink extends Link {
     }
     /** Предел одного сообщения с запасом: компьютер рвёт канал на сообщении длиннее 16384 байт. */
     static final int MAX_MSG = 12000;
-    private final LinkedBlockingQueue<String> q = new LinkedBlockingQueue<>(512);
+    private static final class Command {
+        final String text;
+        final Ws target;
+        final long at;
+        Command(String value, Ws target, long at) { this.text = value; this.target = target; this.at = at; }
+    }
+    private final LinkedBlockingQueue<Command> q = new LinkedBlockingQueue<>(512);
+    public volatile boolean diagnostics;
+    private int queueMax, writeMax, samples;
+    private synchronized void note(long queued, long start, long end) {
+        if (queued != 0) queueMax = Math.max(queueMax, (int)((start - queued) / 1000));
+        writeMax = Math.max(writeMax, (int)((end - start) / 1000));
+        samples++;
+    }
+    public synchronized String takeTiming() {
+        if (samples == 0) return "";
+        String timing = " | ввод пакетов " + samples + " очередь команд≤" + queueMax + "мкс запись≤" + writeMax + "мкс";
+        samples = queueMax = writeMax = 0;
+        return timing;
+    }
     private volatile Listener listener;
     private volatile PadListener padListener;
     private volatile Thread writer, padWriter;
@@ -125,6 +151,9 @@ public final class InputLink extends Link {
 
     @Override protected void onOpen(Ws w) {
         cursor.resetSeq();
+        motion.reset();
+        Url route = liveAddress();
+        localMoves = route != null && !route.tls && route.privateV4();
         q.clear();
         // Сначала отпустить то, что могло остаться зажатым после обрыва (П-2).
         byte[] padFree = null;
@@ -174,6 +203,7 @@ public final class InputLink extends Link {
                 cursor.onServer(x, y, sw, sh, sq);
                 cursorMsgs++;
                 lastSeqEcho = sq;
+                if (localMoves && fastDisplay) motion.ack(sq, System.nanoTime());
             } catch (NumberFormatException ignored) {
                 return;
             }
@@ -318,25 +348,33 @@ public final class InputLink extends Link {
             try { awaitWork(lastMoveNs); }
             catch (InterruptedException e) { return; }
             if (isStopped()) return;
-            String first = q.poll();
+            Command first = q.poll();
+            Ws target = ws();
+            if (first != null && first.target != target) first = null;
             b.setLength(0);
             // Сначала накопленный сдвиг: он был сделан раньше, чем команды после него.
             String mv = cursor.takeMove();
-            if (mv != null) { b.append(mv); lastMoveNs = System.nanoTime(); }
+            if (mv != null) {
+                b.append(mv);
+                lastMoveNs = System.nanoTime();
+                if (localMoves && fastDisplay) motion.sent(cursor.seq(), lastMoveNs);
+            }
             if (first != null) {
                 if (b.length() > 0) b.append('\n');
-                b.append(first);
+                b.append(first.text);
                 // Проверяем ДО добавления: раньше хвостовая команда могла вытолкнуть
                 // сообщение за предел. Команды — только ASCII (%XX), символ = байт.
-                String more;
-                while ((more = q.peek()) != null && b.length() + 1 + more.length() <= MAX_MSG) {
-                    q.poll();
-                    b.append('\n').append(more);
+                Command more;
+                while ((more = q.peek()) != null && more.target == target && b.length() + 1 + more.text.length() <= MAX_MSG) {
+                    if (!q.remove(more)) break;
+                    b.append('\n').append(more.text);
                 }
             }
             if (b.length() == 0) continue;
             String m = b.toString();
-            if (send(m)) {
+            long at = diagnostics ? System.nanoTime() : 0;
+            if (send(m, target)) {
+                if (at != 0) note(first == null ? 0 : first.at, at, System.nanoTime());
                 sent++;
                 track(m);
             }

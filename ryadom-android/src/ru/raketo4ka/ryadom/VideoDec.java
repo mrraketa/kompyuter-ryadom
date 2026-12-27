@@ -124,12 +124,15 @@ final class VideoDec {
     // постоянный, нужна лишь разница) за последние ~150 кадров.
     private final int[] road = new int[150];
     private int roadN, roadPos, roadMode, offset;
-    private long lastRecvNs;
+    private long lastRecvNs, protectUntil, shrinkAt;
+    private int floorMs;
+    volatile boolean homeAuto;
 
     // После смены канала старый запас уже не описывает задержку новой сети.
     synchronized void resetTiming() {
         roadN = roadPos = smoothMs = 0;
-        lastRecvNs = 0;
+        lastRecvNs = protectUntil = shrinkAt = 0;
+        floorMs = 0;
     }
     private final int[] sorted = new int[150];
     volatile long decoded, fed, dropped, resets;
@@ -289,6 +292,19 @@ final class VideoDec {
         addSample(d);
         int base = sorted[0], p95 = sorted[Math.min(roadN - 1, roadN * 95 / 100)];
         int lo = m == 1 ? 40 : 0, hi = m == 1 ? 300 : 150;
+        // Авто в домашней сети: редкие задержки теряются в p95. После первой
+        // задержки сохраняем небольшой запас, затем убираем его без резкого скачка.
+        if (m == 0 && homeAuto) {
+            long ms = f.recvNs / 1_000_000L;
+            if (d - base >= 15) {
+                floorMs = Math.max(floorMs, Math.min(40, d - base + 4));
+                protectUntil = ms + 6000;
+            } else if (ms >= protectUntil && ms >= shrinkAt && floorMs > 0) {
+                floorMs--;
+                shrinkAt = ms + 100;
+            }
+            lo = floorMs;
+        } else floorMs = 0;
         int sh = Math.max(lo, Math.min(hi, p95 - base + 4));
         smoothMs = sh;
         long wait = (long) (base + sh - d) * 1000000L;

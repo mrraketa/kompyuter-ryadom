@@ -131,6 +131,55 @@ public final class VideoLink extends Link {
         return "нет кадров " + since / 1000 + " с при живом канале";
     }
 
+    public boolean recentFrame() {
+        return !hold && (tileMode ? frameAt >= openAt : gotFirst && Net.now() - frameAt < 1500);
+    }
+
+    private volatile boolean checking;
+    private volatile long nextCheck;
+    private Ws probed;
+    private long probedFrame, probedGen, probedSeq, probedAt;
+
+    /** Только при поддержке vseq на ПК. Не трогаем медленный первый кадр, JPEG и старые ПК. */
+    public void checkProgress() {
+        final long now = Net.now(), last = frameAt;
+        final Ws w = ws();
+        final Url via = liveAddress();
+        if (checking || hold || tileMode || openFrames < 30 || now - last < 2200
+                || now < nextCheck || via == null || w == null || !ses.isUp()
+                || !via.equals(ses.url())) return;
+        final long generation = ses.networkGeneration();
+        checking = true;
+        nextCheck = now + 850;
+        new Thread(() -> {
+            try {
+                java.util.Map<String, Object> st = Api.stat(ses, via, generation, true);
+                long seq = Json.num(st, "vseq", -1), gen = Json.num(st, "gen", -1);
+                long t = Net.now();
+                if (seq <= 0 || gen < 0 || Json.num(st, "ec", 0) < 1 || t - now > 1500
+                        || generation != ses.networkGeneration() || !ses.isUp()
+                        || hold || tileMode || w != ws() || last != frameAt) return;
+                if (probed == w && probedFrame == last && probedGen == gen && seq > probedSeq
+                        && t - probedAt >= 600 && t - probedAt < 3500 && t - last >= 3000
+                        && w.lastHeard > last && t - w.lastHeard < PING_MS + 1000) {
+                    // Два свежих ответа одного кодера. Переоткрываем только этот видеоканал.
+                    if (hold || tileMode || last != frameAt || ws() != w) return;
+                    nextCheck = t + 60_000;
+                    starves++;
+                    Zhurnal.often("видео прогресс", "Кадры на ПК идут, на телефоне нет — переоткрываю видео");
+                    reconnect(w);
+                }
+                probed = w;
+                probedFrame = last;
+                probedGen = gen;
+                probedSeq = seq;
+                probedAt = t;
+            } catch (IOException | RuntimeException ignored) {
+                // Ошибка диагностики не является причиной прерывать поток.
+            } finally { checking = false; }
+        }, "ryadom-progress").start();
+    }
+
     public VideoLink(Session s, Sink sink) {
         super(s, "video");
         this.sink = sink;

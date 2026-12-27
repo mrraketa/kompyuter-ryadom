@@ -53,5 +53,24 @@ public class TimingCheck {
             }
         }
         System.out.println("p95 equality OK 120000");
+        VideoDec.smooth=1;
+        dec.homeAuto=true;
+        dec.resetTiming();
+        for(int i=0;i<300;i++)step(33,8);
+        step(33,32);
+        if(dec.smoothMs!=40)throw new AssertionError("manual smooth");
+        VideoDec.smooth=0;
+        for(int i=0;i<300;i++)step(33,8);
+        if(dec.smoothMs!=4)throw new AssertionError("stable auto");
+        step(33,32);
+        if(dec.smoothMs!=28)throw new AssertionError("late packet");
+        for(int i=0;i<175;i++)step(33,8);
+        if(dec.smoothMs!=28)throw new AssertionError("protection period");
+        for(int i=0;i<160;i++)step(33,8);
+        if(dec.smoothMs!=4)throw new AssertionError("calm again");
+        dec.homeAuto=false;
+        step(33,32);
+        if(dec.smoothMs!=4)throw new AssertionError("remote unaffected");
+        System.out.println("auto stable, spike, hold, reset and manual OK");
     }
 }
