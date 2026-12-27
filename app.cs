@@ -767,9 +767,18 @@ static class Core
 
     internal static string PhoneKeyboard(string flags, string sel, Func<string, string> probe)
     {
-        if (!flags.Contains(" --keyboard=uhid")) return flags;
+        if (!flags.Contains(" --keyboard=uhid") && !flags.Contains(" --mouse=uhid")) return flags;
         string result = probe(sel + " shell \"if [ -r /dev/uhid ] && [ -w /dev/uhid ]; then echo uhid; else echo sdk; fi\"");
-        return result.Trim() == "sdk" ? flags.Replace(" --keyboard=uhid", " --keyboard=sdk") : flags;
+        // Run добавляет сообщения adb из stderr. Меняем режим только при
+        // однозначном ответе устройства и только на время этого подключения.
+        bool sdk = false;
+        foreach (string row in result.Split('\n'))
+        {
+            string answer = row.Trim();
+            if (answer == "uhid") return flags;
+            if (answer == "sdk") sdk = true;
+        }
+        return sdk ? flags.Replace(" --keyboard=uhid", " --keyboard=sdk").Replace(" --mouse=uhid", "") : flags;
     }
 
     internal static string KeyDevice(string mode, string flags, string sel, Func<string,string> probe)
@@ -961,7 +970,7 @@ sealed class PhoneTyping : IDisposable
             case Key.Back: code = 67; break;
             case Key.Delete: code = 112; break;
             case Key.Tab: code = 61; break;
-            case Key.Escape: code = 4; break;
+            case Key.Escape: code = 111; break; // KEYCODE_ESCAPE
             case Key.Left: code = 21; break;
             case Key.Right: code = 22; break;
             case Key.Up: code = 19; break;
@@ -1636,7 +1645,7 @@ class PhoneFrame : Window
             if (id != System.Threading.Volatile.Read(ref clickId)) return;
             // В полноэкранном плеере двойное нажатие перематывает видео.
             // Плавающий языковой значок тоже даёт mInputShown=true.
-            string skipPlayer = landscape ? "dumpsys window displays | grep -m1 'type=statusBars frame=' | grep -q 'visible=false' && exit; " : "";
+            string skipPlayer = landscape ? "dumpsys window displays | grep -m1 -E 'type=(statusBars|ITYPE_STATUS_BAR) (frame|attachedInsets)=' | grep -q 'visible=false' && exit; " : "";
             string active = Core.Run(Core.Adb, target + " shell \"" + skipPlayer +
                 "dumpsys input_method | grep -c 'mInputShown=true'\"",1800);
             int n;
@@ -4799,7 +4808,7 @@ class SettingsWindow : Window
         c3.Children.Add(SegRow("KEYBOARD", "Клавиатура компьютера",
             "«Телефон» работает без специальных возможностей. Меняй язык через Ctrl + пробел или Alt + Shift. Левый Alt + K открывает раскладки Android. " +
             "Чтобы открыть клавиатуру телефона, нажми на поле ещё раз или нажми F8, если вверху есть значок клавиатуры. " +
-            "Для режима «Windows» нужен «Ввод с ПК» на Android 13 и новее.",
+            "Только для режима «Windows» на Android 13 и новее включи «Рядом · ввод с ПК» в специальных возможностях телефона.",
             new string[] { "PHONE", "AUTO", "SDK" }, new string[] { "Телефон", "Windows", "Совместимость" }, false));
         sp.Children.Add(Group("Звук и управление", c3));
 
@@ -31859,7 +31868,7 @@ static class Upd
 
     // Номер этой версии. Поднимать при каждой выкладке: tools\podpisat.ps1 берёт
     // его отсюда и номер не больше прошлого подписанного не подписывает.
-    public const int Version = 63;
+    public const int Version = 65;
 
     static bool Verify(byte[] data, byte[] sg, string pub)
     {

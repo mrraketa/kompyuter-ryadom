@@ -182,7 +182,16 @@ static class PokazCheck
         string sdk = Core.BuildFlags();
         Check(sdk.Contains(" --mouse=uhid") && sdk.Contains(" --keyboard=sdk") &&
               !sdk.Contains(" --keyboard=uhid"), "compatibility keyboard independent of mouse");
-        Check(Core.PhoneKeyboard(sdk, target, noProbe) == sdk, "manual compatibility bypasses probe");
+        Check(Core.PhoneKeyboard(sdk, target, delegate { return "uhid"; }) == sdk, "available physical mouse stays enabled");
+        Check(Core.PhoneKeyboard(sdk, target, delegate { return "sdk"; }) == sdk.Replace(" --mouse=uhid", ""),
+              "old Android with manual keyboard falls back to touch mouse");
+        Check(Core.PhoneKeyboard(" --keyboard=sdk", target, noProbe) == " --keyboard=sdk",
+              "no probe without any physical input");
+        foreach (string reply in new string[] { "warning\nsdk\r\n", "sdk\nwarning", "  sdk  " })
+            Check(Core.PhoneKeyboard(wifi + " --mouse=uhid", target, delegate { return reply; }) == withoutHid,
+                  "missing UHID falls back for this session despite warnings");
+        foreach (string reply in new string[] { "", "warning sdk", "uhid\nwarning", "uhid\nsdk" })
+            Check(Core.PhoneKeyboard(wifi, target, delegate { return reply; }) == wifi, "ambiguous output keeps the requested mode");
         foreach (string key in Core.Order)
             if (!Core.S.ContainsKey(key)) Core.S[key] = "";
         Core.Save();
@@ -217,6 +226,7 @@ static class PokazCheck
         Jr.Dir = Core.TxtDir;
         Keyboard();
         Check(PhoneTyping.AndroidKey(Key.Enter, 0) == 66 && PhoneTyping.AndroidKey(Key.Back, 0) == 67, "editor controls");
+        Check(PhoneTyping.AndroidKey(Key.Escape, 0) == 111, "editor accepts Android Escape, not Back");
         Check(PhoneTyping.AndroidKey(Key.Left, ModifierKeys.Shift) == (21 | 256), "select left");
         Check(PhoneTyping.AndroidKey(Key.A, ModifierKeys.Control) == (29 | (4096 << 8)), "select all");
         Check(PhoneTyping.AndroidKey(Key.A, 0) == 0 && PhoneTyping.AndroidKey(Key.OemPeriod, 0) == 0, "letters and punctuation via text only");
