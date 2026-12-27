@@ -2,7 +2,6 @@ package ru.raketo4ka.ryadom.net;
 
 import java.io.IOException;
 import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.TimeUnit;
 
 /**
  * Микрофон телефона → компьютер: /wsm (docs/mikrofon.md, «Канал /wsm»).
@@ -41,7 +40,7 @@ public final class MicLink extends Link {
     private volatile boolean on;
     /** Канал, на который уже ушёл заголовок: до него пакеты слать нельзя. */
     private volatile Ws ready;
-    private Thread writer;
+    private volatile Thread writer;
     public volatile long packets, bytes, drops;
     /** Пришёл ли «ok» по нынешнему соединению — по нему видно, что компьютер знает /wsm. */
     public volatile boolean okSeen;
@@ -133,7 +132,7 @@ public final class MicLink extends Link {
     private void writeLoop() {
         while (!isStopped()) {
             Object o;
-            try { o = q.poll(200, TimeUnit.MILLISECONDS); }
+            try { o = q.take(); }
             catch (InterruptedException e) { return; }
             Ws w = ready;
             if (o == null || w == null) continue;

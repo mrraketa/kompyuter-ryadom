@@ -26,7 +26,11 @@ public final class Frame {
     public int off, len;
 
     public static Frame parse(byte[] b) {
-        if (b == null || b.length < HEAD) return null;
+        return b == null ? null : parse(b, b.length);
+    }
+
+    static Frame parse(byte[] b, int size) {
+        if (size < HEAD || size > b.length) return null;
         int t = b[0] & 0xFF;
         if (t != H264 && t != AV1) return null;
         Frame f = new Frame();
@@ -40,11 +44,11 @@ public final class Frame {
         f.sh = u16(b, 12);
         f.buf = b;
         f.off = HEAD;
-        if ((b[1] & 2) != 0 && b.length >= HEAD + 4) {
+        if ((b[1] & 2) != 0 && size >= HEAD + 4) {
             f.ts = (b[14] & 0xFFL) | ((b[15] & 0xFFL) << 8) | ((b[16] & 0xFFL) << 16) | ((b[17] & 0xFFL) << 24);
             f.off = HEAD + 4;
         }
-        f.len = b.length - f.off;
+        f.len = size - f.off;
         return f;
     }
 

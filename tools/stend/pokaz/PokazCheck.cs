@@ -59,8 +59,78 @@ static class PokazCheck
         return Mdns.Parse(bytes.ToArray(), bytes.Count, Ip, "_adb-tls-pairing", Name);
     }
 
+    static int LanguageChanges(params int[] scans)
+    {
+        var chord = new MirrorKeys.LayoutChord();
+        int n = 0;
+        foreach (int scan in scans)
+        {
+            if (scan == 0) chord.Reset();
+            else if (chord.Push(Math.Abs(scan), scan > 0, true, false)) n++;
+        }
+        return n;
+    }
+    static void LayoutKeys()
+    {
+        const int alt = 0x38, shift = 0x2a;
+        foreach (int a in new[] {alt,0x138})
+            foreach (int s in new[] {shift,0x36})
+            {
+                Check(LanguageChanges(a,s,-s,-a) == 1 && LanguageChanges(s,a,-a,-s) == 1, "Alt+Shift in both orders");
+                Check(LanguageChanges(a,s,-a,-s) == 1 && LanguageChanges(s,a,-s,-a) == 1, "release in press order");
+                Check(LanguageChanges(a,s,-s,s,-s,-a) == 2, "two taps with Alt held");
+                Check(LanguageChanges(a,s,15,-15,-s,-a) == 0, "Alt Shift Tab stays local");
+            }
+        Check(LanguageChanges(alt,shift,0,-alt,-shift) == 0, "focus loss cancels pending language change");
+        Check(LanguageChanges(shift,16,-16,-shift,alt,37,-37,-alt) == 0, "uppercase and Alt K keep language");
+        Check(LanguageChanges(29,57,-57,-29) == 0, "no extra switch on Ctrl Space");
+        Check(LanguageChanges(alt,shift,0x36,-0x36,-shift,-alt) == 0, "both shift keys held");
+        var g = new MirrorKeys.LayoutChord();
+        g.Push(alt,true,true,true);
+        g.Push(shift,true,true,false);
+        Check(!g.Push(shift,false,false,false),"Ctrl Alt Shift excluded");
+        g.Reset();
+        g.Push(alt,true,true,false);
+        g.Push(shift,true,true,false);
+        Check(!g.Push(shift,true,false,false) && g.Push(alt,false,false,false) &&
+              !g.Push(shift,false,false,false),"no repeat on key auto-repeat");
+    }
+
+    static void Player()
+    {
+        double vivo = 2640.0/1216;
+        foreach (int w in new[] {320,640,1280,1920,2560,3440})
+        foreach (int h in new[] {384,688,1048,1408,1440})
+        foreach (double aspect in new[] {vivo,1/vivo,16.0/9})
+        {
+            var size = PhoneView.Frame(w,h,aspect,false);
+            Check(size.Width <= w && size.Height <= h && (size.Width == w || size.Height == h) &&
+                Math.Abs(size.Width - size.Height * aspect) <= Math.Max(1, aspect / 2 + .01),
+                "all phone edges visible, ratio preserved");
+        }
+        Check(PhoneView.Frame(2560,1408,vivo,false).Height == 1179,"vivo unclipped at 1440p");
+        Check(PhoneView.Frame(2560,1408,vivo,true).Width > 2560,"optional previous zoom");
+        Check(PhoneView.Frame(640,720,vivo,true)==PhoneView.Frame(640,720,vivo,false),"limit extreme crop");
+        Check(PhoneView.Frame(640,720,1/vivo,true)==PhoneView.Frame(640,720,1/vivo,false),"portrait never cropped");
+        var v = new PhoneView();
+        Check(v.BarVisible(false) && !v.AutoHide,"visible by default");
+        v.Toggle();
+        Check(!v.BarVisible(false) && v.BarVisible(true),"panel keeps controls");
+        Check(!v.Hover(true,1,true,5) && !v.Peek,"do not reopen under original click");
+        v.Hover(true,230,true,50);
+        Check(v.Hover(true,2,true,100) && v.Peek,"top edge");
+        Check(!v.Hover(true,30,false,2500) && v.Peek,"stay on controls");
+        Check(!v.Hover(true,140,true,2650) && v.Peek,"short grace");
+        Check(v.Hover(false,140,false,3120) && !v.Peek,"hide when pointer leaves");
+        v.Hover(true,5,true,4000);
+        v.Toggle();
+        Check(v.BarVisible(false) && !v.AutoHide && !v.Peek,"pin from peek");
+    }
+
     static void Keyboard()
     {
+        Player();
+        LayoutKeys();
         Core.Defaults();
         Core.StFile = Path.Combine(Core.TxtDir, "state.txt");
         Core.CfgFile = Path.Combine(Core.TxtDir, "config.txt");
@@ -73,6 +143,19 @@ static class PokazCheck
         Check(wifi.Contains(" --keyboard=uhid") && wifi.Contains("--video-bit-rate=16M") &&
               !wifi.Contains("--window-borderless"), "Wi-Fi and native window");
         string target = "-s " + Ip + ":5555";
+        Func<string,string> present = delegate(string cmd) { return cmd == "-d get-serialno" ? "ABC123" : "ready"; };
+        Check(Core.KeyDevice("PHONE",usb,"-d",present) == "-s ABC123", "USB sticks to selected phone");
+        Check(Core.KeyDevice("PHONE",usb,target,present) == target, "WiFi target unchanged");
+        Check(Core.KeyDevice("PHONE",usb,target,delegate { return ""; }) == null, "keep scrcpy on old Android");
+        Check(Core.KeyDevice("PHONE",usb,"-s invalid arg",present) == null, "invalid target");
+        Check(Core.KeyDevice("AUTO",usb,target,present) == null && Core.KeyDevice("SDK",usb,target,present) == null,
+              "separate keys only for phone mode");
+        Check(Core.KeyDevice("PHONE",wifi,target,present) == null &&
+              Core.KeyDevice("PHONE",usb+" --new-display=123",target,present) == null,"no extra keys in other windows");
+        Check(MirrorKeys.Usage(16)==20 && MirrorKeys.Usage(29)==224 && MirrorKeys.Usage(57)==44, "Q and Ctrl+Space");
+        Check(MirrorKeys.Usage(14)==42 && MirrorKeys.Usage(28)==40 && MirrorKeys.Usage(0x14b)==80 && MirrorKeys.Usage(0x153)==76,
+              "editing keys");
+        Check(MirrorKeys.Usage(0x15b)==0 && MirrorKeys.Usage(511)==0, "Windows and unknown stay local");
         int queries = 0;
         string withoutHid = Core.PhoneKeyboard(wifi, target, delegate(string command)
         {
@@ -82,7 +165,12 @@ static class PokazCheck
         });
         Check(queries == 1 && withoutHid == wifi.Replace("--keyboard=uhid", "--keyboard=sdk"),
               "old Android only changes the keyboard");
-        Check(Core.S["KEYBOARD"] == "AUTO" && Core.MirrorFlags(target, false) == wifi, "fallback does not stick");
+        Check(Core.S["KEYBOARD"] == "PHONE" && Core.MirrorFlags(target, false) == wifi, "fallback does not stick");
+        Check(!Core.WindowsTyping(Core.S["KEYBOARD"], wifi), "default never uses accessibility");
+        Check(!Core.WindowsTyping("PHONE", usb), "native USB typing only");
+        Check(!Core.WindowsTyping("AUTO", withoutHid), "no editor for SDK fallback");
+        Check(Core.WindowsTyping("AUTO", usb) && Core.WindowsTyping("AUTO", wifi), "Windows mode for old settings");
+        Check(!Core.WindowsTyping("unknown", usb), "unknown mode stays native");
         Check(Core.PhoneKeyboard(usb, "-d", delegate(string command)
         {
             Check(command.StartsWith("-d shell "), "USB probe uses USB");
@@ -115,7 +203,12 @@ static class PokazCheck
                   "no keyboard for " + mode);
         }
         Core.Defaults();
-        Check(Core.S["KEYBOARD"] == "AUTO" && Core.MirrorFlags("-d", true) == usb, "reset restores keyboard");
+        Check(Core.S["KEYBOARD"] == "PHONE" && Core.MirrorFlags("-d", true) == usb, "reset restores native keyboard");
+        Check(!Core.WindowsTyping("AUTO", app), "separate display has no editor");
+        Core.Save();
+        Core.S["KEYBOARD"] = "AUTO";
+        Core.Load();
+        Check(Core.S["KEYBOARD"] == "PHONE", "native keyboard survives restart");
     }
 
     static int Main()

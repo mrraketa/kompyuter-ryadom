@@ -1,0 +1,102 @@
+// Ручные часы. Можно выполнить даже уже снятую с очереди задачу.
+final class RetryCheck {
+    static class Session {}
+    static class Ws {
+        int closed;
+        void close() { closed++; }
+    }
+    static class VideoLink {
+        String closeWhy;
+        Ws ws = new Ws();
+        Ws ws() { return ws; }
+        /*RECONNECT*/
+    }
+    static class Queue {
+        int delay;
+        Runnable task;
+        void postDelayed(Runnable r, int wait) { task = r; delay = wait; }
+        void removeCallbacks(Runnable r) { if (r == task) task = null; }
+        Runnable take() { Runnable r = task; task = null; return r; }
+    }
+    final Queue ui = new Queue();
+    volatile Session session = new Session();
+    volatile VideoLink video = new VideoLink();
+    /*DELAY*/
+    /*DISCONNECT*/
+    }
+    /*NEED*/
+    /*KEY*/
+    static int tests, failed;
+    static void check(String name, boolean ok) {
+        tests++;
+        if (!ok) failed++;
+        System.out.println((ok ? "OK " : "FAIL ") + name);
+    }
+    void test(int n, int ms) {
+        String tag = ms + " ms ";
+        onNeedKey(retryWait(n));
+        check(tag + "deadline", ui.delay == ms && ui.task != null && video.ws.closed == 0);
+        Runnable stale = ui.task;
+        disconnect();
+        check(tag + "cancel on disconnect", ui.task == null);
+        session = new Session();
+        video = new VideoLink();
+        stale.run();
+        check(tag + "disconnect and new link", video.ws.closed == 0);
+        onNeedKey(retryWait(n));
+        stale = ui.take();
+        video = null;
+        session = new Session();
+        video = new VideoLink();
+        stale.run();
+        check(tag + "dequeued then new link", video.ws.closed == 0);
+        video = new VideoLink();
+        onNeedKey(retryWait(n));
+        session = new Session();
+        ui.take().run();
+        check(tag + "new session only", video.ws.closed == 0);
+        video = new VideoLink();
+        onNeedKey(retryWait(n));
+        video = new VideoLink();
+        ui.take().run();
+        check(tag + "new link only", video.ws.closed == 0);
+        video = new VideoLink();
+        onNeedKey(retryWait(n));
+        video.ws = new Ws();
+        ui.take().run();
+        check(tag + "reopen same link", video.ws.closed == 0);
+        video = new VideoLink();
+        onNeedKey(retryWait(n));
+        stale = ui.task;
+        disconnect();
+        session = new Session();
+        video = new VideoLink();
+        onNeedKey(retryWait(n));
+        stale.run();
+        boolean untouched = video.ws.closed == 0 && ui.task != null;
+        ui.take().run();
+        check(tag + "old callback cannot cancel new request", untouched && video.ws.closed == 1);
+        video = new VideoLink();
+        onNeedKey(retryWait(n));
+        stale = ui.take();
+        onNeedKey(retryWait(n));
+        stale.run();
+        check(tag + "superseded callback", video.ws.closed == 0);
+        int previous = video.ws.closed;
+        ui.take().run();
+        check(tag + "current callback", video.ws.closed == previous + 1);
+        video = new VideoLink();
+        onNeedKey(retryWait(n));
+        stale = ui.task;
+        onNeedKey(0);
+        check(tag + "immediate", video.ws.closed == 1 && ui.task == null);
+        stale.run();
+        check(tag + "no duplicate after immediate", video.ws.closed == 1);
+    }
+    public static void main(String[] args) {
+        new RetryCheck().test(2, 500);
+        new RetryCheck().test(6, 8000);
+        System.out.println("Android " + (tests - failed) + "/" + tests);
+        if (failed != 0) System.exit(1);
+    }
+}

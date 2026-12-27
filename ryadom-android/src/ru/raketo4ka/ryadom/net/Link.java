@@ -56,7 +56,7 @@ public abstract class Link {
      */
     protected boolean steersAddress() { return true; }
 
-    public boolean isUp() { return up && openedGeneration == ses.generation; }
+    public boolean isUp() { return !stopped && up && openedGeneration == ses.generation; }
 
     public boolean isStopped() { return stopped; }
 
@@ -115,7 +115,7 @@ public abstract class Link {
                 onOpen(w);
                 while (!stopped && round == ses.generation) {
                     Ws.Msg m = w.read();
-                    if (round == ses.generation) onMessage(w, m);
+                    if (!stopped && !w.isClosed() && round == ses.generation) onMessage(w, m);
                 }
             } catch (AuthException e) {
                 synchronized (ses) {
@@ -126,7 +126,7 @@ public abstract class Link {
                     Zhurnal.often("отказ " + name + again + " " + at, name + ": компьютер не принял пропуск (401) на " + at
                             + (again ? " — пробую другой адрес" : " — нужен код"));
                     if (!again) {
-                        stopped = true;
+                        stop(); // Будим и ожидающие ввода/звука потоки.
                         ses.authFailed(this);
                     }
                 }
@@ -181,17 +181,27 @@ public abstract class Link {
 
     /** Порвать текущее соединение — поток сам откроет новое. */
     public void reconnect() {
-        Ws w = ws;
-        if (w != null) {
+        reconnect(ws);
+    }
+
+    /** За время ожидания канал мог открыться заново. Закрываем только прежний сокет. */
+    public void reconnect(Ws expected) {
+        if (expected != null && expected == ws) {
             closeWhy = "переоткрываю канал";
-            w.close();
+            expected.close();
         }
     }
 
     public void stop() {
-        stopped = true;
-        Ws w = ws;
+        Net.Dial pending;
+        Ws w;
+        synchronized (ses) {
+            stopped = true;
+            w = ws;
+            pending = dial;
+        }
         if (w != null) w.close();
+        else if (pending != null) pending.cancel(); // Ещё ждём ответа на открытие.
         synchronized (sleepLk) { sleepLk.notifyAll(); }
     }
 

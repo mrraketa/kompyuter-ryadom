@@ -123,7 +123,14 @@ final class VideoDec {
     // Сколько кадр был в дороге (по часам телефона минус время компьютера: сдвиг часов
     // постоянный, нужна лишь разница) за последние ~150 кадров.
     private final int[] road = new int[150];
-    private int roadN, roadPos;
+    private int roadN, roadPos, roadMode, offset;
+    private long lastRecvNs;
+
+    // После смены канала старый запас уже не описывает задержку новой сети.
+    synchronized void resetTiming() {
+        roadN = roadPos = smoothMs = 0;
+        lastRecvNs = 0;
+    }
     private final int[] sorted = new int[150];
     volatile long decoded, fed, dropped, resets;
     volatile int width, height;
@@ -228,12 +235,12 @@ final class VideoDec {
         if (failWh != null) failed(failWh[0], failWh[1], false);
         if (c == null) return false;
         Integer idx = null;
-        long end = System.currentTimeMillis() + 1500;
+        long startNs = System.nanoTime();
         try {
             while (idx == null) {
                 idx = freeIn.poll(40, TimeUnit.MILLISECONDS);
                 if (gen != g) return false;
-                if (idx == null && System.currentTimeMillis() > end) {
+                if (idx == null && System.nanoTime() - startNs >= 1_500_000_000L) {
                     broken(g);
                     return false;
                 }
@@ -266,22 +273,52 @@ final class VideoDec {
      * Когда показать кадр (System.nanoTime). Едет через декодер в presentationTimeUs:
      * декодер возвращает его с готовым кадром. Без плавности — «сейчас».
      */
-    private long showAt(Frame f) {
+    private synchronized long showAt(Frame f) {
         long now = System.nanoTime();
         int m = smooth;
-        if (f.ts < 0 || m == 2 || f.recvNs == 0) { smoothMs = 0; return now; }
+        if (f.ts < 0 || m == 2 || f.recvNs == 0) { resetTiming(); return now; }
+        if (roadMode != m || f.recvNs < lastRecvNs || f.recvNs - lastRecvNs > 1_000_000_000L)
+            resetTiming();
+        roadMode = m;
+        lastRecvNs = f.recvNs;
         int d = (int) (f.recvNs / 1000000L - f.ts);
-        road[roadPos] = d;
-        roadPos = (roadPos + 1) % road.length;
-        if (roadN < road.length) roadN++;
-        System.arraycopy(road, 0, sorted, 0, roadN);
-        Arrays.sort(sorted, 0, roadN);
+        // Сдвиг часов не влияет на разброс. Вычитание по модулю 2^32
+        // оставляет рядом соседние значения даже при переходе через границу int.
+        if (roadN == 0) offset = d;
+        d -= offset;
+        addSample(d);
         int base = sorted[0], p95 = sorted[Math.min(roadN - 1, roadN * 95 / 100)];
         int lo = m == 1 ? 40 : 0, hi = m == 1 ? 300 : 150;
         int sh = Math.max(lo, Math.min(hi, p95 - base + 4));
         smoothMs = sh;
         long wait = (long) (base + sh - d) * 1000000L;
         return wait > 0 ? f.recvNs + wait : now;
+    }
+
+    // В окне заменяется только один отсчёт. Сдвигаем лишь диапазон
+    // между старым и новым местами, сохраняя точный перцентиль.
+    private void addSample(int value) {
+        int old = road[roadPos];
+        road[roadPos] = value;
+        roadPos = (roadPos + 1) % road.length;
+        if (roadN < road.length) {
+            int insert = Arrays.binarySearch(sorted, 0, roadN, value);
+            if (insert < 0) insert = ~insert;
+            System.arraycopy(sorted, insert, sorted, insert + 1, roadN - insert);
+            sorted[insert] = value;
+            roadN++;
+        } else if (old != value) {
+            int out = Arrays.binarySearch(sorted, old);
+            int insert = Arrays.binarySearch(sorted, value);
+            if (insert < 0) insert = ~insert;
+            if (insert > out) {
+                insert--;
+                System.arraycopy(sorted, out + 1, sorted, out, insert - out);
+            } else {
+                System.arraycopy(sorted, insert, sorted, insert + 1, out - insert);
+            }
+            sorted[insert] = value;
+        }
     }
 
     private void broken(int g) {
@@ -449,12 +486,13 @@ final class VideoDec {
 
                     @Override public void onOutputBufferAvailable(MediaCodec mc, int index, MediaCodec.BufferInfo info) {
                         try {
-                            decoded++;
-                            shown();
-                            if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0 || mc != codec) {
+                            if (mc != codec || gen != myGen
+                                    || (info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                                 mc.releaseOutputBuffer(index, false);
                                 return;
                             }
+                            decoded++;
+                            shown();
                             if (smoothMs > 0) {
                                 // Плавность: на экран к своему моменту — система сама
                                 // покажет его вовремя или пропустит опоздавший.
@@ -470,13 +508,15 @@ final class VideoDec {
                             }
                             // Вывод — следующим шагом того же потока: если декодер
                             // успел выдать пачку, до вывода дойдёт только последний.
-                            if (pendingOut >= 0 && pendingCodec == mc) {
+                            boolean scheduled = pendingOut >= 0 && pendingCodec == mc;
+                            if (scheduled) {
                                 mc.releaseOutputBuffer(pendingOut, false);
                                 skipped++;
                             }
                             pendingOut = index;
                             pendingCodec = mc;
-                            handler.post(flushOut);
+                            // Уже поставленная задача заберёт последний кадр пачки.
+                            if (!scheduled) handler.post(flushOut);
                         } catch (RuntimeException ignored) { }
                     }
 
@@ -491,6 +531,7 @@ final class VideoDec {
                     }
 
                     @Override public void onOutputFormatChanged(MediaCodec mc, MediaFormat f) {
+                        if (mc != codec || gen != myGen) return;
                         try {
                             width = f.getInteger(MediaFormat.KEY_WIDTH);
                             height = f.getInteger(MediaFormat.KEY_HEIGHT);

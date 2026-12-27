@@ -477,7 +477,7 @@ static class Core
         S["MODE"]="SCREEN"; S["APP"]=""; S["APPNAME"]=""; S["RES"]="NATIVE"; S["BITRATE"]="32M";
         S["CODEC"]="h264"; S["FPS"]="120"; S["SOUND"]="ON"; S["MOUSE"]="NORMAL"; S["AWAKE"]="ON";
         S["SCREENOFF"]="OFF"; S["ONTOP"]="OFF"; S["FULLSCR"]="OFF"; S["TOUCHES"]="OFF";
-        S["KEYBOARD"]="AUTO"; S["CONN"]="USB"; S["BACKDROP"]="GLOWGLASS"; S["BTNHIDE"]="ON";
+        S["KEYBOARD"]="PHONE"; S["CONN"]="USB"; S["BACKDROP"]="GLOWGLASS"; S["BTNHIDE"]="ON";
     }
 
     public static void Load()
@@ -746,7 +746,9 @@ static class Core
     {
         public readonly Process Child;
         public readonly string Requested;
-        public Mirror(Process child, string requested) { Child = child; Requested = requested; }
+        public readonly string KeyTarget;
+        public Mirror(Process child, string requested, string keyTarget = null)
+        { Child = child; Requested = requested; KeyTarget = keyTarget; }
         public bool Running
         {
             get { try { return !Child.HasExited; } catch { return false; } }
@@ -756,6 +758,13 @@ static class Core
 
     // Проверяем только выбранный телефон и только при запуске. Не меняем
     // сохранённый режим или ключ перезапуска окна, если старый Android без UHID.
+    internal static bool WindowsTyping(string mode, string flags)
+    {
+        // AUTO — сохранённый выбор из ПК 48. «Телефон» никогда не открывает
+        // канал редактора, даже если на телефоне оставили разрешение.
+        return mode == "AUTO" && flags.Contains(" --keyboard=uhid") && !flags.Contains(" --new-display");
+    }
+
     internal static string PhoneKeyboard(string flags, string sel, Func<string, string> probe)
     {
         if (!flags.Contains(" --keyboard=uhid")) return flags;
@@ -763,13 +772,29 @@ static class Core
         return result.Trim() == "sdk" ? flags.Replace(" --keyboard=uhid", " --keyboard=sdk") : flags;
     }
 
-    public static Process LaunchScrcpy(string flags, string sel, string requested)
+    internal static string KeyDevice(string mode, string flags, string sel, Func<string,string> probe)
     {
+        if (mode != "PHONE" || !flags.Contains(" --keyboard=uhid") ||
+            !flags.Contains(" --window-borderless") || flags.Contains(" --new-display")) return null;
+        if (sel == "-d") sel = "-s " + probe("-d get-serialno").Trim();
+        if (!System.Text.RegularExpressions.Regex.IsMatch(sel, @"\A-s [A-Za-z0-9.:%_\-\[\]]{1,240}\z") || sel == "-s unknown") return null;
+        return probe(sel + " shell \"if [ -x /system/bin/hid ] && [ -w /dev/uhid ] && [ $(getprop ro.build.version.sdk) -ge 30 ]; then echo ready; fi\"").Trim() == "ready" ? sel : null;
+    }
+
+    public static Process LaunchScrcpy(string flags, string sel, string requested, Func<bool> cancelled = null)
+    {
+        if (cancelled != null && cancelled()) return null;
         flags = PhoneKeyboard(flags, sel, delegate(string args) { return Run(Adb, args, 1200); });
+        if (cancelled != null && cancelled()) return null;
+        string keyDevice = KeyDevice(S["KEYBOARD"], flags, sel, delegate(string args) { return Run(Adb, args, 1800); });
+        // В режиме отдельной клавиатуры scrcpy занимается мышью и видео.
+        // Запасной SDK получает фокус только при отказе hid.
+        if (keyDevice != null) flags = flags.Replace(" --keyboard=uhid", " --keyboard=sdk");
         ProcessStartInfo psi = new ProcessStartInfo(Scr, flags + " " + sel);
         psi.UseShellExecute = false; psi.CreateNoWindow = true; psi.WorkingDirectory = ProgDir;
+        if (cancelled != null && cancelled()) return null;
         Process p = PhoneCast.Kids.Start(psi);
-        if (p != null) LastMirror = new Mirror(p, requested);
+        if (p != null) LastMirror = new Mirror(p, requested, keyDevice);
         // Адрес телефона в журнал не пишем — только «кабель» или «Wi-Fi».
         PhoneCast.Jr.Line("экран телефона: запуск, " + (sel == "-d" ? "кабель" : "Wi-Fi") + ", ключи: " + flags +
                           (SlowDecode() ? " (H.265 в родном разрешении — не быстрее 60 кадров)" : ""));
@@ -813,7 +838,7 @@ static class Core
         {
             // Фон вокруг телефона — своё окно, а scrcpy в нём без рамки (MirrorFlags).
             string mode = S["BACKDROP"];
-            bool host = mode != "OFF" || (S["KEYBOARD"] == "AUTO" && S["MODE"] == "SCREEN");
+            bool host = mode != "OFF" || (S["KEYBOARD"] != "SDK" && S["MODE"] == "SCREEN");
             string flags = MirrorFlags(sel, host);
             Process p = LaunchScrcpy(flags, sel, requested);
             if (host && p != null) new PhoneFrame(p, mode, sel, flags, requested);
@@ -958,6 +983,251 @@ sealed class PhoneTyping : IDisposable
     }
 }
 
+// Отдельная физическая клавиатура. Закрытие stdin убирает только её,
+// оставляя видео, мышь и системные настройки Android как были.
+sealed class MirrorKeys : IDisposable
+{
+    readonly string target;
+    readonly Action failed;
+    readonly Queue<string> queue = new Queue<string>();
+    readonly List<int> held = new List<int>();
+    volatile bool disposed;
+    int mods;
+    const string Register = "{\"id\":1,\"command\":\"register\",\"name\":\"Ryadom keyboard\",\"bus\":\"usb\",\"vid\":6353,\"pid\":11520,\"descriptor\":[5,1,9,6,161,1,5,7,25,224,41,231,21,0,37,1,117,1,149,8,129,2,149,1,117,8,129,1,149,5,117,1,5,8,25,1,41,5,145,2,149,1,117,3,145,1,149,6,117,8,21,0,37,101,5,7,25,0,41,101,129,0,192]}";
+
+    public MirrorKeys(string sel, Action fail)
+    {
+        target = sel;
+        failed = fail;
+        var thread = new System.Threading.Thread(Work);
+        thread.IsBackground = true;
+        thread.Start();
+    }
+    // Скан-коды Windows (набор 1) → клавиши USB вне зависимости от языка Windows.
+    static readonly byte[] codes = {
+         0,41,30,31,32,33,34,35,36,37,38,39,45,46,42,43,
+        20,26, 8,21,23,28,24,12,18,19,47,48,40,224,4,22,
+         7, 9,10,11,13,14,15,51,52,53,225,49,29,27,6,25,
+         5,17,16,54,55,56,229,85,226,44,57,58,59,60,61,62,
+        63,64,65,66,67,83,71,95,96,97,86,92,93,94,87,89,
+        90,91,98,99,0,0,100,68,69
+    };
+    internal static int Usage(int scan)
+    {
+        switch (scan)
+        {
+            case 0x11c: return 88; case 0x11d: return 228; case 0x135: return 84;
+            case 0x138: return 230; case 0x147: return 74; case 0x148: return 82;
+            case 0x149: return 75; case 0x14b: return 80; case 0x14d: return 79;
+            case 0x14f: return 77; case 0x150: return 81; case 0x151: return 78;
+            case 0x152: return 73; case 0x153: return 76;
+        }
+        return scan >= 0 && scan < codes.Length ? codes[scan] : 0;
+    }
+
+    // Только клавиши окна показа. Ждём отпускания первой клавиши:
+    // Alt+Shift+Tab и другие тройные сочетания не должны менять язык.
+    internal sealed class LayoutChord
+    {
+        int pressed;
+        bool mixed;
+        internal void Reset() { pressed = 0; mixed = false; }
+
+        internal bool Push(int scan, bool down, bool first, bool blocked)
+        {
+            int bit = scan == 0x38 ? 1 : scan == 0x138 ? 2 :
+                      scan == 0x2a ? 4 : scan == 0x36 ? 8 : 0;
+            if (down)
+            {
+                if (!first) return false;
+                if (pressed == 0) mixed = false;
+                if (bit == 0 || blocked || (pressed & (bit <= 2 ? 3 : 12)) != 0) mixed = true;
+                pressed |= bit;
+                return false;
+            }
+            if ((pressed & bit) == 0) return false;
+            bool change = !mixed && !blocked && (pressed & 3) != 0 && (pressed & 12) != 0;
+            pressed &= ~bit;
+            return change;
+        }
+    }
+
+    readonly LayoutChord layout = new LayoutChord();
+    internal bool ChangeLayout(int scan, bool down, bool first, bool win)
+    {
+        // Ctrl (включая AltGr), Win и удерживаемые буквы исключают переключение.
+        if (!layout.Push(scan, down, first, win || held.Count != 0 || (mods & 0x99) != 0)) return false;
+        if (Screen) SetScreen(false);
+        // Shift мог уже попасть на Android до нажатия Alt. Сначала отпускаем
+        // модификаторы, затем отправляем то же сочетание, что при Ctrl+пробеле.
+        mods = 0;
+        Enqueue(Report(), false);
+        Key(224, true); Key(44, true); Key(44, false); Key(224, false);
+        return true;
+    }
+
+    internal bool Screen { get; private set; }
+    internal void SetScreen(bool show)
+    {
+        if (show == Screen) return;
+        Screen = show;
+        if (show) layout.Reset();
+        held.Clear(); mods = 0;
+        Enqueue(show ? "off" : "on", true);
+    }
+    internal void ReleaseKeys()
+    {
+        layout.Reset();
+        held.Clear(); mods = 0;
+        if (!Screen) Enqueue(Report(), true);
+    }
+    string Report()
+    {
+        var report = new int[8];
+        report[0] = mods;
+        held.CopyTo(report, 2);
+        return "{\"id\":1,\"command\":\"report\",\"report\":[" + string.Join(",",report) + "]}";
+    }
+    internal void Key(int code, bool down)
+    {
+        if (code == 0 || (Screen && !down)) return;
+        if (Screen) SetScreen(false);
+        if (code >= 224)
+        {
+            int bit = 1 << (code - 224);
+            if (down) mods |= bit; else mods &= ~bit;
+        }
+        else if (down)
+        {
+            if (held.Contains(code) || held.Count >= 6) return;
+            held.Add(code);
+        }
+        else if (!held.Remove(code)) return;
+        Enqueue(Report(), false);
+    }
+    void Enqueue(string msg, bool clear)
+    {
+        lock(queue)
+        {
+            if (disposed) return;
+            if (clear || queue.Count >= 80)
+            {
+                queue.Clear();
+                if (!Screen && msg != "on") queue.Enqueue("on");
+            }
+            queue.Enqueue(msg);
+            System.Threading.Monitor.Pulse(queue);
+        }
+    }
+    public void Dispose()
+    {
+        lock(queue)
+        {
+            disposed = true;
+            queue.Clear();
+            System.Threading.Monitor.Pulse(queue);
+        }
+    }
+    static void Drop(Process p)
+    {
+        if (p == null) return;
+        try { p.StandardInput.Close(); } catch { }
+        try { if (!p.WaitForExit(1200)) p.Kill(); } catch { }
+        p.Dispose();
+    }
+    void Work()
+    {
+        Process p = null;
+        try
+        {
+            bool connect = true;
+            while(!disposed)
+            {
+                if (connect)
+                {
+                    var psi = new ProcessStartInfo(Core.Adb, target + " shell -T hid -");
+                    psi.WorkingDirectory = Core.ProgDir;
+                    psi.UseShellExecute = false; psi.CreateNoWindow = true;
+                    psi.RedirectStandardInput = psi.RedirectStandardOutput = psi.RedirectStandardError = true;
+                    p = PhoneCast.Kids.Start(psi);
+                    p.BeginOutputReadLine(); p.BeginErrorReadLine();
+                    p.StandardInput.WriteLine(Register);
+                    p.StandardInput.Flush();
+                    // Ждём регистрации устройства, а не только запуска adb.
+                    bool ready = false;
+                    for (int i = 0; i < 5 && !disposed && !p.HasExited; ++i)
+                    {
+                        System.Threading.Thread.Sleep(110);
+                        int count;
+                        if (!int.TryParse(Core.Run(Core.Adb, target + " shell \"dumpsys input | grep -c 'Ryadom keyboard'\"",1800).Trim(),out count) || count <= 0) continue;
+                        if (p.HasExited) break;
+                        ready = true; break;
+                    }
+                    if (!ready) throw new IOException();
+                    System.Threading.Thread.Sleep(140);
+                    connect = false;
+                }
+                string msg;
+                lock(queue)
+                {
+                    if (!disposed && queue.Count == 0) System.Threading.Monitor.Wait(queue, 1000);
+                    if (disposed) return;
+                    if (p != null && p.HasExited) throw new IOException();
+                    if (queue.Count == 0) continue;
+                    msg = queue.Dequeue();
+                }
+                if (msg == "off") { Drop(p); p = null; continue; }
+                if (p == null) { connect = true; continue; }
+                if (msg == "on") continue;
+                p.StandardInput.WriteLine(msg);
+                p.StandardInput.Flush();
+            }
+        }
+        catch { if (!disposed) failed(); }
+        finally { Drop(p); }
+    }
+}
+
+// Режим окна действует только до закрытия этой трансляции.
+sealed class PhoneView
+{
+    public bool AutoHide { get; private set; }
+    public bool Peek { get; private set; }
+    bool waitForLeave;
+    int lastNear;
+    public bool BarVisible(bool panel) { return !AutoHide || panel || Peek; }
+    public void Toggle()
+    {
+        AutoHide = !AutoHide;
+        Peek = false;
+        // После клика на самой кнопке не показываем полосу тут же снова.
+        waitForLeave = AutoHide;
+    }
+    public bool Hover(bool inside, double y, bool moved, int now)
+    {
+        if (!AutoHide) return false;
+        bool was = Peek;
+        if (!inside || y > 8) waitForLeave = false;
+        if (inside && y >= 0 && y <= 8 && !waitForLeave && moved) Peek = true;
+        if (Peek && inside && y >= 0 && y <= 42) lastNear = now;
+        else if (Peek && unchecked((uint)(now - lastNear)) >= 550) Peek = false;
+        return was != Peek;
+    }
+    public static System.Drawing.Size Frame(int w, int h, double aspect, bool fill)
+    {
+        int ph = h, pw = Math.Max(1, (int)Math.Round(h * aspect));
+        if (pw > w) { pw = w; ph = Math.Max(1, (int)Math.Round(w / aspect)); }
+        // Только явное увеличение в горизонтальном режиме может срезать края.
+        if (fill && aspect > 1)
+        {
+            int fw = Math.Max(w, (int)Math.Round(h * aspect));
+            int fh = Math.Max(h, (int)Math.Round(w / aspect));
+            if (fw <= w * 4 / 3 && fh <= h * 4 / 3) return new System.Drawing.Size(fw,fh);
+        }
+        return new System.Drawing.Size(pw,ph);
+    }
+}
+
 /// Окно трансляции телефона: внутри — окно scrcpy, вокруг — стекло Windows 11
 /// и подсветка из картинки. Его выбор 14.10.2026: «стекло + усиленная
 /// подсветка», и первая версия получила «три с огромным минусом» — свет по
@@ -1047,7 +1317,7 @@ class PhoneFrame : Window
         proc = p;
         demo = p == null;
         sel = channel ?? "";
-        runKey = Core.S["CONN"] + "|" + flags;
+        runKey = Core.S["CONN"] + "|" + Core.S["KEYBOARD"] + "|" + flags;
         glow = mode == "GLOWGLASS" || mode == "GLOW";
         // Без проверки версии Windows: программе без особой пометки Windows
         // отвечает «Windows 8», и стекло из-за этого не включалось ни разу.
@@ -1090,6 +1360,7 @@ class PhoneFrame : Window
         glowImg.Effect = new BlurEffect { Radius = 14, RenderingBias = RenderingBias.Performance };
         glowImg.Visibility = glow ? Visibility.Visible : Visibility.Collapsed;
         root.Children.Add(glowImg);
+        root.Children.Add(letterbox);
         // Тонкая чёрная рамка под скруглённым экраном телефона: край окна
         // scrcpy скругляется областью окна, а она ступенчатая — рамка шире на
         // 2 точки и сглажена, ступеньки ложатся на чёрное и не видны.
@@ -1114,7 +1385,12 @@ class PhoneFrame : Window
         SizeChanged += delegate { Layout(); };
         StateChanged += delegate
         {
-            Layout();
+            bool restoring = pollingPaused;
+            SyncPolling();
+            // Сначала читаем поворот scrcpy, пока Layout не затёр его размер.
+            if (restoring && watch != null && watch.IsEnabled && !pollingPaused) WatchPhone(true);
+            else Layout();
+            SyncGlow();
         };
         Focusable = true;
         PreviewTextInput += SendLetters;
@@ -1135,13 +1411,94 @@ class PhoneFrame : Window
         idle = new DispatcherTimer();
         idle.Interval = TimeSpan.FromMilliseconds(150);
         idle.Tick += delegate { IdleTick(); };
-        idle.Start();
+        SyncPolling();
         applyTmr = new DispatcherTimer();
         applyTmr.Interval = TimeSpan.FromMilliseconds(1200);
         applyTmr.Tick += delegate { RestartStream(); };
         if (demo) return;
         Hook(proc);
         StartFind();
+    }
+
+    readonly PhoneView view = new PhoneView();
+    bool fillVideo;
+    Border scaleBtn, hideBtn;
+    readonly Border letterbox = new Border { Background = Brushes.Black, Visibility = Visibility.Collapsed };
+    const string ZoomIcon = "M3 9V3h6 M15 3h6v6 M21 15v6h-6 M9 21H3v-6 M9 9l-6 -6 M15 15l6 6";
+    const string FitIcon = "M3 3l6 6 M3 9h6V3 M21 21l-6 -6 M15 21v-6h6 M3 15h6v6 M15 3v6h6";
+    const string HideIcon = "M3 4h18 M6 15l6 -6 6 6";
+    const string PinIcon = "M3 4h18 M6 10l6 6 6 -6";
+    static void SetToolIcon(Border button, string path)
+    {
+        FrameworkElement icon = UI.Icon(path, new SolidColorBrush(Color.FromArgb(0xD8,0xFF,0xFF,0xFF)),16);
+        icon.HorizontalAlignment = HorizontalAlignment.Center;
+        icon.VerticalAlignment = VerticalAlignment.Center;
+        button.Child = icon;
+    }
+    void ToggleScale()
+    {
+        if (aspect <= 1 || closing) return;
+        fillVideo = !fillVideo;
+        SetToolIcon(scaleBtn, fillVideo ? FitIcon : ZoomIcon);
+        scaleBtn.ToolTip = fillVideo ? "Показать весь экран телефона" : "Увеличить видео с обрезкой краёв";
+        PaintTools();
+        Layout();
+        FocusPhone();
+        if (fillVideo) HidePlayerBubble();
+    }
+    void ToggleBar()
+    {
+        if (closing) return;
+        if (panelOpen) ClosePanel();
+        view.Toggle();
+        SetToolIcon(hideBtn, view.AutoHide ? PinIcon : HideIcon);
+        hideBtn.ToolTip = view.AutoHide ? "Закрепить верхнюю панель (F11)" :
+            "Скрыть панель (F11). Подведи мышь к верхнему краю, чтобы показать её.";
+        UpdateBar();
+        FocusPhone();
+        if (view.AutoHide) HidePlayerBubble();
+    }
+    void UpdateBar()
+    {
+        bool visible = view.BarVisible(panelOpen);
+        if (visible == (bar.Visibility == Visibility.Visible)) return;
+        bar.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+        var chrome = System.Windows.Shell.WindowChrome.GetWindowChrome(this);
+        chrome.CaptionHeight = visible ? BAR : 0;
+        chrome.UseAeroCaptionButtons = visible;
+        chrome.GlassFrameThickness = new Thickness(visible ? -1 : 0);
+        WindowStyle = visible ? WindowStyle.SingleBorderWindow : WindowStyle.None;
+        movedAt = Environment.TickCount;
+        Layout();
+    }
+
+    // Только по явной команде просмотра (F11, кнопка панели или увеличение).
+    // Не отправляем «Назад» по таймеру, при повороте или при обычном клике.
+    // На телефоне сверяем нулевой нижний отступ IME и единственную круглую
+    // область Gboard у края. При другом формате данных ничего не делаем.
+    internal const string BubbleGuard =
+        "focus() { dumpsys window displays | grep -m1 mCurrentFocus=Window | cksum | cut -d' ' -f1; }; " +
+        "f=$(focus); [ -n $f ] && [ $f != 4294967295 ] || exit; " +
+        "dumpsys window windows | grep -m1 'Window #.*InputMethod type' | grep -q 'com.google.android.inputmethod.latin:' || exit; " +
+        "set -- $(dumpsys window displays | grep -m1 'type=ime frame=' | grep 'visible=true' | sed 's/.*type=ime frame=//' | cut -d' ' -f1 | tr -cs 0-9 ' '); " +
+        "[ $# -eq 4 ] && [ $1 -eq 0 ] && [ $2 -eq $4 ] && [ $3 -gt $4 ] && [ $4 -gt 0 ] || exit; " +
+        "w=$3; h=$4; " +
+        "set -- $(dumpsys input | grep -m1 'InputMethod.*touchableRegion=' | sed 's/.*touchableRegion=//' | cut -d' ' -f1 | tr -cs 0-9 ' '); " +
+        "[ $# -eq 4 ] || exit; d=$(($3-$1)); " +
+        "[ $d -eq $(($4-$2)) ] && [ $d -ge 40 ] && [ $((d*4)) -lt $h ] && " +
+        "[ $3 -le $w ] && [ $4 -le $h ] && { [ $3 -le $((w/4)) ] || [ $1 -ge $((w*3/4)) ]; } || exit; " +
+        "dumpsys input_method | grep -q 'mInputShown=true' && [ $f = $(focus) ] || exit; ";
+    int checkingBubble;
+    void HidePlayerBubble()
+    {
+        if (keys == null || keys.Screen || aspect <= 1 || !CanUseKeys() ||
+            System.Threading.Interlocked.Exchange(ref checkingBubble,1) != 0) return;
+        string target = keyTarget;
+        System.Threading.ThreadPool.QueueUserWorkItem(delegate
+        {
+            try { Core.Run(Core.Adb, target + " shell \"" + BubbleGuard + "input keyevent 4\"", 2500); }
+            finally { System.Threading.Interlocked.Exchange(ref checkingBubble,0); }
+        });
     }
 
     void BuildBar()
@@ -1154,7 +1511,6 @@ class PhoneFrame : Window
         caption.FontSize = 12;
         caption.Foreground = new SolidColorBrush(Color.FromArgb(0xB0, 0xFF, 0xFF, 0xFF));
         caption.VerticalAlignment = VerticalAlignment.Center;
-        caption.Margin = new Thickness(14, 0, 0, 0);
         bar.Children.Add(caption);
 
         // «Повернуть» и «Настройки» — его выбор 23.11: значки в верхней полосе,
@@ -1164,11 +1520,31 @@ class PhoneFrame : Window
         tools.HorizontalAlignment = HorizontalAlignment.Right;
         tools.VerticalAlignment = VerticalAlignment.Center;
         tools.Margin = new Thickness(0, 0, 146, 0);
+        keyBtn = Tool("M2 5h20v14H2z M5 9h1 M9 9h1 M13 9h1 M17 9h1 M5 12h1 M9 12h1 M13 12h1 M17 12h1 M8 15h8",
+            "Клавиатура телефона (F8)", ToggleKeyboard);
+        keyBtn.Visibility = Visibility.Collapsed;
+        tools.Children.Add(keyBtn);
+        caption.Margin = new Thickness(14,0,260,0);
+        caption.TextTrimming = TextTrimming.CharacterEllipsis;
+        scaleBtn = Tool(ZoomIcon, "Увеличить видео с обрезкой краёв", ToggleScale);
+        scaleBtn.Visibility = Visibility.Collapsed;
+        tools.Children.Add(scaleBtn);
         rotBtn = Tool(IcRotate, "Повернуть телефон горизонтально", Rotate);
         tools.Children.Add(rotBtn);
         setBtn = Tool(IcSettings, "Настройки", TogglePanel);
         tools.Children.Add(setBtn);
+        hideBtn = Tool(HideIcon, "Скрыть панель (F11). Подведи мышь к верхнему краю, чтобы показать её.", ToggleBar);
+        tools.Children.Add(hideBtn);
         bar.Children.Add(tools);
+    }
+
+    // WPF учитывает окно в Application.Windows ещё до Show. Если scrcpy
+    // не удалось встроить, убираем оболочку, сохраняя отдельный процесс.
+    void FinishMirror()
+    {
+        if (closing || fired) return;
+        if (!shown) proc = null;
+        Close();
     }
 
     bool fired;
@@ -1210,11 +1586,140 @@ class PhoneFrame : Window
         Dispatcher.BeginInvoke(new Action(delegate
         {
             if (pr != proc) return;
-            if (shown) { if (!closing) Close(); } else Fire();
+            FinishMirror();
         }));
     }
 
+    MirrorKeys keys;
+    Border keyBtn;
+    int clickX, clickY, clickTime, clickId;
+    bool CanUseKeys()
+    {
+        return keys != null && !closing && !panelOpen && IsActive && WindowState != WindowState.Minimized;
+    }
+    void CaptionSpace()
+    {
+        caption.Margin = new Thickness(14,0,146 + 38 * (3 + (keys == null ? 0 : 1) + (aspect > 1 ? 1 : 0)),0);
+    }
+    void PaintKeyboard()
+    {
+        keyBtn.Visibility = keys == null ? Visibility.Collapsed : Visibility.Visible;
+        CaptionSpace();
+        keyBtn.ToolTip = keys != null && keys.Screen ? "Вернуться к клавиатуре ПК (F8)" :
+            "Показать клавиатуру телефона (F8). Сначала выбери поле ввода.";
+        PaintTools();
+    }
+    void ToggleKeyboard()
+    {
+        if (!CanUseKeys()) return;
+        ++clickId; clickedInMirror = false;
+        keys.SetScreen(!keys.Screen);
+        PaintKeyboard();
+        FocusPhone();
+    }
+    void FieldTap(int x, int y)
+    {
+        int now = Environment.TickCount;
+        int id = ++clickId;
+        bool again = clickedInMirror && unchecked((uint)(now - clickTime)) <= 12000 &&
+                     Math.Abs(y - clickY) <= 26 * Dpi() && Math.Abs(x - clickX) <= 110 * Dpi();
+        clickedInMirror = true; clickX = x; clickY = y; clickTime = now;
+        Dispatcher.BeginInvoke(new Action(FocusPhone), DispatcherPriority.Input);
+        if (!again || keys.Screen || (aspect > 1 && (view.AutoHide || fillVideo))) return;
+        bool landscape = aspect > 1;
+        // Достаточно одного бита от Android. Текст поля, содержимое экрана
+        // и список приложений не запрашиваем и не передаём на ПК.
+        string target = keyTarget;
+        System.Threading.ThreadPool.QueueUserWorkItem(delegate
+        {
+            System.Threading.Thread.Sleep(150);
+            if (id != System.Threading.Volatile.Read(ref clickId)) return;
+            // В полноэкранном плеере двойное нажатие перематывает видео.
+            // Плавающий языковой значок тоже даёт mInputShown=true.
+            string skipPlayer = landscape ? "dumpsys window displays | grep -m1 'type=statusBars frame=' | grep -q 'visible=false' && exit; " : "";
+            string active = Core.Run(Core.Adb, target + " shell \"" + skipPlayer +
+                "dumpsys input_method | grep -c 'mInputShown=true'\"",1800);
+            int n;
+            if (!int.TryParse(active.Trim(),out n) || n <= 0 || Dispatcher.HasShutdownStarted) return;
+            Dispatcher.BeginInvoke(new Action(delegate
+            {
+                if (id == clickId && CanUseKeys() && !keys.Screen) ToggleKeyboard();
+            }));
+        });
+    }
+    string keyTarget;
+    void StartKeys(string target)
+    {
+        keyTarget = target;
+        MirrorKeys owner = null;
+        owner = new MirrorKeys(target, delegate
+        {
+            if (Dispatcher.HasShutdownStarted) return;
+            Dispatcher.BeginInvoke(new Action(delegate
+            {
+                if (keys != owner || closing) return;
+                StopTyping(); FocusPhone();
+                PhoneCast.Jr.Line("клавиатура телефона: переход в режим совместимости");
+                Say("Ввод в режиме совместимости", 3500);
+            }));
+        });
+        keys = owner;
+        PaintKeyboard();
+    }
+
+    bool NativeMessage(int msg, IntPtr w, IntPtr l)
+    {
+        if (msg < 0x100 || msg > 0x105 || !CanUseKeys() || GetFocus() != me) return false;
+        if (msg == 0x102 || msg == 0x103) return true;
+        int scan = (int)((l.ToInt64() >> 16) & 511);
+        bool down = msg == 0x100 || msg == 0x104;
+        bool first = (l.ToInt64() & (1L << 30)) == 0;
+        bool win = (Keyboard.Modifiers & ModifierKeys.Windows) != 0;
+        if (keys.ChangeLayout(scan,down,first,win))
+        {
+            ++clickId;
+            PaintKeyboard();
+            // Отпускание левого Alt по-прежнему передаём дочернему окну.
+        }
+        if (scan == 0x42)
+        {
+            if (down && first) ToggleKeyboard();
+            return true;
+        }
+        if (scan == 0x38 || ((msg == 0x104 || msg == 0x105) && scan != 0x138))
+        {
+            // При Shift, затем Alt, отпускание Shift приходит как WM_SYSKEYUP.
+            if (!down && (scan == 0x2a || scan == 0x36)) keys.Key(MirrorKeys.Usage(scan), false);
+            if (w.ToInt32() == 0x73 || w.ToInt32() == 9) return false; // Alt+F4, Alt+Tab
+            if (down && first && scan == 0x25)
+            {
+                string target = keyTarget;
+                System.Threading.ThreadPool.QueueUserWorkItem(delegate {
+                    Core.Run(Core.Adb, target + " shell am start -a android.settings.HARD_KEYBOARD_SETTINGS", 2400);
+                });
+            }
+            // Оставляем сочетания левого Alt дочернему окну scrcpy.
+            if (scan != 0x25 && kid != IntPtr.Zero && IsWindow(kid))
+            {
+                int pid;
+                GetWindowThreadProcessId(kid, out pid);
+                if (proc != null && pid == proc.Id) PostMessage(kid,msg,w,l);
+            }
+            return true;
+        }
+        if (win && down) return false;
+        int code = MirrorKeys.Usage(scan);
+        if (code == 0) return false;
+        if (clickedInMirror) clickTime = Environment.TickCount;
+        bool wasScreen = keys.Screen;
+        ++clickId;
+        keys.Key(code,down);
+        if (wasScreen != keys.Screen) PaintKeyboard();
+        return true;
+    }
+
     PhoneTyping typing;
+    bool windowsTyping;
     int editor;
     bool clickedInMirror;
     [DllImport("user32.dll")] static extern IntPtr ActivateKeyboardLayout(IntPtr keyboard, uint flags);
@@ -1222,6 +1727,8 @@ class PhoneFrame : Window
 
     void StopTyping()
     {
+        ++clickId;
+        if (keys != null) { keys.Dispose(); keys = null; PaintKeyboard(); }
         PhoneTyping old = typing;
         typing = null;
         clickedInMirror = false;
@@ -1232,7 +1739,14 @@ class PhoneFrame : Window
     void BeginTyping()
     {
         StopTyping();
-        if (demo || !runKey.Contains(" --keyboard=uhid") || runKey.Contains(" --new-display")) return;
+        windowsTyping = !demo && Core.WindowsTyping(Core.S["KEYBOARD"], runKey);
+        if (!windowsTyping)
+        {
+            Core.Mirror current = Core.LastMirror;
+            if (!demo && Core.S["KEYBOARD"] == "PHONE" && current != null && current.Child == proc && current.KeyTarget != null)
+                StartKeys(current.KeyTarget);
+            FocusPhone(); return;
+        }
         PhoneTyping owner = null;
         owner = new PhoneTyping(sel, delegate(int id)
         {
@@ -1252,14 +1766,50 @@ class PhoneFrame : Window
 
     void ActiveTyping()
     {
-        if (typing == null) return;
+        SyncBarShortcut();
         bool active = IsActive && !panelOpen && !closing && WindowState != WindowState.Minimized;
+        if (!active && keys != null) { keys.ReleaseKeys(); ++clickId; clickedInMirror = false; }
+        if (typing == null) return;
         if (!active) { editor = 0; clickedInMirror = false; }
         typing.Send(active ? "+" : "-");
     }
 
+    // В совместимом режиме клавиши получает отдельное окно scrcpy.
+    // F11 резервируем только на время фокуса в нём. В основном режиме
+    // достаточно обычного WM_KEYDOWN, без регистрации сочетания.
+    const int BarShortcut = 0x3c51;
+    bool childShortcut, childRequested;
+    [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr h, int id, uint mod, uint vk);
+    [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr h, int id);
+    void SyncBarShortcut()
+    {
+        bool child = !demo && !closing && !panelOpen && me != IntPtr.Zero && IsActive &&
+            WindowState != WindowState.Minimized && kid != IntPtr.Zero && GetFocus() == kid &&
+            keys == null && editor == 0;
+        if (child == childRequested) return;
+        childRequested = child;
+        if (child) childShortcut = RegisterHotKey(me, BarShortcut, 0x4000, 0x7a);
+        else if (childShortcut) { UnregisterHotKey(me, BarShortcut); childShortcut = false; }
+    }
+
     IntPtr PhoneClick(IntPtr h, int msg, IntPtr w, IntPtr l, ref bool handled)
     {
+        if (msg == 0x312 && w.ToInt32() == BarShortcut && childShortcut)
+        {
+            if (IsActive && !closing && GetFocus() == kid) ToggleBar();
+            handled = true;
+            return IntPtr.Zero;
+        }
+        if ((msg == 0x100 || msg == 0x101) && w.ToInt32() == 0x7a && IsActive && !closing &&
+            Keyboard.Modifiers == ModifierKeys.None)
+        {
+            if (msg == 0x100 && (l.ToInt64() & (1L << 30)) == 0) ToggleBar();
+            handled = true;
+            return IntPtr.Zero;
+        }
+        if (NativeMessage(msg,w,l)) { handled = true; return IntPtr.Zero; }
+        if (msg == 0x210 && (w.ToInt64() & 65535) == 0x201 && keys != null && !closing && !panelOpen)
+            FieldTap((short)l.ToInt64(),(short)(l.ToInt64() >> 16));
         // WM_PARENTNOTIFY приходит от дочернего окна до передачи касания.
         if (msg == 0x210 && (w.ToInt64() & 65535) == 0x201 &&
             typing != null && !panelOpen && IsActive)
@@ -1304,9 +1854,10 @@ class PhoneFrame : Window
     {
         if (IsActive && !closing && !panelOpen && kid != IntPtr.Zero && IsWindow(kid))
         {
-            if (editor > 0) { SetFocus(me); Keyboard.Focus(this); }
+            if (editor > 0 || keys != null) { SetFocus(me); Keyboard.Focus(this); }
             else SetFocus(kid);
         }
+        SyncBarShortcut();
     }
 
     void Adopt(IntPtr h)
@@ -1346,40 +1897,61 @@ class PhoneFrame : Window
         // scrcpy сам меняет размер своего окна, когда телефон поворачивают, —
         // ловим это и раскладываем заново под новые пропорции.
         watch = new DispatcherTimer();
-        watch.Interval = TimeSpan.FromMilliseconds(200);
-        watch.Tick += delegate
-        {
-            if (editor > 0 && GetFocus() == kid) FocusPhone();
-            if (!IsWindow(kid))
-            {
-                watch.Stop();
-                if (closing) return;
-                // «Кабель» вместо Wi-Fi и «Сбросить» отключают adb раньше перезапуска.
-                if (applyTmr.IsEnabled) { RestartStream(); return; }
-                Close();
-                return;
-            }
-            RECT q;
-            GetClientRect(kid, out q);
-            int qw = q.R - q.L, qh = q.B - q.T;
-            if (qw > 50 && qh > 50 && (Math.Abs(qw - kidW) > 3 || Math.Abs(qh - kidH) > 3))
-            {
-                double na = qw / (double)qh;
-                bool flip = (na < 1) != (aspect < 1);
-                aspect = na;
-                // Телефон повернули: окно — под новую сторону, длинная сторона та же.
-                if (flip && WindowState == WindowState.Normal)
-                {
-                    int lg = Math.Max(kidW, kidH);
-                    if (na < 1) Fit((int)Math.Round(lg * na), lg); else Fit(lg, (int)Math.Round(lg / na));
-                }
-                Layout();
-            }
-        };
-        watch.Start();
+        watch.Tick += delegate { WatchPhone(false); };
+        SyncPolling();
 
         if (glow) StartGlow();
         Say("", 0);
+    }
+
+    bool pollingPaused;
+    bool exitHooked;
+
+    void SyncPolling()
+    {
+        pollingPaused = WindowState == WindowState.Minimized;
+        if (idle != null) idle.IsEnabled = !closing && !pollingPaused;
+        if (watch == null) return;
+        // В фоне достаточно Process.Exited. Только если подписка не удалась,
+        // изредка проверяем, осталось ли дочернее окно.
+        bool monitor = !closing && !swapping && kid != IntPtr.Zero && (!pollingPaused || !exitHooked);
+        if (monitor) watch.Interval = TimeSpan.FromMilliseconds(pollingPaused ? 2000 : 200);
+        watch.IsEnabled = monitor;
+    }
+
+    void WatchPhone(bool restoring)
+    {
+        if (closing || swapping || !watch.IsEnabled) return;
+        if (!IsWindow(kid))
+        {
+            watch.Stop();
+            // «Кабель» вместо Wi-Fi и «Сбросить» отключают adb раньше перезапуска.
+            if (applyTmr.IsEnabled) { RestartStream(); return; }
+            Close();
+            return;
+        }
+        if (pollingPaused) return;
+        if ((editor > 0 || keys != null) && GetFocus() == kid) FocusPhone();
+        else if (keys == null && editor == 0) SyncBarShortcut();
+        RECT q;
+        GetClientRect(kid, out q);
+        int qw = q.R - q.L, qh = q.B - q.T;
+        if (qw > 50 && qh > 50 && (Math.Abs(qw - kidW) > 3 || Math.Abs(qh - kidH) > 3))
+        {
+            double na = qw / (double)qh;
+            bool flip = (na < 1) != (aspect < 1);
+            aspect = na;
+            // Телефон повернули: окно — под новую сторону, длинная сторона та же.
+            if (flip && WindowState == WindowState.Normal)
+            {
+                int lg = Math.Max(kidW, kidH);
+                // При сворачивании до первого Layout своего размера ещё нет.
+                if (lg == 0) lg = Math.Max(qw, qh);
+                if (na < 1) Fit((int)Math.Round(lg * na), lg); else Fit(lg, (int)Math.Round(lg / na));
+            }
+        }
+        else if (!restoring) return;
+        Layout();
     }
 
     double Dpi()
@@ -1442,7 +2014,7 @@ class PhoneFrame : Window
 
     void Layout()
     {
-        if (me == IntPtr.Zero) return;
+        if (me == IntPtr.Zero || closing || pollingPaused || WindowState == WindowState.Minimized) return;
         double k = 96.0 / Dpi();
         // Развёрнутое окно Windows выдвигает за края экрана на толщину рамки —
         // без отступа полоса и края телефона уехали бы за экран.
@@ -1458,27 +2030,27 @@ class PhoneFrame : Window
         if (kid == IntPtr.Zero && !demo) return;
         RECT c;
         GetClientRect(me, out c);
-        int top = ins + (int)Math.Round(BAR / k);
+        int top = ins + (view.BarVisible(panelOpen) ? (int)Math.Round(BAR / k) : 0);
         // Открыта панель настроек — телефон в части окна левее неё.
         int pan = panelOpen ? (int)Math.Round(PANEL / k) : 0;
         int cw = c.R - c.L - 2 * ins - pan, ch = c.B - c.T - top - ins;
         if (cw < 10 || ch < 10) return;
-        int ph = ch, pw = (int)Math.Round(ph * aspect);
-        if (pw > cw) { pw = cw; ph = (int)Math.Round(pw / aspect); }
-        // Горизонтально — его просьба 23.11 («минимум лишнего, максимум
-        // изображения»): без полей, скругления и рамки, картинка на всё место под
-        // полосой, а что не влезает по краям — обрезается (у видео 16:9 на экране
-        // 20:9 это как раз чёрные поля самого телефона). Режем не больше трети
-        // стороны — иначе вписываем целиком.
         bool flat = aspect > 1;
-        flatNow = flat;
-        if (flat)
+        if (flatNow != flat)
         {
-            int cpw, cph;
-            if (cw / (double)ch > aspect) { cpw = cw; cph = (int)Math.Round(cw / aspect); }
-            else { cph = ch; cpw = (int)Math.Round(ch * aspect); }
-            if (cpw <= cw * 4 / 3 && cph <= ch * 4 / 3) { pw = cpw; ph = cph; }
+            flatNow = flat;
+            SyncGlow();
+            ++clickId; clickedInMirror = false;
+            fillVideo = false;
+            scaleBtn.Visibility = flat ? Visibility.Visible : Visibility.Collapsed;
+            SetToolIcon(scaleBtn, ZoomIcon);
+            scaleBtn.ToolTip = "Увеличить видео с обрезкой краёв";
+            letterbox.Visibility = flat ? Visibility.Visible : Visibility.Collapsed;
+            CaptionSpace();
+            PaintTools();
         }
+        var size = PhoneView.Frame(cw,ch,aspect,fillVideo && !panelOpen);
+        int pw = size.Width, ph = size.Height;
         int x = ins + (cw - pw) / 2, y = top + (ch - ph) / 2;
         kidW = pw; kidH = ph;
         // Видимая часть картинки в её же точках: за края окна Windows обрежет
@@ -1491,8 +2063,9 @@ class PhoneFrame : Window
         if (kid != IntPtr.Zero)
         {
             MoveWindow(kid, x, y, pw, ph, true);
-            SetWindowRgn(kid, flat ? CreateRectRgn(vx, vy, vx + vw, vy + vh)
-                                   : CreateRoundRectRgn(0, 0, pw + 1, ph + 1, rad * 2, rad * 2), true);
+            IntPtr region = flat ? CreateRectRgn(vx, vy, vx + vw, vy + vh)
+                                 : CreateRoundRectRgn(0, 0, pw + 1, ph + 1, rad * 2, rad * 2);
+            if (region != IntPtr.Zero && SetWindowRgn(kid, region, true) == 0) DeleteObject(region);
         }
         else
         {
@@ -1506,6 +2079,7 @@ class PhoneFrame : Window
         bezel.Width = pw * k + bw * 2; bezel.Height = ph * k + bw * 2;
         bezel.Margin = new Thickness((x - ins) * k - bw, (y - ins) * k - bw, 0, 0);
         bezel.CornerRadius = new CornerRadius(rad * k + bw);
+        if (flat) return;
         Lights((x - ins) * k, (y - ins) * k, pw * k, ph * k, cw * k, (c.B - c.T - 2 * ins) * k);
     }
 
@@ -1521,8 +2095,13 @@ class PhoneFrame : Window
     int[] mapX, mapY;              // клетка → точка маленького кадра (доли, ×4096)
     float[] mask;                  // сила света в клетке
     float sigX, sigY;              // размытие, клеток
+    Rect lightRect;
     void Lights(double x, double y, double w, double h, double W, double H)
     {
+        if (!glow) return;
+        Rect area = new Rect(x, y, w, h);
+        if (area == lightRect && glowImg.Width == W && glowImg.Height == H) return;
+        lightRect = area;
         glowImg.Width = W; glowImg.Height = H;
         int gw = Math.Max(4, (int)Math.Ceiling(W / CELL)), gh = Math.Max(4, (int)Math.Ceiling(H / CELL));
         int[] mx = new int[gw * gh], my = new int[gw * gh];
@@ -1553,6 +2132,12 @@ class PhoneFrame : Window
         IntPtr scr = IntPtr.Zero, mem = IntPtr.Zero, bmp = IntPtr.Zero, old = IntPtr.Zero;
         int bw = 0, bh = 0;
         float[] smooth = null;
+        byte[] px = null, bmi = new byte[40];
+        BitConverter.GetBytes(40).CopyTo(bmi, 0);
+        BitConverter.GetBytes((short)1).CopyTo(bmi, 12);
+        BitConverter.GetBytes((short)32).CopyTo(bmi, 14);
+        LightBuffer colors = new LightBuffer();
+        DispatcherOperation pending = null;
         try
         {
             scr = GetDC(IntPtr.Zero);
@@ -1561,7 +2146,12 @@ class PhoneFrame : Window
             while (alive)
             {
                 System.Threading.Thread.Sleep(45);
-                if (!glow || flatNow) continue;
+                // В свёрнутом окне и без подсветки ждём изменения состояния.
+                lock (gl) while (alive && !glowActive) System.Threading.Monitor.Wait(gl);
+                // В очереди максимум одна карта. WritePixels должен закончить
+                // копирование до повторной записи в выходной массив.
+                if (pending != null) pending.Wait();
+                if (!alive || !glow || flatNow) continue;
                 IntPtr k = kid;
                 if (k == IntPtr.Zero || !IsWindow(k) || IsIconic(me)) continue;
                 RECT r;
@@ -1574,22 +2164,19 @@ class PhoneFrame : Window
                 {
                     if (bmp != IntPtr.Zero) { SelectObject(mem, old); DeleteObject(bmp); }
                     bmp = CreateCompatibleBitmap(scr, w, h);
+                    if (bmp == IntPtr.Zero) { bw = bh = 0; continue; }
                     old = SelectObject(mem, bmp);
                     bw = w; bh = h;
                     smooth = null;
+                    px = new byte[w * h * 4];
+                    BitConverter.GetBytes(w).CopyTo(bmi, 4);
+                    BitConverter.GetBytes(-h).CopyTo(bmi, 8);
                 }
-                StretchBlt(mem, 0, 0, w, h, scr, r.L, r.T, rw, rh, 0x00CC0020);
-                byte[] bmi = new byte[40];
-                BitConverter.GetBytes(40).CopyTo(bmi, 0);
-                BitConverter.GetBytes(w).CopyTo(bmi, 4);
-                BitConverter.GetBytes(-h).CopyTo(bmi, 8);
-                BitConverter.GetBytes((short)1).CopyTo(bmi, 12);
-                BitConverter.GetBytes((short)32).CopyTo(bmi, 14);
-                byte[] px = new byte[w * h * 4];
+                if (!StretchBlt(mem, 0, 0, w, h, scr, r.L, r.T, rw, rh, 0x00CC0020)) continue;
                 SelectObject(mem, old);
                 int got = GetDIBits(mem, bmp, 0, (uint)h, px, bmi, 0);
                 old = SelectObject(mem, bmp);
-                if (got <= 0) continue;
+                if (got != h) continue;
 
                 // Лёгкое сглаживание по времени: свет идёт за картинкой, но не
                 // мигает на смене кадра.
@@ -1600,8 +2187,8 @@ class PhoneFrame : Window
                 int gw, gh; int[] mx, my; float[] m; float sx, sy;
                 lock (gl) { gw = gW; gh = gH; mx = mapX; my = mapY; m = mask; sx = sigX; sy = sigY; }
                 if (mx == null) continue;
-                byte[] o = Light(smooth, w, h, gw, gh, mx, my, m, sx, sy);
-                Dispatcher.BeginInvoke(new Action(delegate { ShowLight(o, gw, gh); }));
+                byte[] o = colors.Light(smooth, w, h, gw, gh, mx, my, m, sx, sy);
+                pending = Dispatcher.BeginInvoke(new Action(delegate { ShowLight(o, gw, gh); }));
             }
         }
         catch { }
@@ -1613,64 +2200,91 @@ class PhoneFrame : Window
         }
     }
 
-    static byte[] Light(float[] f, int fw, int fh, int gw, int gh, int[] mx, int[] my, float[] m, float sx, float sy)
+    // Принадлежит одному потоку подсветки. Размеры и радиусы меняются
+    // при раскладке окна. От кадра к кадру меняются только сами цвета.
+    sealed class LightBuffer
     {
-        int n = gw * gh;
-        float[] r = new float[n], g = new float[n], b = new float[n];
-        for (int i = 0; i < n; i++)
-        {
-            int p = ((my[i] * fh >> 12) * fw + (mx[i] * fw >> 12)) * 4;
-            b[i] = f[p] / 255f; g[i] = f[p + 1] / 255f; r[i] = f[p + 2] / 255f;
-        }
-        Blur(r, gw, gh, sx, sy); Blur(g, gw, gh, sx, sy); Blur(b, gw, gh, sx, sy);
-        byte[] o = new byte[n * 4];
-        for (int i = 0; i < n; i++)
-        {
-            // Насыщенность ×1.2, без прибавки яркости — «не так сильно».
-            float l = 0.299f * r[i] + 0.587f * g[i] + 0.114f * b[i];
-            float rr = (l + (r[i] - l) * 1.2f) * m[i], gg = (l + (g[i] - l) * 1.2f) * m[i], bb = (l + (b[i] - l) * 1.2f) * m[i];
-            rr = Math.Max(0, Math.Min(1, rr)); gg = Math.Max(0, Math.Min(1, gg)); bb = Math.Max(0, Math.Min(1, bb));
-            // Свет «добавкой»: прозрачность — по самому яркому каналу, цвет
-            // уже умножен на неё (Pbgra). Поверх стекла это почти «экран».
-            float a = Math.Max(rr, Math.Max(gg, bb));
-            o[i * 4] = (byte)(bb * 255); o[i * 4 + 1] = (byte)(gg * 255); o[i * 4 + 2] = (byte)(rr * 255); o[i * 4 + 3] = (byte)(a * 255);
-        }
-        return o;
-    }
+        float[] r, g, b, temp, line, kx, ky;
+        float lastX, lastY;
+        byte[] o;
 
-    // Гауссово размытие по строкам и столбцам; края — повтором крайней клетки.
-    static void Blur(float[] a, int w, int h, float sx, float sy)
-    {
-        float[] t = new float[a.Length];
-        Pass(a, t, w, h, sx, true);
-        Pass(t, a, w, h, sy, false);
-    }
-
-    static void Pass(float[] src, float[] dst, int w, int h, float s, bool horiz)
-    {
-        if (s < 0.3f) { Array.Copy(src, dst, src.Length); return; }
-        int rad = (int)Math.Ceiling(s * 2.5f);
-        float[] k = new float[rad * 2 + 1];
-        float sum = 0;
-        for (int i = -rad; i <= rad; i++) { k[i + rad] = (float)Math.Exp(-i * i / (2.0 * s * s)); sum += k[i + rad]; }
-        for (int i = 0; i < k.Length; i++) k[i] /= sum;
-        for (int y = 0; y < h; y++)
-            for (int x = 0; x < w; x++)
+        public byte[] Light(float[] f, int fw, int fh, int gw, int gh, int[] mx, int[] my, float[] m, float sx, float sy)
+        {
+            int n = gw * gh;
+            if (r == null || r.Length != n)
             {
-                float v = 0;
-                for (int i = -rad; i <= rad; i++)
-                {
-                    int xx = horiz ? Math.Max(0, Math.Min(w - 1, x + i)) : x;
-                    int yy = horiz ? y : Math.Max(0, Math.Min(h - 1, y + i));
-                    v += src[yy * w + xx] * k[i + rad];
-                }
-                dst[y * w + x] = v;
+                r = new float[n]; g = new float[n]; b = new float[n];
+                temp = new float[n]; o = new byte[n * 4];
             }
+            if (kx == null || sx != lastX) { kx = Kernel(sx); lastX = sx; }
+            if (ky == null || sy != lastY) { ky = Kernel(sy); lastY = sy; }
+            int need = Math.Max(gw + kx.Length - 1, gh + ky.Length - 1);
+            if (line == null || line.Length < need) line = new float[need];
+            for (int i = 0; i < n; i++)
+            {
+                int p = ((my[i] * fh >> 12) * fw + (mx[i] * fw >> 12)) * 4;
+                b[i] = f[p] / 255f; g[i] = f[p + 1] / 255f; r[i] = f[p + 2] / 255f;
+            }
+            Blur(r, gw, gh); Blur(g, gw, gh); Blur(b, gw, gh);
+            for (int i = 0; i < n; i++)
+            {
+                // Насыщенность ×1.2, без прибавки яркости — «не так сильно».
+                float l = 0.299f * r[i] + 0.587f * g[i] + 0.114f * b[i];
+                float rr = (l + (r[i] - l) * 1.2f) * m[i], gg = (l + (g[i] - l) * 1.2f) * m[i], bb = (l + (b[i] - l) * 1.2f) * m[i];
+                rr = Math.Max(0, Math.Min(1, rr)); gg = Math.Max(0, Math.Min(1, gg)); bb = Math.Max(0, Math.Min(1, bb));
+                // Свет «добавкой»: прозрачность — по самому яркому каналу, цвет
+                // уже умножен на неё (Pbgra). Поверх стекла это почти «экран».
+                float a = Math.Max(rr, Math.Max(gg, bb));
+                o[i * 4] = (byte)(bb * 255); o[i * 4 + 1] = (byte)(gg * 255); o[i * 4 + 2] = (byte)(rr * 255); o[i * 4 + 3] = (byte)(a * 255);
+            }
+            return o;
+        }
+
+        static float[] Kernel(float s)
+        {
+            if (s < 0.3f) return new float[] { 1f };
+            int rad = (int)Math.Ceiling(s * 2.5f);
+            float[] k = new float[rad * 2 + 1];
+            float sum = 0;
+            for (int i = -rad; i <= rad; i++) { k[i + rad] = (float)Math.Exp(-i * i / (2.0 * s * s)); sum += k[i + rad]; }
+            for (int i = 0; i < k.Length; i++) k[i] /= sum;
+            return k;
+        }
+
+        void Blur(float[] a, int w, int h)
+        {
+            Pass(a, temp, w, h, 1, w, kx);
+            Pass(temp, a, h, w, w, 1, ky);
+        }
+
+        // Продлеваем строку или столбец крайними значениями один раз.
+        // Слагаемые в каждой точке идут в прежнем порядке.
+        void Pass(float[] src, float[] dst, int n, int count, int step, int next, float[] k)
+        {
+            int rad = k.Length / 2;
+            if (rad == 0) { Array.Copy(src, dst, src.Length); return; }
+            for (int j = 0; j < count; j++)
+            {
+                int start = j * next;
+                for (int i = 0; i < n; i++) line[rad + i] = src[start + i * step];
+                for (int i = 0; i < rad; i++)
+                {
+                    line[i] = line[rad];
+                    line[rad + n + i] = line[rad + n - 1];
+                }
+                for (int x = 0; x < n; x++)
+                {
+                    float v = 0;
+                    for (int i = 0; i < k.Length; i++) v += line[x + i] * k[i];
+                    dst[start + x * step] = v;
+                }
+            }
+        }
     }
 
     void ShowLight(byte[] o, int gw, int gh)
     {
-        if (!alive) return;
+        if (!alive || !glowActive) return;
         if (wb == null || wb.PixelWidth != gw || wb.PixelHeight != gh)
         {
             wb = new WriteableBitmap(gw, gh, 96, 96, PixelFormats.Pbgra32, null);
@@ -1698,7 +2312,7 @@ class PhoneFrame : Window
     const double PANEL = 640;
     SettingsWindow setw;
     bool panelOpen, hooked, glowStarted, fullSeen, rotated, rotBusy, toolsOn = true;
-    volatile bool flatNow;             // телефон горизонтально: картинка без полей и скругления
+    volatile bool flatNow;             // горизонтально, без подсветки и скругления
     double grew;                       // на сколько раздвинули окно под панель
     string rotWas = "";                // как был закреплён поворот телефона до нас («lock 0», «free»)
     DispatcherTimer idle, applyTmr, sayTmr;
@@ -1717,10 +2331,7 @@ class PhoneFrame : Window
         b.Background = Brushes.Transparent;
         b.Cursor = Cursors.Hand;
         b.ToolTip = tip;
-        FrameworkElement ic = UI.Icon(icon, new SolidColorBrush(Color.FromArgb(0xD8, 0xFF, 0xFF, 0xFF)), 16);
-        ic.HorizontalAlignment = HorizontalAlignment.Center;
-        ic.VerticalAlignment = VerticalAlignment.Center;
-        b.Child = ic;
+        SetToolIcon(b,icon);
         System.Windows.Shell.WindowChrome.SetIsHitTestVisibleInChrome(b, true);
         b.MouseEnter += delegate { PaintTools(); };
         b.MouseLeave += delegate { PaintTools(); };
@@ -1731,9 +2342,10 @@ class PhoneFrame : Window
     // Включённое (телефон повёрнут, панель открыта) — чуть светлее, под мышью — ещё светлее.
     void PaintTools()
     {
-        foreach (Border b in new Border[] { rotBtn, setBtn })
+        foreach (Border b in new Border[] { keyBtn, scaleBtn, rotBtn, setBtn, hideBtn })
         {
-            bool on = b == rotBtn ? rotated : panelOpen;
+            bool on = b == keyBtn ? keys != null && keys.Screen : b == rotBtn ? rotated :
+                      b == scaleBtn ? fillVideo : b == hideBtn ? view.AutoHide : panelOpen;
             byte a = b.IsMouseOver ? (byte)0x30 : on ? (byte)0x22 : (byte)0;
             b.Background = new SolidColorBrush(Color.FromArgb(a, 0xFF, 0xFF, 0xFF));
         }
@@ -1746,10 +2358,17 @@ class PhoneFrame : Window
         POINT pt;
         if (!GetCursorPos(out pt)) return;
         RECT r;
-        bool inside = me != IntPtr.Zero && GetWindowRect(me, out r) && pt.X >= r.L && pt.X < r.R && pt.Y >= r.T && pt.Y < r.B;
-        if (inside && (pt.X != lastPt.X || pt.Y != lastPt.Y)) movedAt = Environment.TickCount;
+        if (me == IntPtr.Zero || !GetWindowRect(me, out r)) return;
+        bool inside = pt.X >= r.L && pt.X < r.R && pt.Y >= r.T && pt.Y < r.B;
+        bool moved = pt.X != lastPt.X || pt.Y != lastPt.Y;
+        if (inside && moved) movedAt = Environment.TickCount;
+        if (view.AutoHide && !closing)
+        {
+            double y = (pt.Y - r.T) * 96.0 / Dpi() - root.Margin.Top;
+            if (view.Hover(inside && (IsActive || IsMouseOver), y, moved, Environment.TickCount)) UpdateBar();
+        }
         lastPt = pt;
-        bool on = Core.S["BTNHIDE"] != "ON" || panelOpen || tools.IsMouseOver || unchecked(Environment.TickCount - movedAt) < 3000;
+        bool on = Core.S["BTNHIDE"] != "ON" || panelOpen || view.Peek || tools.IsMouseOver || unchecked(Environment.TickCount - movedAt) < 3000;
         if (on == toolsOn) return;
         toolsOn = on;
         tools.BeginAnimation(OpacityProperty, new System.Windows.Media.Animation.DoubleAnimation(
@@ -1779,12 +2398,13 @@ class PhoneFrame : Window
         // Вертикально — место по бокам под стекло и свет. Горизонтально — окно
         // ровно по картинке (без полей), а не влезло в экран — меньше целиком.
         double cw = a < 1 ? Math.Max(pw * 2.4, ph * 1.3) : pw;
-        double cht = ph + BAR;
+        double barHeight = view.BarVisible(panelOpen) ? BAR : 0;
+        double cht = ph + barHeight;
         if (a >= 1)
         {
-            double sc = Math.Min(1, Math.Min(wa.Width / cw, (wa.Height - BAR) / ph));
+            double sc = Math.Min(1, Math.Min(wa.Width / cw, (wa.Height - barHeight) / ph));
             cw *= sc;
-            cht = ph * sc + BAR;
+            cht = ph * sc + barHeight;
         }
         if (panelOpen) cw += PANEL;
         double nw = Math.Min(wa.Width, cw), nh = Math.Min(wa.Height, cht);
@@ -1797,8 +2417,21 @@ class PhoneFrame : Window
         Width = nw; Height = nh;
     }
 
+    bool glowActive;
+    void SyncGlow()
+    {
+        bool visible = glow && !flatNow;
+        glowImg.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+        lock (gl)
+        {
+            glowActive = visible && !swapping && WindowState != WindowState.Minimized;
+            if (glowActive || !alive) System.Threading.Monitor.PulseAll(gl);
+        }
+    }
+
     void StartGlow()
     {
+        SyncGlow();
         if (glowStarted || demo) return;
         glowStarted = true;
         System.Threading.Thread g = new System.Threading.Thread(GlowLoop);
@@ -1809,9 +2442,9 @@ class PhoneFrame : Window
 
     void Hook(Process p)
     {
+        exitHooked = false;
         try
         {
-            p.EnableRaisingEvents = true;
             p.Exited += delegate
             {
                 Dispatcher.BeginInvoke(new Action(delegate
@@ -1819,9 +2452,11 @@ class PhoneFrame : Window
                     // Старый scrcpy, закрытый перезапуском из панели, окно не закрывает.
                     if (closing || swapping || p != proc) return;
                     if (applyTmr.IsEnabled && shown) { RestartStream(); return; }
-                    if (IsVisible) Close(); else Fire();
+                    FinishMirror();
                 }));
             };
+            p.EnableRaisingEvents = true;
+            exitHooked = true;
         }
         catch { }
     }
@@ -1930,6 +2565,8 @@ class PhoneFrame : Window
             panel.Child = body;
         }
         panelOpen = true;
+        UpdateBar();
+        keyBtn.IsEnabled = false;
         ActiveTyping();
         panel.Visibility = Visibility.Visible;
         grew = 0;
@@ -1950,6 +2587,8 @@ class PhoneFrame : Window
     {
         if (!panelOpen) return;
         panelOpen = false;
+        UpdateBar();
+        keyBtn.IsEnabled = true;
         ActiveTyping();
         panel.Visibility = Visibility.Collapsed;
         if (grew > 0 && WindowState == WindowState.Normal) Width = Math.Max(320, ActualWidth - grew);
@@ -1960,7 +2599,7 @@ class PhoneFrame : Window
         movedAt = Environment.TickCount;
     }
 
-    string RunKeyNow() { return Core.S["CONN"] + "|" + Core.MirrorFlags(sel, true); }
+    string RunKeyNow() { return Core.S["CONN"] + "|" + Core.S["KEYBOARD"] + "|" + Core.MirrorFlags(sel, true); }
 
     /// Панель что-то поменяла (уже сохранено). Окно — сразу; поток — перезапуском
     /// scrcpy в этом же окне через 1,2 с после последнего изменения: пока щёлкают
@@ -1972,7 +2611,14 @@ class PhoneFrame : Window
         bool full = Core.S["FULLSCR"] == "ON";
         if (full != fullSeen) { fullSeen = full; WindowState = full ? WindowState.Maximized : WindowState.Normal; }
         applyTmr.Stop();
-        if (demo || RunKeyNow() == runKey) { if (!swapping) Say("", 0); return; }
+        if (demo || RunKeyNow() == runKey)
+        {
+            if (!demo && !swapping && kid != IntPtr.Zero &&
+                windowsTyping != Core.WindowsTyping(Core.S["KEYBOARD"], runKey))
+                BeginTyping();
+            if (!swapping) Say("", 0);
+            return;
+        }
         applyTmr.Start();
         Say("Применю настройки через секунду…", 0);
     }
@@ -1984,8 +2630,8 @@ class PhoneFrame : Window
         if (nl != glow)
         {
             glow = nl;
-            glowImg.Visibility = glow ? Visibility.Visible : Visibility.Collapsed;
-            if (glow) StartGlow();
+            if (glow) { Layout(); StartGlow(); }
+            else SyncGlow();
         }
         if (ng == glass || me == IntPtr.Zero) return;
         glass = ng;
@@ -2012,11 +2658,13 @@ class PhoneFrame : Window
         applyTmr.Stop();
         if (demo || closing || swapping) return;
         swapping = true;
+        SyncGlow();
         StopTyping();
         Say("Применяю настройки…", 0);
         if (watch != null) watch.Stop();
         IntPtr k = kid;
         kid = IntPtr.Zero;
+        SyncBarShortcut();
         Process old = proc;
         // Сразу «ничей»: поток поиска окна (Find) сверяется с proc и окно этого
         // scrcpy уже не возьмёт, даже если оно появится, пока мы его закрываем.
@@ -2031,13 +2679,16 @@ class PhoneFrame : Window
         System.Threading.Thread t = new System.Threading.Thread(delegate()
         {
             try { if (old != null && !old.WaitForExit(3000)) old.Kill(); } catch { }
+            // Пока ждали старый процесс или искали телефон, окно могли закрыть.
+            if (closing) return;
             string ns = requested != null ? sel : Core.PickChannel(false);
+            if (closing) return;
             Process np = null;
             string fl = "";
             if (ns.Length > 0)
             {
                 fl = Core.MirrorFlags(ns, true);
-                try { np = Core.LaunchScrcpy(fl, ns, requested); }
+                try { np = Core.LaunchScrcpy(fl, ns, requested, delegate { return closing; }); }
                 catch (Exception ex) { PhoneCast.Jr.Line("окно телефона: scrcpy не запустился — " + ex.Message); }
             }
             Dispatcher.BeginInvoke(new Action(delegate
@@ -2052,7 +2703,7 @@ class PhoneFrame : Window
                 }
                 proc = np;
                 sel = ns;
-                runKey = Core.S["CONN"] + "|" + fl;
+                runKey = Core.S["CONN"] + "|" + Core.S["KEYBOARD"] + "|" + fl;
                 swapping = false;
                 Hook(np);
                 StartFind();
@@ -2085,8 +2736,10 @@ class PhoneFrame : Window
     void Release()
     {
         closing = true;
+        SyncBarShortcut();
         StopTyping();
         alive = false;
+        SyncGlow();
         if (watch != null) watch.Stop();
         IntPtr k = kid;
         if (k != IntPtr.Zero && IsWindow(k))
@@ -2097,8 +2750,10 @@ class PhoneFrame : Window
         }
         if (idle != null) idle.Stop();
         if (applyTmr != null) applyTmr.Stop();
+        if (sayTmr != null) sayTmr.Stop();
         Process p = proc;
         string s = sel, back = rotated ? rotWas : "";
+        if (p == null && back.Length == 0) return;
         System.Threading.Thread t = new System.Threading.Thread(delegate()
         {
             // Повернули телефон кнопкой — возвращаем поворот, как был до нас.
@@ -4142,9 +4797,10 @@ class SettingsWindow : Window
         c3.Children.Add(SegRow("MOUSE", "Мышь", "Если нажатия не доходят до телефона — выбери «Физическая»",
             new string[] { "NORMAL", "HID" }, new string[] { "Обычная", "Физическая" }, false));
         c3.Children.Add(SegRow("KEYBOARD", "Клавиатура компьютера",
-            "На Android 13 и новее включи «Ввод с клавиатуры ПК» в приложении телефона. В «Авто» язык меняется через Win + пробел или Ctrl + пробел. " +
-            "Повторный щелчок в поле открывает клавиатуру телефона. Без разрешения язык выбирает Android (левый Alt + K).",
-            new string[] { "AUTO", "SDK" }, new string[] { "Авто", "Совместимость" }, false));
+            "«Телефон» работает без специальных возможностей. Меняй язык через Ctrl + пробел или Alt + Shift. Левый Alt + K открывает раскладки Android. " +
+            "Чтобы открыть клавиатуру телефона, нажми на поле ещё раз или нажми F8, если вверху есть значок клавиатуры. " +
+            "Для режима «Windows» нужен «Ввод с ПК» на Android 13 и новее.",
+            new string[] { "PHONE", "AUTO", "SDK" }, new string[] { "Телефон", "Windows", "Совместимость" }, false));
         sp.Children.Add(Group("Звук и управление", c3));
 
         // ---- Окно и телефон ----
@@ -4157,7 +4813,7 @@ class SettingsWindow : Window
         c4.Children.Add(topRow);
         c4.Children.Add(SwRow("FULLSCR", "Сразу на весь экран", "", false));
         c4.Children.Add(SwRow("BTNHIDE", "Прятать кнопки в окне с телефоном",
-            "«Повернуть» и «Настройки» в верхней полосе появляются, когда двигаешь мышью над окном", false));
+            "Кнопки появляются при движении мыши. F11 скрывает всю панель. Подведи мышь к верхнему краю, чтобы вернуть её.", false));
         c4.Children.Add(SwRow("TOUCHES", "Показывать касания", "Кружок в месте нажатия — видно, куда попал", false));
         c4.Children.Add(SwRow("AWAKE", "Не давать телефону уснуть", "Пока открыто окно с телефоном", false));
         c4.Children.Add(SwRow("SCREENOFF", "Гасить экран телефона", "Телефон тёмный, а в окне всё видно", false));
@@ -11567,6 +12223,9 @@ static class Enc
             // следующий NAL со срезом, а мы срез уже видели.
             while (scan + 4 < len)
             {
+                // Байт > 1 не входит в 00 00 01 ни на одной позиции.
+                // Все три возможных начала до него включительно отпадают.
+                if (acc[scan + 2] > 1) { scan += 3; continue; }
                 if (!(acc[scan] == 0 && acc[scan + 1] == 0 && acc[scan + 2] == 1)) { scan++; continue; }
                 int nalPos = scan + 3;
                 int cut = (scan > 0 && acc[scan - 1] == 0) ? scan - 1 : scan;
@@ -14080,6 +14739,16 @@ static class Grab
 
     public static volatile byte[] Frame;
     public static volatile int Version;
+    static readonly object frameReady = new object();
+    internal static void PublishChange()
+    {
+        lock (frameReady) { Version++; Monitor.PulseAll(frameReady); }
+    }
+    internal static void WaitChange(int seen)
+    {
+        // Проверяем под тем же замком, чтобы не потерять кадр перед засыпанием.
+        lock (frameReady) if (Version == seen) Monitor.Wait(frameReady, 100);
+    }
     public static volatile int Clients;
     public static volatile bool Run;
     public static volatile int RealFps;
@@ -14211,6 +14880,19 @@ static class Grab
     }
     static int[] raw;
 
+    // У каждого потока подготовки JPEG своя временная память. В сеть
+    // отдаём независимую копию: старые плитки ещё могут читать клиенты.
+    [ThreadStatic] static MemoryStream jpegBuffer;
+    static byte[] Jpeg(Bitmap bitmap)
+    {
+        MemoryStream ms = jpegBuffer;
+        if (ms == null) ms = jpegBuffer = new MemoryStream(24000);
+        ms.SetLength(0);
+        bitmap.Save(ms, jpg, ep);
+        if (ms.Capacity > 4 * 1024 * 1024) jpegBuffer = null;
+        return ms.ToArray();
+    }
+
     public static void Rect(int idx, int w, int h, out int x0, out int y0, out int x1, out int y1)
     {
         int c = idx % TC, r = idx / TC;
@@ -14275,11 +14957,7 @@ static class Grab
             }
             using (Bitmap t = dst.Clone(new Rectangle(x0, y0, x1 - x0, y1 - y0),
                        PixelFormat.Format24bppRgb))
-            using (MemoryStream ms = new MemoryStream(24000))
-            {
-                t.Save(ms, jpg, ep);
-                jpgs[i] = ms.ToArray();
-            }
+                jpgs[i] = Jpeg(t);
             any = true;
             changed++;
         }
@@ -14288,13 +14966,7 @@ static class Grab
         byte[] full = null;
         if (fullBetter)
         {
-            if (fullDone != null) full = fullDone;
-            else
-                using (MemoryStream ms = new MemoryStream(150000))
-                {
-                    dst.Save(ms, jpg, ep);
-                    full = ms.ToArray();
-                }
+            full = fullDone ?? Jpeg(dst);
             Frame = full;
         }
         TileSet ts = new TileSet();
@@ -14303,7 +14975,7 @@ static class Grab
         FrameW = w; FrameH = h;
         FullBetter = fullBetter;
 
-        if (any) Version++;
+        if (any) PublishChange();
         return any;
     }
 
@@ -14392,12 +15064,8 @@ static class Grab
                 byte[] nf = null;
                 if (MjpegClients > 0)
                 {
-                    using (MemoryStream ms = new MemoryStream(150000))
-                    {
-                        dst.Save(ms, jpg, ep);
-                        nf = ms.ToArray();
-                        if (!Same(Frame, nf)) { Frame = nf; LastKb = nf.Length / 1024; }
-                    }
+                    nf = Jpeg(dst);
+                    if (!Same(Frame, nf)) { Frame = nf; LastKb = nf.Length / 1024; }
                 }
 
                 if (Tiles(dst, dw, dh, nf)) fc++;
@@ -14422,6 +15090,7 @@ static class Grab
     static void Drop()
     {
         raw = null;
+        jpegBuffer = null;
         Frame = null;
         Tl = new TileSet();
         FullBetter = false;
@@ -16929,6 +17598,7 @@ f.addEventListener('input',chk);chk();
         public System.IO.Stream ns;
         public volatile bool dead;
         public object wlk = new object();
+        public byte[] writeBuffer;  // только под wlk, до завершения синхронной записи
         // Почему не прошла последняя запись (WsWrite) — для журнала.
         public volatile string wErr = "";
         // Кадров, отправленных но ещё не подтверждённых. Ровно один — задержка
@@ -16993,6 +17663,7 @@ f.addEventListener('input',chk);chk();
         // разъезжаются на те миллисекунды, что лежат между ними.
         public readonly object mlk = new object();
         public int mseq;
+        public int cursorSample;
         // Какие отпечатки плиток этот зритель уже получил
         public int[] sent;
         public int sw, sh;
@@ -17082,20 +17753,26 @@ f.addEventListener('input',chk);chk();
             long n = (long)pl + p.Length;
             int hl = n < 126 ? 2 : n < 65536 ? 4 : 10;
             bool one = n <= WsOneWrite;
-            byte[] h = new byte[hl + pl + (one ? p.Length : 0)];
-            if (hl == 2) h[1] = (byte)n;
-            else if (hl == 4) { h[1] = 126; h[2] = (byte)(n >> 8); h[3] = (byte)n; }
-            else
-            {
-                h[1] = 127;
-                for (int i = 0; i < 8; i++) h[9 - i] = (byte)(n >> (8 * i));
-            }
-            h[0] = (byte)(0x80 | op);
-            if (pl > 0) Buffer.BlockCopy(pre, 0, h, hl, pl);
-            if (one && p.Length > 0) Buffer.BlockCopy(p, 0, h, hl + pl, p.Length);
+            int size = hl + pl + (one ? p.Length : 0);
             lock (se.wlk)
             {
-                se.ns.Write(h, 0, h.Length);
+                byte[] h = se.writeBuffer;
+                if (h == null || h.Length < size)
+                {
+                    int capacity = h == null ? 256 : Math.Min(WsOneWrite + 10, h.Length * 2);
+                    h = se.writeBuffer = new byte[Math.Max(size, capacity)];
+                }
+                if (hl == 2) h[1] = (byte)n;
+                else if (hl == 4) { h[1] = 126; h[2] = (byte)(n >> 8); h[3] = (byte)n; }
+                else
+                {
+                    h[1] = 127;
+                    for (int i = 0; i < 8; i++) h[9 - i] = (byte)(n >> (8 * i));
+                }
+                h[0] = (byte)(0x80 | op);
+                if (pl > 0) Buffer.BlockCopy(pre, 0, h, hl, pl);
+                if (one && p.Length > 0) Buffer.BlockCopy(p, 0, h, hl + pl, p.Length);
+                se.ns.Write(h, 0, size);
                 if (!one && p.Length > 0) se.ns.Write(p, 0, p.Length);
                 se.ns.Flush();
             }
@@ -17200,14 +17877,14 @@ f.addEventListener('input',chk);chk();
 
     static void CursorFeed(WsSess se)
     {
-        int lx = -1, ly = -1, ls = -1, lv = -1;
+        int lx = -1, ly = -1, ls = -1, lv = -1, sq;
         while (Run && !se.dead)
         {
             try
             {
-                int x, y, sq;
+                int x, y;
                 bool ok;
-                lock (se.mlk) { ok = Inp.CursorAt(out x, out y); sq = se.mseq; }
+                lock (se.mlk) { ok = Inp.CursorAt(out x, out y); sq = se.mseq; se.cursorSample = Tk.Now; }
                 // Седьмое поле — виден ли курсор (1/0): старые устройства его не читают.
                 int vis = Inp.CursorShown() ? 1 : 0;
                 // Шлём и тогда, когда курсор упёрся в край и не сдвинулся: телефон
@@ -17244,10 +17921,17 @@ f.addEventListener('input',chk);chk();
                 }
             }
             catch (Exception ex) { Fail("канал ввода (курсор)", ex); break; }
-            // 16 мс — примерно кадр экрана. На телефоне поправки сглаживаются,
-            // и чем чаще они приходят, тем ровнее идёт курсор. Стоит это гроши:
-            // сообщение — два десятка байт, и только пока мышь движется.
-            Thread.Sleep(16);
+            // Локальную мышь опрашиваем как раньше. Удалённый сдвиг будит поток раньше.
+            lock (se.mlk)
+            {
+                if (se.mseq == sq) Monitor.Wait(se.mlk, 16);
+                while (se.mseq != sq)
+                {
+                    int age = Tk.Now - se.cursorSample;
+                    if (age < 0 || age >= 8) break;
+                    Monitor.Wait(se.mlk, 8 - age);
+                }
+            }
         }
     }
 
@@ -17293,6 +17977,9 @@ f.addEventListener('input',chk);chk();
         bool toTiles = false;
         try
         {
+            // Параметр ts согласован при открытии. Заголовок принадлежит
+            // этому отправителю и целиком заполняется для каждого кадра.
+            byte[] msg = new byte[se.ts ? 18 : 14];
             long next = -1;
             int waitingKey = Tk.Now;
             int myGen = Enc.Gen;
@@ -17501,13 +18188,7 @@ f.addEventListener('input',chk);chk();
                 int vx = Enc.CropX, vy = Enc.CropY;
                 int vw = Enc.CropW > 0 ? Enc.CropW : Inp.ScreenW;
                 int vh = Enc.CropH > 0 ? Enc.CropH : Inp.ScreenH;
-                int hl = se.ts ? 18 : 14;
-                // Заголовок — отдельно, сам кадр уходит из кольца как есть (П-31):
-                // прежде он копировался целиком на каждого зрителя.
-                byte[] msg = new byte[hl];
-                int mlen = hl + u.Data.Length;
-                // 0xA2 — кадр H.264, 0xA6 — кадр AV1. Кодек может смениться посреди
-                // соединения (пришёл или ушёл другой зритель), и всегда с опорного.
+                int mlen = msg.Length + u.Data.Length;
                 msg[0] = (byte)(u.Av1 ? 0xA6 : 0xA2); msg[1] = (byte)((u.Key ? 1 : 0) | (se.ts ? 2 : 0));
                 Put16(msg, 2, vx); Put16(msg, 4, vy);
                 Put16(msg, 6, vw); Put16(msg, 8, vh);
@@ -17562,16 +18243,16 @@ f.addEventListener('input',chk);chk();
             int last = -1, still = Tk.Now;
             while (Run && !se.dead)
             {
-                bool full;
-                lock (se.wlk) full = se.inFlight >= se.win;
-                if (full) { Thread.Sleep(1); continue; }
+                lock (se.wlk)
+                {
+                    if (se.inFlight >= se.win) { Monitor.Wait(se.wlk, 100); continue; }
+                }
 
                 int v = Grab.Version;
                 bool keepAlive = false;
                 if (v == last || Grab.FrameW == 0)
                 {
-                    Thread.Sleep(2);
-                    if (Tk.Now - still < 10000 || Grab.FrameW == 0) continue;
+                    if (Tk.Now - still < 10000 || Grab.FrameW == 0) { Grab.WaitChange(v); continue; }
                     still = Tk.Now;
                     keepAlive = true;   // экран стоит: раз в 10 секунд шлём всё заново
                 }
@@ -17781,6 +18462,7 @@ f.addEventListener('input',chk);chk();
                             if (se.h264 && se.inFlight > 0 && msg.Length > 1)
                                 se.frameMark.Request(msg, now);
                             if (se.inFlight > 0) se.inFlight--;
+                            if (!se.h264) Monitor.PulseAll(se.wlk);
                             if (se.sentAt.Count > 0) at = se.sentAt.Dequeue();
                             // Видеопоток: окно считает WsSendH264 от дороги и
                             // битрейта, здесь только учёт полёта и замер канала.
@@ -17886,7 +18568,9 @@ f.addEventListener('input',chk);chk();
                 // Сдвинуть и запомнить номер — одним куском, чтобы опрос курсора
                 // не подсмотрел положение до сдвига, а номер уже после.
                 else if (se != null)
-                    lock (se.mlk) { Inp.MoveRel(I(q, "x", 0), I(q, "y", 0)); se.mseq = I(q, "s", se.mseq); }
+                    lock (se.mlk) { Inp.MoveRel(I(q, "x", 0), I(q, "y", 0)); se.mseq = I(q, "s", se.mseq);
+                        Monitor.Pulse(se.mlk);
+                    }
                 else Inp.MoveRel(I(q, "x", 0), I(q, "y", 0));
                 return;
             }
@@ -17938,23 +18622,20 @@ f.addEventListener('input',chk);chk();
         Grab.BumpMjpeg(1);
         try
         {
-            int last = -1, idle = 0;
+            int last = -1, sent = Tk.Now;
             byte[] tail = new byte[] { 13, 10 };
             while (Run)
             {
-                byte[] f = Grab.Frame;
                 int v = Grab.Version;
+                byte[] f = Grab.Frame;
                 if (f == null || v == last)
                 {
-                    Thread.Sleep(2);
-                    idle += 2;
+                    if (f == null || Tk.Now - sent < 10000) { Grab.WaitChange(v); continue; }
                     // Экран может стоять неподвижно сколько угодно — одинаковые кадры
                     // мы не шлём. Чтобы соединение не сочли мёртвым, раз в 10 секунд
                     // повторяем последний кадр.
-                    if (idle < 10000 || f == null) continue;
-                    idle = 0;
                 }
-                else { idle = 0; last = v; }
+                last = v; sent = Tk.Now;
                 byte[] pre = Encoding.ASCII.GetBytes(
                     "--fr\r\nContent-Type: image/jpeg\r\nContent-Length: " + f.Length + "\r\n\r\n");
                 int t0 = Tk.Now;
@@ -30843,7 +31524,7 @@ static class Upd
 
     // Номер этой версии. Поднимать при каждой выкладке: tools\podpisat.ps1 берёт
     // его отсюда и номер не больше прошлого подписанного не подписывает.
-    public const int Version = 48;
+    public const int Version = 54;
 
     static bool Verify(byte[] data, byte[] sg, string pub)
     {

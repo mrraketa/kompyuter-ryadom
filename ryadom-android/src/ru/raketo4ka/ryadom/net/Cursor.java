@@ -12,6 +12,9 @@ import java.util.Iterator;
  * расхождения догоняем плавно — ровно как на странице программы.
  */
 public final class Cursor {
+    private final Runnable moveReady;
+    public Cursor() { this(null); }
+    Cursor(Runnable moveReady) { this.moveReady = moveReady; }
     private double curX, curY, tgtX, tgtY;
     private int scrW, scrH;
     private boolean tiles;
@@ -93,8 +96,11 @@ public final class Cursor {
 
     /** Сдвиг пальцем (режим «Трекпад»): курсор идёт сразу, сдвиг копится до отправки. */
     public synchronized void move(double mx, double my) {
+        boolean idle = Math.round(dx) == 0 && Math.round(dy) == 0;
         dx += mx;
         dy += my;
+        if (idle && moveReady != null && (Math.round(dx) != 0 || Math.round(dy) != 0))
+            moveReady.run();
         if (scrW <= 0) return;
         tgtX = clamp(tgtX + mx, scrW);
         tgtY = clamp(tgtY + my, scrH);

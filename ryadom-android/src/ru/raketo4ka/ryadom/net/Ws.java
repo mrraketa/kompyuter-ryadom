@@ -33,13 +33,17 @@ public final class Ws implements Closeable {
     public static final class Msg {
         public final boolean text;
         public final byte[] data;
+        public final int length;
 
-        Msg(boolean text, byte[] data) {
+        Msg(boolean text, byte[] data) { this(text, data, data.length); }
+
+        private Msg(boolean text, byte[] data, int length) {
             this.text = text;
             this.data = data;
+            this.length = length;
         }
 
-        public String str() { return new String(data, StandardCharsets.UTF_8); }
+        public String str() { return new String(data, 0, length, StandardCharsets.UTF_8); }
     }
 
     private final Socket sock;
@@ -49,6 +53,12 @@ public final class Ws implements Closeable {
     private final ReentrantLock wlk = new ReentrantLock();
     private final byte[] maskKey = new byte[4];
     private volatile boolean closed;
+
+    // Только синхронный видеоприёмник, до следующего read() этого соединения.
+    // Редкие крупные кадры не увеличивают постоянный расход памяти.
+    private static final int MAX_REUSE = 512 * 1024;
+    private byte[] videoBuffer;
+    void borrowVideoFrames() { videoBuffer = new byte[0]; }
     /** Когда пришёл последний pong (или любое сообщение) — по нему видно, жив ли канал. */
     public volatile long lastHeard = Net.now();
     public volatile long bytesIn;
@@ -208,8 +218,26 @@ public final class Ws implements Closeable {
                 mk = new byte[4];
                 readFully(mk, 4);
             }
-            byte[] p = new byte[(int) len];
-            readFully(p, p.length);
+            int size = (int) len;
+            byte[] p;
+            if (videoBuffer != null && op == BINARY && fin && mk == null
+                    && size >= Frame.HEAD && size <= MAX_REUSE) {
+                // Заголовок потока отличает видео от JPEG и уведомлений.
+                readFully(hd, 1);
+                int type = hd[0] & 255;
+                if (type == Frame.H264 || type == Frame.AV1) {
+                    if (videoBuffer.length < size) {
+                        int capacity = Math.max(size, Math.max(16384, videoBuffer.length * 2));
+                        videoBuffer = new byte[Math.min(MAX_REUSE, capacity)];
+                    }
+                    p = videoBuffer;
+                } else p = new byte[size];
+                p[0] = hd[0];
+                readFully(p, 1, size);
+            } else {
+                p = new byte[size];
+                readFully(p, size);
+            }
             if (mk != null) for (int i = 0; i < p.length; i++) p[i] ^= mk[i & 3];
             bytesIn += 2 + len;
             lastHeard = Net.now();
@@ -236,7 +264,7 @@ public final class Ws implements Closeable {
                 continue;
             }
             if (op == TEXT || op == BINARY) {
-                if (fin) return new Msg(op == TEXT, p);
+                if (fin) return new Msg(op == TEXT, p, size);
                 frag = new ByteArrayOutputStream(p.length * 2);
                 frag.write(p, 0, p.length);
                 fragText = op == TEXT;
@@ -247,7 +275,10 @@ public final class Ws implements Closeable {
     }
 
     private void readFully(byte[] b, int n) throws IOException {
-        int got = 0;
+        readFully(b, 0, n);
+    }
+
+    private void readFully(byte[] b, int got, int n) throws IOException {
         while (got < n) {
             int k = in.read(b, got, n - got);
             if (k < 0) throw new EOFException("соединение закрылось");

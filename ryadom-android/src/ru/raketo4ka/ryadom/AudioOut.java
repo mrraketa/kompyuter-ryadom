@@ -166,7 +166,7 @@ final class AudioOut {
                 }
 
                 @Override public void onOutputBufferAvailable(MediaCodec mc, int index, MediaCodec.BufferInfo info) {
-                    if (closed) return;
+                    if (closed || mc != dec) return;
                     try {
                         ByteBuffer b = mc.getOutputBuffer(index);
                         int n = info.size;
@@ -177,7 +177,7 @@ final class AudioOut {
                             b.get(pcm, 0, n);
                         }
                         mc.releaseOutputBuffer(index, false);
-                        if (b != null && n > 0) play(pcm, n);
+                        if (b != null && n > 0 && mc == dec && !closed) play(pcm, n);
                     } catch (RuntimeException ignored) { }
                 }
 

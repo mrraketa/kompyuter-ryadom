@@ -54,6 +54,10 @@ public final class VideoLink extends Link {
         /** Отдать кадр декодеру. Может подождать свободного места — это и есть наш тормоз. */
         void onFrame(Frame f);
 
+        /** true — onFrame копирует или потребляет все байты до возврата.
+         * Хранить f.buf в этом режиме нельзя, читать только off..off+len. */
+        default boolean borrowFrames() { return false; }
+
         void onTiles(Frame.Tiles t);
 
         void onVideoOpen();
@@ -84,11 +88,14 @@ public final class VideoLink extends Link {
      * переоткрыть его. Плитки jpeg — другое дело: ПК (всех версий) шлёт их на
      * неподвижном экране «раз в 10 с» по счёту Sleep(2), а без таймера кодера Sleep(2)
      * длится ~15,6 мс — на деле плитка раз в ~78 с. Пока идут плитки, порог не меньше
-     * двух минут, как у ноутбука 25. Кадры шли и встали — порог остаётся 20 с;
+     * двух минут, как у ноутбука 25. По умолчанию ждём 20 с, после 30 кадров при живой связи — 12 с;
      * не пошли и после прошлого переоткрытия (картинке на ПК взяться неоткуда) — ждём
      * вдвое дольше, до двух минут, чтобы не перезапускать его кодер каждые 20 с.
      */
     static final int NO_FRAMES_MS = 20_000, NO_FRAMES_MAX = 120_000;
+    // Раньше переоткрываем только работающий поток, если связь есть, а кадров нет.
+    // ПК 53 может уйти до 9 с на рестарт и переход к JPEG. Даём ещё 3 с на доставку.
+    static final int FROZEN_MS = 12_000;
     private volatile long frameAt;
     private volatile int quietMs = NO_FRAMES_MS, openFrames;
     private volatile boolean hold;
@@ -108,8 +115,15 @@ public final class VideoLink extends Link {
 
     @Override protected String starved(long now) {
         if (hold) return null;
-        long since = now - Math.max(frameAt, openedAt());
-        if (since < (tileMode ? Math.max(quietMs, NO_FRAMES_MAX) : quietMs)) return null;
+        long last = Math.max(frameAt, openedAt());
+        long since = now - last;
+        int limit = tileMode ? NO_FRAMES_MAX : quietMs;
+        Ws w = ws();
+        if (!tileMode && openFrames >= 30 && w != null) {
+            long heard = w.lastHeard;
+            if (heard - last >= PING_MS && now - heard <= PING_MS + 1000) limit = FROZEN_MS;
+        }
+        if (since < limit || hold || frameAt > last || w != ws()) return null;
         starves++;
         quietMs = openFrames >= 30 ? NO_FRAMES_MS : Math.min(NO_FRAMES_MAX, quietMs * 2);
         Zhurnal.often("сторож", "СТОРОЖ: видеоканал переоткрыт — " + since / 1000 + " с без кадров при живом канале"
@@ -134,6 +148,7 @@ public final class VideoLink extends Link {
     public static volatile int screenW, screenH;
 
     @Override protected void onOpen(Ws w) {
+        if (sink.borrowFrames()) w.borrowVideoFrames();
         timing.reset();
         openAt = Net.now();
         openFrames = 0;
@@ -143,24 +158,19 @@ public final class VideoLink extends Link {
 
     @Override protected void onMessage(Ws w, Ws.Msg m) throws IOException {
         if (m.text) return;
-        // Любое двоичное сообщение — отправка картинки на ПК жива (сторож П-9).
-        // Поток кодера пошёл по-настоящему — порог снова 20 с; по плиткам не
-        // сбрасываем — их на неподвижном экране и так ждём до двух минут.
-        long received = frameAt = Net.now();
+        // Срок тишины сбрасывают только распознанные кадры с данными.
+        long received = Net.now();
         int mark = -1;
         byte[] b = m.data;
-        bytes += b.length;
-        int type = b.length > 0 ? b[0] & 0xFF : -1;
+        bytes += m.length;
+        int type = m.length > 0 ? b[0] & 0xFF : -1;
         if (type == Frame.H264 || type == Frame.AV1) {
-            tileMode = false;
-            if (++openFrames >= 30) quietMs = NO_FRAMES_MS;
-        } else if (type == 0xA1) {
-            tileMode = true;
-            openFrames++;
-        }
-        if (type == Frame.H264 || type == Frame.AV1) {
-            Frame f = Frame.parse(b);
-            if (f != null) {
+            Frame f = Frame.parse(b, m.length);
+            if (f != null && f.len > 0) {
+                frameAt = received;
+                if (tileMode) openFrames = 0;
+                tileMode = false;
+                if (++openFrames >= 30) quietMs = NO_FRAMES_MS;
                 mark = (b[1] & 255) >>> 2;
                 f.recvNs = System.nanoTime();
                 if (!gotFirst) {
@@ -180,7 +190,10 @@ public final class VideoLink extends Link {
             }
         } else if (type == 0xA1) {
             Frame.Tiles t = Frame.Tiles.parse(b);
-            if (t != null) {
+            if (t != null && m.length > 8) {
+                frameAt = received;
+                tileMode = true;
+                openFrames = 0;
                 frames++;
                 sink.onTiles(t);
             }

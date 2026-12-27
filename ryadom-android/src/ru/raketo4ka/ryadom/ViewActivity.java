@@ -69,6 +69,7 @@ import ru.raketo4ka.ryadom.net.RouteLabel;
 import ru.raketo4ka.ryadom.net.Session;
 import ru.raketo4ka.ryadom.net.Url;
 import ru.raketo4ka.ryadom.net.VideoLink;
+import ru.raketo4ka.ryadom.net.Ws;
 import ru.raketo4ka.ryadom.net.Zhurnal;
 
 /**
@@ -313,12 +314,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         immersive();
         dec = new VideoDec(new VideoDec.Listener() {
             @Override public void onNeedKey(int wait) {
-                if (wait <= 0) {
-                    keyNow.run();
-                    return;
-                }
-                ui.removeCallbacks(keyNow);
-                ui.postDelayed(keyNow, wait);
+                requestKey(wait);
             }
 
             @Override public void onTrouble(int w, int h, boolean supported, int fails) {
@@ -470,7 +466,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         Session s = new Session(urls, token, true);
         s.setListener(this);
         InputLink in = new InputLink(s);
-        in.setListener(() -> stage.postInvalidateOnAnimation());
+        in.setListener(() -> stage.cursorLayer.postInvalidateOnAnimation());
         in.setPadListener(new InputLink.PadListener() {
             @Override public void onRumble(int large, int small) {
                 pad.rumble(large, small);
@@ -533,6 +529,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         Session s = session;
         session = null;
         video = null;
+        synchronized (keyLock) { cancelKeyLocked(); }
         stopSound();
         stopMic();
         InputLink in = input;
@@ -565,6 +562,8 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         if (s == null || video != null || !surfaceReady) return;
         VideoLink v = new VideoLink(s, new VideoLink.Sink() {
             private boolean showingTiles;
+            // dec.feed завершает копирование в MediaCodec до возврата.
+            @Override public boolean borrowFrames() { return true; }
             @Override public void onFrame(Frame f) {
                 if (s != session) return;
                 if (showingTiles) { geom = new int[6]; showingTiles = false; }
@@ -584,7 +583,12 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
                 showingTiles = true;
             }
 
-            @Override public void onVideoOpen() { showingTiles = false; geom = new int[6]; }
+            @Override public void onVideoOpen() {
+                if (s != session) return;
+                dec.resetTiming();
+                showingTiles = false;
+                geom = new int[6];
+            }
 
             @Override public boolean wantAv1() { return VideoDec.av1Usable() && active().codec != 2; }
         });
@@ -632,11 +636,40 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         });
     }
 
-    // Новый ключевой кадр — переоткрыть канал картинки. Через ui: пауза между неудачами декодера.
-    private final Runnable keyNow = () -> {
+    // Новый ключевой кадр запрашивает поток декодера, отложенный запрос выполняет UI.
+    private final Object keyLock = new Object();
+    private Runnable pendingKey;
+
+    private void cancelKeyLocked() {
+        if (pendingKey != null) ui.removeCallbacks(pendingKey);
+        pendingKey = null;
+    }
+
+    private void requestKey(int wait) {
+        Session s = session;
         VideoLink v = video;
-        if (v != null) v.reconnect();
-    };
+        if (s == null || v == null) return;
+        Ws w = v.ws();
+        if (w == null) return;
+        synchronized (keyLock) {
+            if (s != session || v != video || w != v.ws()) return;
+            cancelKeyLocked();
+            if (wait > 0) {
+                pendingKey = new Runnable() {
+                    @Override public void run() {
+                        synchronized (keyLock) {
+                            if (pendingKey != this) return;
+                            pendingKey = null;
+                        }
+                        if (s == session && v == video && w == v.ws()) v.reconnect(w);
+                    }
+                };
+                ui.postDelayed(pendingKey, wait);
+                return;
+            }
+        }
+        v.reconnect(w);
+    }
 
     // Плашка «декодер не собирается» (Т-4); null — всё в порядке. Только из потока окна.
     private String decMsg;
@@ -2124,25 +2157,48 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         tip(soundOn ? "Звук включён" : "Звук выключен");
     }
 
+    // У одного сеанса звук можно выключить и включить заново. Сверяем
+    // владельца и при публикации дорожки, и в отложенных сообщениях.
+    private final Object soundLock = new Object();
+    private volatile AudioLink.Sink soundOwner;
+
     private void startSound() {
         Session s = session;
         if (s == null || audio != null) return;
-        AudioLink a = new AudioLink(s, new AudioLink.Sink() {
+        AudioLink.Sink owner = new AudioLink.Sink() {
             @Override public void onConfig(int rate, int ch) {
-                AudioOut old = aout;
+                AudioOut old;
+                synchronized (soundLock) {
+                    if (soundOwner != this || s != session) return;
+                    old = aout;
+                    aout = null;
+                }
                 if (old != null) old.close();
                 AudioOut n = new AudioOut(rate, ch);
-                aout = n.start() ? n : null;
-                if (aout == null) ui.post(() -> tip("Звук не включился: телефон не раскодировал Opus"));
+                if (!n.start()) {
+                    ui.post(() -> {
+                        if (soundOwner == this && s == session && aout == null)
+                            tip("Звук не включился: телефон не раскодировал Opus");
+                    });
+                    return;
+                }
+                synchronized (soundLock) {
+                    if (soundOwner == this && s == session) {
+                        aout = n;
+                        return;
+                    }
+                }
+                n.close();
             }
 
             @Override public void onOpus(long ts, byte[] b, int off, int len) {
                 AudioOut o = aout;
-                if (o != null) o.feed(ts, b, off, len);
+                if (o != null && soundOwner == this && s == session) o.feed(ts, b, off, len);
             }
 
             @Override public void onOff() {
                 ui.post(() -> {
+                    if (soundOwner != this || s != session) return;
                     soundOn = false;
                     store.putBool("snd", false);
                     stopSound();
@@ -2150,7 +2206,9 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
                     tip("На компьютере звук выключен");
                 });
             }
-        });
+        };
+        AudioLink a = new AudioLink(s, owner);
+        soundOwner = owner;
         audio = a;
         s.add(a);
     }
@@ -2158,13 +2216,17 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
     private void stopSound() {
         AudioLink a = audio;
         audio = null;
+        AudioOut o;
+        synchronized (soundLock) {
+            soundOwner = null;
+            o = aout;
+            aout = null;
+        }
         Session s = session;
         if (a != null) {
             if (s != null) s.remove(a);
             else a.stop();
         }
-        AudioOut o = aout;
-        aout = null;
         if (o != null) o.close();
     }
 

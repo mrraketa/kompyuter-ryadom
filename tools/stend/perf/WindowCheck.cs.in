@@ -1,0 +1,221 @@
+using System;
+using System.Collections.Generic;
+using System.Windows.Threading;
+
+// Живые DispatcherTimer без цикла сообщений. Все Win32, ожидания и вызовы ADB заменены.
+enum WindowState { Normal, Minimized, Maximized }
+class WindowCheck
+{
+    class Process
+    {
+        public Action onWait;
+        public event Action Exited;
+        public bool failHook, killed;
+        public bool EnableRaisingEvents { set { if (failHook) throw new InvalidOperationException(); } }
+        public bool WaitForExit(int timeout) { if (onWait != null) onWait(); return true; }
+        public void Kill() { killed = true; }
+        public void Exit() { if (Exited != null) Exited(); }
+    }
+    class InlineThread
+    {
+        readonly Action body;
+        public bool IsBackground;
+        public InlineThread(Action a) { body = a; }
+        public void Start() { body(); }
+    }
+    static class Dispatcher { public static void BeginInvoke(Action a) { a(); } }
+    static class PhoneCast
+    {
+        public static class Jr { public static void Line(string s) {} }
+        public static class Kids
+        {
+            public static Process Start(ProcessStartInfo info)
+            {
+                starts++;
+                if (onStart != null) onStart();
+                return last = new Process();
+            }
+        }
+    }
+    class ProcessStartInfo
+    {
+        public string WorkingDirectory;
+        public bool UseShellExecute, CreateNoWindow;
+        public ProcessStartInfo(string path, string args) {}
+    }
+    static class Core
+    {
+        public static Dictionary<string,string> S = new Dictionary<string,string> { {"CONN", ""}, {"KEYBOARD", ""} };
+        public static string PickChannel(bool cable) { picks++; if (onPick != null) onPick(); return "usb"; }
+        public static string MirrorFlags(string channel, bool frame) { return ""; }
+        const string Adb = "", Scr = "", ProgDir = "";
+        class Mirror { public Mirror(Process p, string r, string k) {} }
+        static Mirror LastMirror { get; set; }
+        static string PhoneKeyboard(string f, string s, Func<string,string> run)
+        { if (onProbe != null) onProbe(); return f; }
+        static string KeyDevice(string k, string f, string s, Func<string,string> run) { if (onDevice != null) onDevice(); return null; }
+        static string Run(string cmd, string args, int timeout) { throw new Exception(); }
+        static bool SlowDecode() { return false; }
+        /*LAUNCH*/
+    }
+    static Action onPick, onProbe, onDevice, onStart;
+    static int picks, starts, tests, failed;
+    static Process last;
+    WindowState WindowState;
+    event Action StateChanged;
+    DispatcherTimer idle, watch, sayTmr = null, applyTmr = new DispatcherTimer();
+    bool closing, swapping, panelOpen = false, demo = false, fired = false, shown = true, alive = true;
+    bool childRequested, childShortcut, valid = true;
+    int editor = 0, kidW = 480, kidH = 960, reads, fits, layouts;
+    object keys = null;
+    const int BarShortcut = 0x3c51;
+    IntPtr me = (IntPtr)1, kid = (IntPtr)2;
+    double aspect = 0.5;
+    Process proc = new Process();
+    string requested = null, sel = "usb", runKey;
+    struct RECT { public int L, T, R, B; }
+    int width = 480, height = 960;
+    void GetClientRect(IntPtr h, out RECT r) { reads++; r = new RECT {L = 0, T = 0, R = width, B = height}; }
+    void Fit(int w, int h) { fits++; validFit = w > 0 && h > 0; }
+    bool validFit;
+    bool IsWindow(IntPtr h) { return valid; }
+    bool IsActive { get { return !closing; } }
+    IntPtr GetFocus() { return kid; }
+    bool RegisterHotKey(IntPtr h, int id, int mod, int key) { return key == 0x7a; }
+    void UnregisterHotKey(IntPtr h, int id) {}
+    void ShowWindow(IntPtr h, int x) {}
+    void SetParent(IntPtr h, IntPtr p) {}
+    void PostMessage(IntPtr h, int m, IntPtr w, IntPtr l) {}
+    void ActiveTyping() { SyncBarShortcut(); }
+    void StopTyping() {}
+    void Say(string s, int t) {}
+    void StartFind() {}
+    void FocusPhone() {}
+    void SyncGlow() {}
+    void IdleTick() {}
+    void Close() { Release(); }
+    string RunKeyNow() { return "||"; }
+    /*RELEASE*/
+    }
+    /*LAYOUT*/
+        layouts++;
+        if (kid != IntPtr.Zero && aspect < 1) { width = 480; height = 960; }
+    }
+    /*HOTKEY*/
+    /*RESTART*/
+    /*HOOK*/
+    /*FINISH*/
+    /*HELPERS*/
+    void Attach()
+    {
+        /*WATCH*/
+    }
+    WindowCheck(bool failHook = false)
+    {
+        picks = starts = 0;
+        onPick = onProbe = onDevice = onStart = null;
+        last = null;
+        /*STATE*/
+        /*IDLE*/
+        proc.failHook = failHook;
+        Hook(proc);
+        Attach();
+    }
+    void State(WindowState value) { WindowState = value; StateChanged(); }
+    bool Off { get { return !watch.IsEnabled && !idle.IsEnabled; } }
+    bool On { get { return watch.IsEnabled && idle.IsEnabled && watch.Interval.TotalMilliseconds == 200 &&
+                           idle.Interval.TotalMilliseconds == 150; } }
+    static void Check(string name, bool ok)
+    {
+        tests++;
+        if (!ok) failed++;
+        Console.WriteLine((ok ? "OK " : "FAIL ") + name);
+    }
+    [STAThread] static int Main()
+    {
+        var w = new WindowCheck();
+        w.proc.onWait = w.Close;
+        w.RestartStream();
+        Console.WriteLine("Close in WaitForExit: picks={0}, starts={1}, killed={2}", picks, starts, last != null && last.killed);
+        Check("close in wait", w.closing && w.Off && starts == 0 && picks == 0);
+        w = new WindowCheck();
+        onPick = w.Close;
+        w.RestartStream();
+        Check("close in channel selection", w.closing && starts == 0);
+        w = new WindowCheck();
+        onProbe = w.Close;
+        w.RestartStream();
+        Check("close in keyboard probe", w.closing && starts == 0);
+        w = new WindowCheck();
+        onDevice = w.Close;
+        w.RestartStream();
+        Check("close before process start", w.closing && starts == 0);
+        w = new WindowCheck();
+        onStart = w.Close;
+        w.RestartStream();
+        Check("cleanup if close inside start", w.closing && starts == 1 && last.killed);
+        w = new WindowCheck();
+        Process old = w.proc;
+        w.RestartStream();
+        old.Exit();
+        Check("normal restart and old exit", starts == 1 && !w.closing && w.proc == last && !last.killed);
+        w.Close();
+
+        w = new WindowCheck();
+        w.State(WindowState.Normal);
+        Check("normal intervals and F11", w.On && w.childShortcut);
+        w.State(WindowState.Minimized);
+        Console.WriteLine("Minimized: idle={0}, watch={1}", w.idle.IsEnabled, w.watch.IsEnabled);
+        Check("both stopped and F11 released", w.Off && !w.childShortcut);
+        w.width = 960; w.height = 480;
+        w.Layout(); // SizeChanged до StateChanged
+        w.State(WindowState.Normal);
+        Check("restore and F11", w.On && w.childShortcut);
+        Check("rotation before layout", w.reads > 0 && w.aspect == 2 && w.fits == 1);
+        w.State(WindowState.Minimized);
+        w.State(WindowState.Maximized);
+        Check("maximize after minimize", w.On && w.childShortcut);
+        w.State(WindowState.Minimized);
+        w.proc.Exit();
+        Check("exit while minimized", w.closing && !w.alive && w.Off);
+        w = new WindowCheck();
+        w.State(WindowState.Minimized);
+        w.applyTmr.Start();
+        w.proc.Exit();
+        Check("pending settings on exit", !w.closing && !w.swapping && starts == 1);
+        w.kid = (IntPtr)3;
+        w.Attach();
+        Check("adopt while minimized", w.Off);
+        w.State(WindowState.Normal);
+        Check("restore replaced child", w.On);
+        w.Close();
+        w = new WindowCheck();
+        w.State(WindowState.Minimized);
+        w.valid = false;
+        w.State(WindowState.Normal);
+        Check("child disappeared", w.closing && w.Off);
+        w.Close();
+        w = new WindowCheck();
+        w.State(WindowState.Minimized);
+        w.kidW = w.kidH = 0; // свернули до первого Layout
+        w.width = 960; w.height = 480;
+        w.State(WindowState.Normal);
+        Check("first layout after rotation", w.validFit && w.aspect == 2);
+        w.Close();
+        w = new WindowCheck(true);
+        w.State(WindowState.Minimized);
+        Check("rare fallback without exit event", !w.idle.IsEnabled && w.watch.IsEnabled && w.watch.Interval.TotalSeconds >= 2);
+        w.State(WindowState.Normal);
+        Check("restore after fallback", w.On);
+        w.Close();
+        w = new WindowCheck(true);
+        w.State(WindowState.Minimized);
+        w.valid = false;
+        // Имитируем очередной тик без запуска диспетчера и ожидания двух секунд.
+        var tick = typeof(DispatcherTimer).GetField("Tick", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+        ((EventHandler)tick.GetValue(w.watch))(w.watch, EventArgs.Empty);
+        Check("fallback closes on child loss", w.Off && w.closing);
+        Console.WriteLine("PC {0}/{1}", tests - failed, tests);
+        return failed == 0 ? 0 : 1;
+    }
+}

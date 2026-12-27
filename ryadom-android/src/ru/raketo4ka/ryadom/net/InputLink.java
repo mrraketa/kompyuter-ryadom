@@ -10,7 +10,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.TimeUnit;
 
 /**
  * Ввод: /ws, текстовые команды в виде строки запроса («c=k&b=l»). В одном
@@ -43,13 +42,40 @@ public final class InputLink extends Link {
     private static final byte[] PAD_TOGGLE = { (byte) 0xB3, 1 };
     private static final byte[] GAME_ON = { (byte) 0xB4, 1 }, GAME_OFF = { (byte) 0xB4, 0 };
 
-    public final Cursor cursor = new Cursor();
+    private final Object work = new Object();
+    private boolean movePending;
+    public final Cursor cursor = new Cursor(this::wakeMove);
+
+    private void wakeMove() {
+        synchronized (work) {
+            movePending = true;
+            work.notifyAll();
+        }
+    }
+
+    private void enqueue(String text) {
+        if (q.offer(text)) synchronized (work) { work.notifyAll(); }
+    }
+
+    // Движение после простоя отправляем сразу. При перетаскивании объединяем
+    // сдвиги до 12 мс, нажатия будят поток сразу. Не берём замок Cursor под work.
+    private void awaitWork(long lastMoveNs) throws InterruptedException {
+        synchronized (work) {
+            while (!isStopped() && q.isEmpty()) {
+                if (!movePending) { work.wait(); continue; }
+                long left = 12_000_000L - (System.nanoTime() - lastMoveNs);
+                if (lastMoveNs == 0 || left <= 0) break;
+                work.wait(left / 1_000_000L, (int) (left % 1_000_000L));
+            }
+            movePending = false;
+        }
+    }
     /** Предел одного сообщения с запасом: компьютер рвёт канал на сообщении длиннее 16384 байт. */
     static final int MAX_MSG = 12000;
     private final LinkedBlockingQueue<String> q = new LinkedBlockingQueue<>(512);
     private volatile Listener listener;
     private volatile PadListener padListener;
-    private Thread writer, padWriter;
+    private volatile Thread writer, padWriter;
     public volatile long sent, cursorMsgs, lastSeqEcho = -1, padSent;
     // Геймпад: последнее ещё не отправленное состояние (старое затирается новым — очередь
     // из устаревших положений стика только добавила бы задержку) и служебные сообщения
@@ -103,7 +129,7 @@ public final class InputLink extends Link {
         // Сначала отпустить то, что могло остаться зажатым после обрыва (П-2).
         byte[] padFree = null;
         synchronized (heldLk) {
-            for (String it : owed) q.offer(releaseOf(it));
+            for (String it : owed) enqueue(releaseOf(it));
             owed.clear();
             if (padOwed && padSentLast != null) padFree = neutral(padSentLast);
             padOwed = false;
@@ -282,19 +308,21 @@ public final class InputLink extends Link {
     /** Команда ввода. Пока канала нет — теряется: слать клик через секунду после касания хуже. */
     public void cmd(String c) {
         if (!isUp()) return;
-        q.offer(c);
+        enqueue(c);
     }
 
     private void writeLoop() {
         StringBuilder b = new StringBuilder();
+        long lastMoveNs = 0;
         while (!isStopped()) {
-            String first;
-            try { first = q.poll(12, TimeUnit.MILLISECONDS); }
+            try { awaitWork(lastMoveNs); }
             catch (InterruptedException e) { return; }
+            if (isStopped()) return;
+            String first = q.poll();
             b.setLength(0);
             // Сначала накопленный сдвиг: он был сделан раньше, чем команды после него.
             String mv = cursor.takeMove();
-            if (mv != null) b.append(mv);
+            if (mv != null) { b.append(mv); lastMoveNs = System.nanoTime(); }
             if (first != null) {
                 if (b.length() > 0) b.append('\n');
                 b.append(first);
@@ -369,7 +397,7 @@ public final class InputLink extends Link {
                 return;
             }
         }
-        for (String it : rel) q.offer(releaseOf(it));
+        for (String it : rel) enqueue(releaseOf(it));
     }
 
     /**
@@ -404,7 +432,7 @@ public final class InputLink extends Link {
                 return;
             }
         }
-        for (String it : items) q.offer(releaseOf(it));
+        for (String it : items) enqueue(releaseOf(it));
     }
 
     @Override public void stop() {
