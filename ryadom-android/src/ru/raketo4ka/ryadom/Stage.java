@@ -352,13 +352,19 @@ final class Stage extends FrameLayout {
         }
     }
 
+    // Только для текущего просмотра, включая повторное подключение.
+    private boolean videoCursorOnly;
+    void setVideoCursorOnly(boolean only) {
+        videoCursorOnly = only;
+        cursorLayer.invalidate();
+    }
     private void drawCursor(Canvas c) {
         Cursor cur = host.cursor();
         long now = SystemClock.uptimeMillis();
         long dt = lastDraw == 0 ? 16 : now - lastDraw;
         lastDraw = now;
         boolean moving = cur.step(dt);
-        if (cur.known() && scrW > 0 && curIcon != null && cur.scrW() > 0) {
+        if (cur.shouldDraw(videoCursorOnly) && scrW > 0 && curIcon != null && cur.scrW() > 0) {
             float px = ox + (float) cur.x() * zoom, py = oy + (float) cur.y() * zoom;
             // Острие стрелки Tabler «pointer» — около (3.3, 3.3) из 24.
             float tip = curSize * 3.3f / 24f;

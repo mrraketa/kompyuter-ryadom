@@ -57,7 +57,45 @@ public final class CursorCheck {
         check(c.x() == 1278 && c.y() == 1, "stuck at edge");
     }
 
-    public static void main(String[] args) {
+    private static void visibility() throws java.io.IOException {
+        InputLink link = new InputLink(null);
+        Cursor c = link.cursor;
+        int[] redraws = {0};
+        link.setListener(() -> redraws[0]++);
+        check(!c.shouldDraw(false), "no position");
+        class Peer {
+            void send(String s) throws java.io.IOException {
+                link.onMessage(null, new Ws.Msg(true, s.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+            }
+        }
+        Peer pc = new Peer();
+        pc.send("p 100 200 1280 720 0 1");
+        check(c.shouldDraw(false) && !c.shouldDraw(true), "auto and video only");
+        pc.send("p 100 200 1280 720 0 0");
+        check(!c.shouldDraw(false) && c.known() && redraws[0] == 2, "hide at rest");
+        c.move(6, -2);
+        check(c.x() == 106 && !c.shouldDraw(false) && c.takeMove() != null, "hidden movement");
+        pc.send("p 106 198 1280 720 1 0");
+        check(c.pending() == 0 && !c.shouldDraw(false), "hidden ack");
+        c.setAbs(150, 210);
+        check(!c.shouldDraw(false), "tap must not reveal");
+        pc.send("p 150 210 1280 720 1 1");
+        check(c.shouldDraw(false) && !c.shouldDraw(true) && c.x() == 150, "restore");
+        pc.send("p 150 210 1280 720 1 0");
+        pc.send("p 150 210 1280 720 1");
+        check(c.shouldDraw(false), "legacy peer with sequence");
+        pc.send("p 150 210 1280 720 1 0");
+        pc.send("p 150 210 1280 720");
+        check(c.shouldDraw(false) && !c.shouldDraw(true), "oldest peer");
+        pc.send("p 150 210 1280 720 1 0");
+        c.resetSeq();
+        check(!c.shouldDraw(false), "do not flash on reconnect");
+        pc.send("p 150 210 1280 720 0 1");
+        check(c.shouldDraw(false), "reconnect");
+    }
+
+    public static void main(String[] args) throws java.io.IOException {
+        visibility();
         int bad = 0;
         for (int hz : new int[]{60, 120}) {
             bad += drag(hz, 4, 2, 2, 1);

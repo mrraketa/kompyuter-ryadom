@@ -12164,7 +12164,7 @@ static class Enc
         // так что спрятанных в нём байт не бывает.
         if (av1)
         {
-            ReadIvf(q, so, any, my);
+            ReadIvf(q, so, any, my, fr);
             if (any[0]) av1Proven[idx] = true;
             else if (wdKill[0] && Mine(my)) av1TimedOut = true;
             Why(q, err, wdKill[0], any[0], my);
@@ -12348,20 +12348,46 @@ static class Enc
 
     // Кадры AV1 из ivf: заголовок файла 32 байта, дальше у каждого кадра
     // 12 байт (длина u32, метка времени u64) и сам кадр — набор OBU.
-    static void ReadIvf(Process q, Stream so, bool[] any, int my)
+    // Не пишем на диск из потока кодера. Измеряем границы чтения IVF,
+    // не включаем в ожидание заголовка обработку предыдущего кадра.
+    static void ReportIvfGap(int previous, int start, int header, int end, int fps, long ptsStep)
+    {
+        string detail = "видео AV1: интервал " + (end - previous) + " мс при " + fps +
+            " к/с, до чтения " + (start - previous) + " мс, заголовок " + (header - start) +
+            " мс, данные " + (end - header) + " мс, шаг PTS " + ptsStep;
+        ThreadPool.QueueUserWorkItem(delegate { Jr.Rare("video:ivf-gap", detail); });
+    }
+    static void ReadIvf(Process q, Stream so, bool[] any, int my, int fps)
     {
         byte[] h = new byte[32];
         if (!ReadAll(so, h, 32) || h[0] != 'D' || h[1] != 'K' || h[2] != 'I' || h[3] != 'F') return;
         int fc = 0, tsec = Tk.Now;
+        int previous = tsec, lastReport = unchecked(tsec - 60000);
+        int threshold = Math.Max(100, 2500 / Math.Max(1, fps));
+        long previousPts = 0;
+        bool haveFrame = false;
         while (Mine(my) && !q.HasExited)
         {
+            int start = Tk.Now;
             if (!ReadAll(so, h, 12)) break;
+            int header = Tk.Now;
+            long pts = BitConverter.ToInt64(h, 4);
             int n = h[0] | (h[1] << 8) | (h[2] << 16) | (h[3] << 24);
             if (n <= 0 || n > (64 << 20)) break;
             byte[] d = new byte[n];
             if (!ReadAll(so, d, n)) break;
+            int end = Tk.Now;
             Hold(0);
             Push(d, Av1Key(d), true, my);
+            if (haveFrame && unchecked(end - previous) >= threshold &&
+                unchecked((uint)(end - lastReport)) >= 60000 && Mine(my))
+            {
+                lastReport = end;
+                ReportIvfGap(previous, start, header, end, fps, unchecked(pts - previousPts));
+            }
+            previous = end;
+            previousPts = pts;
+            haveFrame = true;
             any[0] = true;
             fc++;
             if (Tk.Now - tsec >= 1000)
@@ -31552,7 +31578,7 @@ static class Upd
 
     // Номер этой версии. Поднимать при каждой выкладке: tools\podpisat.ps1 берёт
     // его отсюда и номер не больше прошлого подписанного не подписывает.
-    public const int Version = 57;
+    public const int Version = 58;
 
     static bool Verify(byte[] data, byte[] sg, string pub)
     {

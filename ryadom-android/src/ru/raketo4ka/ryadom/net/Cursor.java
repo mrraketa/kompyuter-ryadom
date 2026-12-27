@@ -19,6 +19,12 @@ public final class Cursor {
     private int scrW, scrH;
     private boolean tiles;
     private boolean known;
+    private boolean systemVisible = true;
+
+    /** Отрисовка независима от координат, жестов и подтверждения движений. */
+    public synchronized boolean shouldDraw(boolean videoOnly) {
+        return known && systemVisible && !videoOnly;
+    }
     /** Накопитель сдвигов, ещё не отправленных (дробные остатки тоже здесь). */
     private double dx, dy;
     private int mseq;
@@ -56,7 +62,12 @@ public final class Cursor {
     }
 
     /** Ответ компьютера: где курсор и какой наш сдвиг последним учтён (s < 0 — номера нет). */
-    public synchronized void onServer(double x, double y, int w, int h, int s) {
+    public void onServer(double x, double y, int w, int h, int s) {
+        onServer(x, y, w, h, s, true);
+    }
+
+    public synchronized void onServer(double x, double y, int w, int h, int s, boolean visible) {
+        systemVisible = visible;
         if (w > 0) {
             if (scrW == 0 || !tiles) {
                 scrW = w;

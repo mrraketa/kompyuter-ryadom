@@ -156,7 +156,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
     private View sndIcon, rightIcon, fabIcon, moreWin;
     private LinearLayout sndTile, escTile, winTile;
     // Выбор из двух значений в «Ещё» (segBlock): чем перерисовать, если поменялось.
-    private IntConsumer modeSeg, micPlaceSeg, micModeSeg;
+    private IntConsumer modeSeg, cursorSeg, micPlaceSeg, micModeSeg;
     private final List<TextView> tileLabels = new ArrayList<>();
     private boolean rightArmed;
     private KeyCatcher keys;
@@ -1288,6 +1288,13 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         modeSeg = segBlock(items, R.drawable.ic_pointer, "Управление пальцем", new String[] { "Трекпад", "Касание" },
                 new String[] { "Палец водит курсор, как по тачпаду ноутбука", "Курсор встаёт туда, куда ткнул" },
                 direct ? 1 : 0, k -> { if ((k == 1) != direct) toggleMode(); });
+        cursorSeg = segBlock(items, R.drawable.ic_cursor, "Курсор", new String[] { "Авто", "Только ПК" },
+                new String[] { "Если видишь две стрелки, выбери «Только ПК»",
+                        "Стрелка телефона скрыта до конца сеанса. Если курсор пропал, верни «Авто»" },
+                0, k -> {
+                    stage.setVideoCursorOnly(k == 1);
+                    cursorSeg.accept(k);
+                });
         row(items, R.drawable.ic_help, "Жесты", Ui.TEXT, () -> { closePanels(); showGestures(); });
         touchRow = row(items, R.drawable.ic_gamepad, "Сенсорный геймпад", Ui.TEXT, this::toggleTouch);
         drawToggle(touchRow, R.drawable.ic_gamepad, "Сенсорный геймпад", touchOn);
