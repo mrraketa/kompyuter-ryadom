@@ -102,10 +102,12 @@ public final class Cursor {
         if (idle && moveReady != null && (Math.round(dx) != 0 || Math.round(dy) != 0))
             moveReady.run();
         if (scrW <= 0) return;
+        // Палец сразу сдвигает обе точки на одинаковое расстояние.
+        // Поправку от ПК добавляет только step(), даже пока палец движется.
         tgtX = clamp(tgtX + mx, scrW);
         tgtY = clamp(tgtY + my, scrH);
-        curX = tgtX;
-        curY = tgtY;
+        curX = clamp(curX + mx, scrW);
+        curY = clamp(curY + my, scrH);
     }
 
     /** Режим «Касание»: курсор встал туда, куда ткнули. */
