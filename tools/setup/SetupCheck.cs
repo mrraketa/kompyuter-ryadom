@@ -137,8 +137,21 @@ class SetupCheck
         Check(Invoke(enc,"CleanGrab",0L,60,0,0,800,600,800,600)==null &&
             Invoke(enc,"CleanGrab",12L,60,10,0,800,600,800,600)==null,"invalid capture fallback");
         Check(((string)Invoke(enc,"DesktopGrab",60,"",2)).EndsWith("draw_mouse=1") &&
-              ((string)Invoke(enc,"DesktopGrab",60,"",0)).EndsWith("draw_mouse=0") &&
-              ((string)Invoke(enc,"DesktopGrab",60,"",1)).EndsWith("draw_mouse=0"),"native, legacy, fallback");
+              ((string)Invoke(enc,"DesktopGrab",60,"",0)).EndsWith("draw_mouse=0"),"native and legacy");
+        rejected=false;
+        try { Invoke(enc,"DesktopGrab",60,"",1); } catch(ArgumentException){rejected=true;}
+        Check(rejected,"never fall back to baked-in cursor");
+        foreach (string kind in new[]{"nvenc","qsv","amf","cpu"})
+        {
+            foreach(bool useAv1 in kind=="nvenc" ? new[]{true,false} : new[]{false})
+            {
+                string clean=(string)Invoke(enc,"Args",Array.IndexOf(names,kind),grab,4500,25,useAv1,30,"640:480");
+                Check(clean.Contains(" -draw_mouse 0 ") && clean.Contains("scale=640:480") &&
+                      clean.Contains(kind=="cpu"?"libx264":(useAv1?"av1_":"h264_")+kind) &&
+                      !clean.Contains("ddagrab") && !clean.Contains("hwdownload") &&
+                      !clean.Contains("d3d11"),"clean fallback on "+kind+(useAv1?" AV1":" H264"));
+            }
+        }
         object aCursor=new object(), bCursor=new object();
         var requested=enc.GetField("requestedCursor",flags);
         Invoke(enc,"Who",aCursor,"one",2);

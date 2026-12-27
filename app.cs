@@ -11587,11 +11587,11 @@ static class Enc
         // docs/zaderzhka). Кадр не больше доли потока — дальше кодер доводит
         // чёткость следующими кадрами, GOP бесконечный.
         int buf = Math.Max(16, mr / Math.Max(1, fr));
-        if (idx == GdiIndex)
+        bool memoryFrames = grab.StartsWith("-f gdigrab ", StringComparison.Ordinal);
+        if (idx == GdiIndex || (memoryFrames && encKind[idx] == "cpu"))
         {
-            // Только основной экран или выбранная область, без второго курсора.
-            // Не передаём «desktop» без размеров: иначе попадут и соседние мониторы.
-            if (av1 || !grab.StartsWith("-f gdigrab ", StringComparison.Ordinal)) throw new ArgumentException("gdigrab");
+            // GdiGrab всегда ограничивает область основным монитором.
+            if (av1 || !memoryFrames) throw new ArgumentException("gdigrab");
             return grab + " -vf \"" + (sc.Length > 0 ? "scale=" + sc + ":flags=bilinear," : "") +
                 "format=yuv420p\" -c:v libx264 -preset ultrafast -tune zerolatency -profile:v high -threads 2" +
                 " -crf " + cq + " -maxrate " + mr + "k -bufsize " + buf + "k -g 999999 -bf 0 -flush_packets 1 -f h264 -";
@@ -11603,8 +11603,22 @@ static class Enc
         // AV1 — в обёртке ivf: у каждого кадра впереди его длина, так что кадр
         // отдаётся, как только пришёл целиком, без угадывания по стартовым кодам.
         // Шкала cq у AV1 до 63, у H.264 до 51: та же бережность — примерно ×1,25.
+        // GDI даёт обычные кадры, им не нужен hwdownload. Оставляем выбранный
+        // аппаратный кодер. Нумеруем по порядку, иначе при рывке GDI повторяет PTS.
+        string input;
+        if (memoryFrames)
+        {
+            string resize = sc.Length == 0 ? "" : ",scale=" + sc + ":flags=bilinear";
+            string format = encKind[idx] == "nvenc" ? "" : ",format=nv12";
+            input = grab + " -vf \"setpts=N/(" + fr + "*TB)" + resize + format + "\" ";
+        }
+        else if (encKind[idx] == "qsv")
+            input = dev + "-init_hw_device qsv=qs@dx -filter_hw_device dx " +
+                "-filter_complex \"" + grab + ",hwmap=derive_device=qsv,format=qsv\" ";
+        else
+            input = dev + "-filter_hw_device dx -filter_complex \"" + grab + (encKind[idx] == "amf" ? "" : down) + "\" ";
         if (av1)
-            return dev + "-filter_hw_device dx -filter_complex \"" + grab + down + "\" " +
+            return input +
                 "-c:v av1_nvenc -preset p1 -tune ull" + zl + " " +
                 "-rc vbr -cq " + ((cq * 5 + 2) / 4) + " -b:v 0 -maxrate " + mr + "k -bufsize " + buf + "k -delay 0" +
                 " -g 999999 -bf 0 -flush_packets 1 -f ivf -";
@@ -11612,7 +11626,7 @@ static class Enc
         switch (encKind[idx])
         {
             case "nvenc":
-                return dev + "-filter_hw_device dx -filter_complex \"" + grab + down + "\" " +
+                return input +
                     "-c:v h264_nvenc -preset p1 -tune ull -profile:v high" + zl + " " +
                     "-rc vbr -cq " + cq + " -b:v 0 -maxrate " + mr + "k -bufsize " + buf + "k -delay 0" + tail;
             // Бережность сжатия (cq) раньше понимала только NVIDIA — у остальных
@@ -11620,13 +11634,12 @@ static class Enc
             // подпись обещала чёткость, которой не было. У каждого способа это
             // называется по-своему, смысл один: меньше число — чище картинка.
             case "qsv":
-                return dev + "-init_hw_device qsv=qs@dx -filter_hw_device dx " +
-                    "-filter_complex \"" + grab + ",hwmap=derive_device=qsv,format=qsv\" " +
+                return input +
                     "-c:v h264_qsv -preset veryfast -profile:v high -async_depth 1 " +
                     "-global_quality " + cq + " -look_ahead 0 " +
                     "-maxrate " + mr + "k -bufsize " + buf + "k" + tail;
             case "amf":
-                return dev + "-filter_hw_device dx -filter_complex \"" + grab + "\" " +
+                return input +
                     "-c:v h264_amf -usage ultralowlatency -quality speed -profile:v high " +
                     "-rc cqp -qp_i " + cq + " -qp_p " + cq + " -maxrate " + mr + "k" + tail;
             default:
@@ -12010,7 +12023,8 @@ static class Enc
                 // Старые Windows, сборки ffmpeg без gfxcapture и неподдерживаемый рабочий стол.
                 // Не помечаем сам кодек и видеокарту неисправными из-за отказа источника.
                 gfxFailedAt = Tk.Now;
-                Jr.Rare("кодер:gfx", 60000, "видео: захват без стрелки недоступен, возвращаю обычный захват");
+                Jr.Rare("кодер:gfx", 60000, "видео: WGC " + (got ? "прервался" : "не дал кадра: " + LastWhy) +
+                    " — переключаюсь на GDI без стрелки");
                 if (!got) { Av1Now = false; continue; }
             }
             if (got)
@@ -12095,6 +12109,7 @@ static class Enc
     }
     internal static string DesktopGrab(int fr, string area, int cursor)
     {
+        if (cursor == Clean) throw new ArgumentException("cursor");
         return "ddagrab=output_idx=0:framerate=" + fr + ":draw_mouse=" + (cursor == Native ? "1" : "0") + area;
     }
     internal static string CleanGrab(long monitor, int fr, int x, int y, int w, int h, int sw, int sh)
@@ -12121,7 +12136,7 @@ static class Enc
         // Для быстрой стрелки телефона исключаем курсор в Windows Graphics Capture.
         // На мониторе, экране входа и в настройках мыши ничего не меняем.
         int cursor = currentCursor;
-        string grab = DesktopGrab(fr, area, cursor);
+        string grab = null;
         int idx = EncIdx;
         if (idx == GdiIndex) fr = Math.Min(30, fr);
         bool av1 = WantAv1() && Av1Can(idx);
@@ -12130,22 +12145,25 @@ static class Enc
         // 1 Мбит/с картинка рассыпается на квадраты, а 1280×720 при нём чистая.
         // Уменьшать умеем только для NVIDIA и процессора; у Intel и AMD — родное.
         int sw0 = CropW > 0 ? CropW : Inp.ScreenW, sh0 = CropH > 0 ? CropH : Inp.ScreenH;
-        if (idx == GdiIndex)
+        bool cropped = CropW > 0 && CropH > 0;
+        int left = cropped ? CropX : 0, top = cropped ? CropY : 0;
+        if (idx != GdiIndex && cursor == Clean && Svc.DeskName == "Default" &&
+            unchecked((uint)(Tk.Now - gfxFailedAt)) >= 60000)
         {
-            int w = Inp.ScreenW, h = Inp.ScreenH;
-            bool cropped = CropW > 0 && CropH > 0;
-            grab = GdiGrab(fr, cropped ? CropX : 0, cropped ? CropY : 0, sw0, sh0, w, h);
+            long monitor = MonitorFromPoint(new System.Drawing.Point(0, 0), 1).ToInt64();
+            grab = CleanGrab(monitor, fr, left, top, sw0, sh0, Inp.ScreenW, Inp.ScreenH);
+            gfx = grab != null;
+        }
+        // При отказе WGC не возвращаемся к Desktop Duplication в режиме «Телефон».
+        // GDI копирует рабочий стол без указателя, а сжатие остаётся аппаратным.
+        if (idx == GdiIndex || (cursor == Clean && !gfx))
+        {
+            fr = Math.Min(fr, 60);
+            grab = GdiGrab(fr, left, top, sw0, sh0, Inp.ScreenW, Inp.ScreenH);
             if (cursor == Native) grab = grab.Replace("-draw_mouse 0", "-draw_mouse 1");
             sw0 &= ~1; sh0 &= ~1;
         }
-        else if (cursor == Clean && Svc.DeskName == "Default" && unchecked((uint)(Tk.Now - gfxFailedAt)) >= 60000)
-        {
-            bool cropped = CropW > 0 && CropH > 0;
-            long monitor = MonitorFromPoint(new System.Drawing.Point(0, 0), 1).ToInt64();
-            string clean = CleanGrab(monitor, fr, cropped ? CropX : 0, cropped ? CropY : 0,
-                sw0, sh0, Inp.ScreenW, Inp.ScreenH);
-            if (clean != null) { grab = clean; gfx = true; }
-        }
+        else if (!gfx) grab = DesktopGrab(fr, area, cursor);
         if (Mine(my)) gfxActive = gfx;
         int th = Res == 1 ? 0 : Res == 0 ? (mr < 1500 ? 720 : mr < 4000 ? 1080 : 0) : Res;
         string dn = "";
@@ -12200,13 +12218,17 @@ static class Enc
         // Оставляем время на H.264, даже когда AV1 завис без ошибки.
         // Поиск H.264 на неизвестном железе сохраняет прежний срок.
         bool[] any = new bool[1], wdKill = new bool[1];
-        if (!EncLocked || av1 || gfx)
+        if (!EncLocked || av1 || cursor == Clean)
         {
-            int ticks = gfx ? 30 : av1 ? 20 : 50;
+            int ticks = gfx ? 24 : av1 ? 20 : 50;
+            string cleanSource = gfx ? "WGC" : "GDI";
             Thread wd = new Thread(delegate()
             {
                 for (int i = 0; i < ticks && !any[0] && Mine(my); i++) Thread.Sleep(100);
                 if (!any[0] && Mine(my)) { try { if (!q.HasExited) { wdKill[0] = true; q.Kill(); } } catch { } }
+                else if (any[0] && cursor == Clean && Mine(my))
+                    Jr.Rare("видео:без-стрелки:" + cleanSource, 30000,
+                        "видео: первый кадр без стрелки Windows, " + cleanSource + ", " + (av1 ? "AV1" : "H.264"));
             });
             wd.IsBackground = true;
             wd.Start();
@@ -31647,7 +31669,7 @@ static class Upd
 
     // Номер этой версии. Поднимать при каждой выкладке: tools\podpisat.ps1 берёт
     // его отсюда и номер не больше прошлого подписанного не подписывает.
-    public const int Version = 60;
+    public const int Version = 61;
 
     static bool Verify(byte[] data, byte[] sg, string pub)
     {
