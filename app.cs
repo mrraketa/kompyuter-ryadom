@@ -12214,7 +12214,8 @@ static class Enc
         Stream so;
         // Под службой — на том рабочем столе, что сейчас перед глазами: иначе
         // экран входа и блокировки не снять.
-        if (Svc.Agent) q = Svc.StartOnDesk(exe, args, Core.ProgDir, out so);
+        if (Svc.Agent && gfx) q = Svc.StartUserCapture(args, out so, err);
+        else if (Svc.Agent) q = Svc.StartOnDesk(exe, args, Core.ProgDir, out so);
         else
         {
             ProcessStartInfo psi = new ProcessStartInfo(exe, args);
@@ -12249,7 +12250,7 @@ static class Enc
         if (!EncLocked || av1 || cursor == Clean)
         {
             int ticks = gfx ? 24 : av1 ? 20 : 50;
-            string cleanSource = gfx ? "WGC" : "GDI";
+            string cleanSource = gfx ? (Svc.Agent ? "WGC пользователя" : "WGC") : "GDI";
             Thread wd = new Thread(delegate()
             {
                 for (int i = 0; i < ticks && !any[0] && Mine(my); i++) Thread.Sleep(100);
@@ -12437,9 +12438,9 @@ static class Enc
         }
         else why = "поток кадров оборвался";
         // Хвост stderr доходит чуть позже выхода процесса — подождём его немного.
-        for (int i = 0; i < 10 && ErrTail(err).Length == 0 && !Svc.Agent; i++) Thread.Sleep(30);
+        for (int i = 0; i < 10 && ErrTail(err).Length == 0 && (!Svc.Agent || gfxActive); i++) Thread.Sleep(30);
         string tail = ErrTail(err);
-        LastWhy = why + (tail.Length > 0 ? ": " + tail : Svc.Agent ? " (вывод ffmpeg в полном режиме недоступен)" : ", ffmpeg ничего не сказал");
+        LastWhy = why + (tail.Length > 0 ? ": " + tail : Svc.Agent && !gfxActive ? " (вывод ffmpeg в полном режиме недоступен)" : ", ffmpeg ничего не сказал");
     }
 
     static volatile bool triedAv1, av1TimedOut;
@@ -30723,6 +30724,167 @@ static class Svc
                                      uint flags, IntPtr env, string dir, ref SI si, out PI pi);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
 
+    // WGC на обычном рабочем столе принадлежит вошедшему пользователю.
+    // До входа и на защищённом столе сохраняем прежний путь StartOnDesk.
+    internal static bool UserCaptureAllowed(bool agent, bool gfx, int session, string desktop)
+    {
+        return agent && gfx && session > 0 && desktop == "Default";
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct CaptureSI { public SI start; public IntPtr attributes; }
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool InitializeProcThreadAttributeList(IntPtr list, int count, int flags, ref IntPtr size);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool UpdateProcThreadAttribute(IntPtr list, int flags, IntPtr key, IntPtr value,
+                                                IntPtr size, IntPtr previous, IntPtr returned);
+    [DllImport("kernel32.dll")]
+    static extern void DeleteProcThreadAttributeList(IntPtr list);
+    [DllImport("advapi32.dll", EntryPoint = "CreateProcessAsUserW", ExactSpelling = true,
+        CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CreateUserCapture(IntPtr user, string app, StringBuilder cmd, IntPtr pa, IntPtr ta,
+        bool inherit, uint flags, IntPtr env, string dir, ref CaptureSI start, out PI pi);
+
+    public static Process StartUserCapture(string args, out Stream stdout, List<string> err)
+    {
+        int session;
+        using (Process current = Process.GetCurrentProcess()) session = current.SessionId;
+        if (!UserCaptureAllowed(Agent, args.Contains("gfxcapture=hmonitor="), session, DeskName) ||
+            InputDesk() != "Default" || !args.Contains(":capture_cursor=0:"))
+            throw new InvalidOperationException("WGC: рабочий стол сменился");
+        IntPtr user;
+        if (!WTSQueryUserToken((uint)session, out user)) throw new System.ComponentModel.Win32Exception();
+        try { return StartGraphicsPipe(user, Core.ProgDir, args, out stdout, err); }
+        finally { CloseHandle(user); }
+    }
+
+    // Не даём процессу пользователя унаследовать другие дескрипторы агента.
+    // Единственные каналы — пустой stdin, видео и ограниченная диагностика.
+    static Process StartGraphicsPipe(IntPtr user, string dir, string args, out Stream stdout, List<string> err)
+    {
+        string exe = Path.Combine(dir, "ffmpeg.exe");
+        IntPtr env;
+        if (!CreateEnvironmentBlock(out env, user, false)) throw new System.ComponentModel.Win32Exception();
+        try
+        {
+            lock (Kids.Lk)
+            {
+                SA sa = new SA { nLength = Marshal.SizeOf(typeof(SA)), bInheritHandle = true };
+                IntPtr rd = IntPtr.Zero, wr = IntPtr.Zero, ed = IntPtr.Zero, ew = IntPtr.Zero;
+                IntPtr nul = new IntPtr(-1), list = IntPtr.Zero, handles = IntPtr.Zero;
+                bool initialized = false;
+                PI pi = new PI();
+                FileStream video = null, errors = null;
+                Process child = null;
+                try
+                {
+                    if (!CreatePipe(out rd, out wr, ref sa, 1 << 20) || !SetHandleInformation(rd, 1, 0) ||
+                        !CreatePipe(out ed, out ew, ref sa, 4096) || !SetHandleInformation(ed, 1, 0))
+                        throw new System.ComponentModel.Win32Exception();
+                    nul = CreateFile("NUL", 0x80000000, 3, ref sa, 3, 0, IntPtr.Zero);
+                    if (nul == new IntPtr(-1)) throw new System.ComponentModel.Win32Exception();
+                    IntPtr size = IntPtr.Zero;
+                    InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref size);
+                    if (size == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+                    list = Marshal.AllocHGlobal(size);
+                    if (!InitializeProcThreadAttributeList(list, 1, 0, ref size)) throw new System.ComponentModel.Win32Exception();
+                    initialized = true;
+                    handles = Marshal.AllocHGlobal(3 * IntPtr.Size);
+                    Marshal.Copy(new IntPtr[] { nul, wr, ew }, 0, handles, 3);
+                    if (!UpdateProcThreadAttribute(list, 0, new IntPtr(0x20002), handles,
+                        new IntPtr(3 * IntPtr.Size), IntPtr.Zero, IntPtr.Zero)) // PROC_THREAD_ATTRIBUTE_HANDLE_LIST
+                        throw new System.ComponentModel.Win32Exception();
+                    CaptureSI si = new CaptureSI();
+                    si.attributes = list;
+                    si.start.cb = Marshal.SizeOf(typeof(CaptureSI));
+                    si.start.lpDesktop = @"winsta0\Default";
+                    si.start.dwFlags = 0x100;
+                    si.start.hStdInput = nul; si.start.hStdOutput = wr; si.start.hStdError = ew;
+                    string cmd = "\"" + exe + "\" " + args;
+                    const uint flags = 0x08000000 | 0x00080000 | 0x00000400; // без окна, STARTUPINFOEX, Unicode
+                    if (!CreateUserCapture(user, exe, new StringBuilder(cmd, cmd.Length + 1),
+                        IntPtr.Zero, IntPtr.Zero, true, flags, env, dir, ref si, out pi))
+                        throw new System.ComponentModel.Win32Exception();
+                    child = Process.GetProcessById(pi.dwProcessId);
+                    IntPtr hold = child.Handle; // сохранить настоящий код даже при быстром выходе
+                    video = TakeCapturePipe(ref rd);
+                    errors = TakeCapturePipe(ref ed);
+                    FileStream reader = errors;
+                    Thread thread = new Thread(delegate() { ReadCaptureError(reader, err); });
+                    thread.IsBackground = true;
+                    thread.Start();
+                    errors = null;
+                    stdout = video;
+                    return child;
+                }
+                catch
+                {
+                    if (video != null) video.Dispose();
+                    if (errors != null) errors.Dispose();
+                    if (child != null)
+                    {
+                        try { if (!child.HasExited) child.Kill(); } catch { }
+                        child.Dispose();
+                    }
+                    throw;
+                }
+                finally
+                {
+                    if (initialized) DeleteProcThreadAttributeList(list);
+                    if (list != IntPtr.Zero) Marshal.FreeHGlobal(list);
+                    if (handles != IntPtr.Zero) Marshal.FreeHGlobal(handles);
+                    if (nul != new IntPtr(-1)) CloseHandle(nul);
+                    if (wr != IntPtr.Zero) CloseHandle(wr);
+                    if (ew != IntPtr.Zero) CloseHandle(ew);
+                    if (rd != IntPtr.Zero) CloseHandle(rd);
+                    if (ed != IntPtr.Zero) CloseHandle(ed);
+                    if (pi.hThread != IntPtr.Zero) CloseHandle(pi.hThread);
+                    if (pi.hProcess != IntPtr.Zero) CloseHandle(pi.hProcess);
+                }
+            }
+        }
+        finally { DestroyEnvironmentBlock(env); }
+    }
+
+    static FileStream TakeCapturePipe(ref IntPtr source)
+    {
+        var handle = new Microsoft.Win32.SafeHandles.SafeFileHandle(source, true);
+        source = IntPtr.Zero;
+        try { return new FileStream(handle, FileAccess.Read, 4096, false); }
+        catch { handle.Dispose(); throw; }
+    }
+
+    // Только категория ошибки и код Windows. Внешний текст в журнал не попадает.
+    internal static string CaptureReason(string line)
+    {
+        string part = line.IndexOf("gfxcapture", StringComparison.OrdinalIgnoreCase) >= 0 ? "WGC" :
+            line.IndexOf("nvenc", StringComparison.OrdinalIgnoreCase) >= 0 ? "NVENC" :
+            line.IndexOf("d3d11", StringComparison.OrdinalIgnoreCase) >= 0 ? "D3D11" : "ffmpeg";
+        var code = System.Text.RegularExpressions.Regex.Match(line, @"\b0x[89A-Fa-f][0-9a-fA-F]{7}\b");
+        return code.Success ? part + " " + code.Value : part;
+    }
+
+    static void ReadCaptureError(FileStream stream, List<string> err)
+    {
+        try
+        {
+            using (stream)
+            {
+                byte[] buffer = new byte[1024];
+                int n;
+                while ((n = stream.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    string reason = CaptureReason(Encoding.ASCII.GetString(buffer, 0, n));
+                    lock (err) if (err.Count == 0 || reason.Length > err[0].Length) {
+                        err.Clear(); err.Add(reason);
+                    }
+                }
+            }
+        }
+        catch (IOException) { }
+        catch (ObjectDisposedException) { }
+    }
+
     public static Process StartOnDesk(string exe, string args, string dir, out Stream stdout)
     {
         lock (Kids.Lk)
@@ -31697,7 +31859,7 @@ static class Upd
 
     // Номер этой версии. Поднимать при каждой выкладке: tools\podpisat.ps1 берёт
     // его отсюда и номер не больше прошлого подписанного не подписывает.
-    public const int Version = 62;
+    public const int Version = 63;
 
     static bool Verify(byte[] data, byte[] sg, string pub)
     {

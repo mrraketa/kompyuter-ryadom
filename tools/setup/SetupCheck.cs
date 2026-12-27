@@ -25,6 +25,17 @@ class SetupCheck
     {
         var lan=a.GetType("PhoneCast.PrivateLan",true);
         var enc=a.GetType("PhoneCast.Enc",true);
+        Check((bool)Invoke(svc,"UserCaptureAllowed",true,true,1,"Default") &&
+              !(bool)Invoke(svc,"UserCaptureAllowed",true,true,1,"Winlogon") &&
+              !(bool)Invoke(svc,"UserCaptureAllowed",true,true,1,"") &&
+              !(bool)Invoke(svc,"UserCaptureAllowed",true,true,0,"Default") &&
+              !(bool)Invoke(svc,"UserCaptureAllowed",false,true,1,"Default") &&
+              !(bool)Invoke(svc,"UserCaptureAllowed",true,false,1,"Default"),
+              "only WGC on the signed-in desktop uses the user session");
+        Check((string)Invoke(svc,"CaptureReason","[gfxcapture] mock path 0x80070005 extra")=="WGC 0x80070005" &&
+              (string)Invoke(svc,"CaptureReason","[av1_nvenc] mock username")=="NVENC" &&
+              (string)Invoke(svc,"CaptureReason","mock private data 0x12345678")=="ffmpeg",
+              "capture diagnostics discard raw output");
         var inp=a.GetType("PhoneCast.Inp",true);
         var beam=(IntPtr)inp.GetField("iBeam",flags).GetValue(null);
         Check(beam!=IntPtr.Zero && (int)Invoke(inp,"CursorKind",1,beam)==2 &&
