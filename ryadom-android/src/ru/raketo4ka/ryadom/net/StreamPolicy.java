@@ -30,13 +30,13 @@ public final class StreamPolicy {
         private volatile long sentNs, fastUntil;
         private volatile int seq;
         private int last, good;
-        void reset() { seq = last = good = 0; sentNs = fastUntil = 0; }
-        void sent(int id, long now) {
-            if (now - sentNs > 100_000_000L) fastUntil = 0;
+        synchronized void reset() { seq = last = good = 0; sentNs = fastUntil = 0; }
+        synchronized void sent(int id, long now) {
+            if (now - sentNs > 100_000_000L) { fastUntil = 0; good = 0; }
             sentNs = now;
             seq = id;
         }
-        void ack(int id, long now) {
+        synchronized void ack(int id, long now) {
             if (id <= 0 || id == last) return;
             last = id;
             long elapsed = now - sentNs;

@@ -72,8 +72,36 @@ public final class VideoLink extends Link {
     private final Sink sink;
     public volatile long frames, keys, acks, bytes;
     /** Самая долгая пауза между кадрами (мс) — для записи проверки, сбрасывает она же. */
-    public volatile int gapMax;
-    private long lastAt;
+    // Сравниваем одну и ту же пару кадров по часам ПК и телефона. Абсолютное
+    // время двух устройств не сравниваем. Отдельно видна занятость приёмника.
+    static final class FrameGaps {
+        private long last = -1, source = -1, gap, pc = -1, busy;
+        synchronized void reset() {
+            last = source = pc = -1;
+            gap = busy = 0;
+        }
+        synchronized void frame(long now, long stamp, long done) {
+            if (last >= 0 && now - last > gap) {
+                gap = now - last;
+                int delta = (int)(stamp - source);
+                pc = stamp >= 0 && source >= 0 && delta >= 0 ? delta : -1;
+                busy = Math.max(0, Math.min(now, done) - last);
+            }
+            last = now;
+            source = stamp;
+        }
+        synchronized String take() {
+            String s = " пауза≤" + gap;
+            if (gap >= 80) s += (pc >= 0 ? " между кадрами ПК " + pc + "мс" : "")
+                    + " обработка на телефоне " + busy + "мс";
+            gap = busy = 0;
+            pc = -1;
+            return s;
+        }
+    }
+    private final FrameGaps gaps = new FrameGaps();
+    private long handledAt;
+    public String takeGaps() { return gaps.take(); }
     public volatile long firstKeyAt, openAt;
     public volatile boolean firstWasKey;
     /** С каким адресом открыт текущий канал: просили ли AV1. */
@@ -111,6 +139,7 @@ public final class VideoLink extends Link {
     public void hold(boolean on) {
         if (!on) frameAt = Net.now();
         hold = on;
+        gaps.reset();
     }
 
     @Override protected String starved(long now) {
@@ -199,6 +228,7 @@ public final class VideoLink extends Link {
     @Override protected void onOpen(Ws w) {
         if (sink.borrowFrames()) w.borrowVideoFrames();
         timing.reset();
+        gaps.reset();
         openAt = Net.now();
         openFrames = 0;
         gotFirst = false;
@@ -232,15 +262,14 @@ public final class VideoLink extends Link {
                 }
                 frames++;
                 // Монотонные часы без android.*: пакет net проверяется и на настольной Java (NetCheck).
-                long now = System.nanoTime() / 1_000_000L;
-                if (lastAt > 0 && now - lastAt > gapMax) gapMax = (int) (now - lastAt);
-                lastAt = now;
+                if (!hold) gaps.frame(received, f.ts, handledAt);
                 sink.onFrame(f);
             }
         } else if (type == 0xA1) {
             Frame.Tiles t = Frame.Tiles.parse(b);
             if (t != null && m.length > 8) {
                 frameAt = received;
+                if (!tileMode) gaps.reset();
                 tileMode = true;
                 openFrames = 0;
                 frames++;
@@ -250,6 +279,7 @@ public final class VideoLink extends Link {
         // Подтверждаем КАЖДОЕ сообщение, даже пропущенное: без «a» сервер
         // считает кадр в полёте и после окна перестаёт слать совсем.
         w.sendText(timing.ack(mark, received, Net.now()));
+        handledAt = Net.now();
         acks++;
     }
 }

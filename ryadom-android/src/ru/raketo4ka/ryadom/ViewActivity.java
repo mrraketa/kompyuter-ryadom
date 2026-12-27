@@ -349,6 +349,8 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         super.onStart();
         started = true;
         network = new Handoff();
+        screens = getSystemService(android.hardware.display.DisplayManager.class);
+        if (screens != null) screens.registerDisplayListener(screenRates, ui);
         connect();
         ui.post(statTick);
         ui.removeCallbacks(lanProbe);
@@ -378,6 +380,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
     @Override protected void onResume() {
         super.onResume();
         resumed = true;
+        refreshInputRate();
         wifiLow(true);
         VideoLink vl = video;
         if (vl != null) vl.hold(false);
@@ -410,6 +413,8 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
     @Override protected void onStop() {
         super.onStop();
         started = false;
+        if (screens != null) screens.unregisterDisplayListener(screenRates);
+        screens = null;
         ui.removeCallbacks(statTick);
         ui.removeCallbacks(lanProbe);
         listenPads(false);
@@ -461,6 +466,23 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
 
     // ---------- связь ----------
 
+    private android.hardware.display.DisplayManager screens;
+    private final android.hardware.display.DisplayManager.DisplayListener screenRates =
+            new android.hardware.display.DisplayManager.DisplayListener() {
+        @Override public void onDisplayChanged(int id) { refreshInputRate(); }
+        @Override public void onDisplayAdded(int id) { refreshInputRate(); }
+        @Override public void onDisplayRemoved(int id) { refreshInputRate(); }
+    };
+
+    private void refreshInputRate() {
+        InputLink in = input;
+        if (in == null || stage == null) return;
+        // В первом onStart окно ещё может быть не прикреплено. До прикрепления
+        // оставляем обычный интервал, затем берём экран именно этого окна.
+        android.view.Display display = stage.getDisplay();
+        in.setDisplayRate(display != null && display.isValid() ? display.getRefreshRate() : 0);
+    }
+
     private void connect() {
         if (session != null) return;
         resetProfile();
@@ -471,8 +493,6 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         });
         InputLink in = new InputLink(s);
         in.diagnostics = diagOn;
-        android.view.Display display = stage.getDisplay();
-        in.fastDisplay = display != null && display.getRefreshRate() >= 90f;
         in.setListener(() -> stage.cursorLayer.postInvalidateOnAnimation());
         in.setPadListener(new InputLink.PadListener() {
             @Override public void onRumble(int large, int small) {
@@ -487,6 +507,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         s.add(in);
         session = s;
         input = in;
+        refreshInputRate();
         // Что прежний канал ввода не успел отпустить (связи не было) — отпустит этот (П-2).
         synchronized (owedInput) {
             in.owe(owedInput);
@@ -814,6 +835,12 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         root = new FrameLayout(this);
         root.setBackgroundColor(0xFF000000);
         stage = new Stage(this, this);
+        stage.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override public void onViewAttachedToWindow(View v) { refreshInputRate(); }
+            @Override public void onViewDetachedFromWindow(View v) {
+                if (input != null) input.setDisplayRate(0);
+            }
+        });
         root.addView(stage, new FrameLayout.LayoutParams(-1, -1));
         root.addView(stage.cursorLayer, new FrameLayout.LayoutParams(-1, -1));
         buildTouch();
@@ -3222,8 +3249,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
             b.append("видео ").append(Math.round(Math.max(0, fr - dFrames) / sec)).append("/").append(Math.round(Math.max(0, decd - dDec) / sec))
                     .append("к/с ").append(Math.round(Math.max(0, by - dBytes) * 8 / sec / 1000)).append("кбит/с");
             if (v != null) {
-                b.append(" пауза≤").append(v.gapMax);
-                v.gapMax = 0;
+                b.append(v.takeGaps());
                 // Сторож картинки (П-9) переоткрыл канал: 20 с без кадров при живом канале.
                 if (v != dVideo) { dVideo = v; dStarve = 0; }
                 if (v.starves > dStarve) b.append(" СТОРОЖ: видеоканал переоткрыт, кадров не было");

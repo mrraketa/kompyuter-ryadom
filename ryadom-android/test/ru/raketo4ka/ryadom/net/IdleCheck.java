@@ -43,6 +43,15 @@ public final class IdleCheck {
         set(Link.class,link,"ws",w);
         check(!link.send("wrong-socket",old),"old socket");
         link.diagnostics=true;
+        Method eligible=InputLink.class.getDeclaredMethod("fastRoute");
+        eligible.setAccessible(true);
+        link.setDisplayRate(120);
+        check(!(Boolean)eligible.invoke(link),"external route");
+        set(InputLink.class,link,"localMoves",true);
+        for (float hz:new float[]{0,60,89.98f,120,60,0,Float.NaN,120}) {
+            link.setDisplayRate(hz);
+            check((Boolean)eligible.invoke(link)==(Math.round(hz)>=90),"screen "+hz);
+        }
         Thread t=startWriter(link),m=startWriter(mic);
         Thread.sleep(150);
         var mx=ManagementFactory.getThreadMXBean();
@@ -64,6 +73,7 @@ public final class IdleCheck {
         link.cmd("end");
         Thread.sleep(100);
         String stats=link.takeTiming();
+        check(stats.contains("экран 120Гц движений ") && stats.contains("при 8мс "), "motion telemetry");
         check(!stats.isEmpty() && !stats.contains("test-queue") && link.takeTiming().isEmpty(),"diagnostics");
         link.stop();mic.stop();
         t.join(500);m.join(500);

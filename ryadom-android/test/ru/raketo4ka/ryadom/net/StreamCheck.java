@@ -28,9 +28,29 @@ public final class StreamCheck {
         eq(m.interval(41*ms,true),8*ms);
         eq(m.interval(41*ms,false),12*ms);
         eq(m.interval(66*ms,true),12*ms);
-        m.sent(4,68*ms);m.ack(4,82*ms);
-        eq(m.interval(83*ms,true),12*ms);
+        // После паузы нельзя переиспользовать предыдущую серию подтверждений.
+        m.sent(4,200*ms);m.ack(4,204*ms);
+        eq(m.interval(205*ms,true),12*ms);
+        m.sent(5,212*ms);m.ack(5,216*ms);
+        eq(m.interval(217*ms,true),12*ms);
+        m.sent(6,224*ms);m.ack(6,228*ms);
+        eq(m.interval(229*ms,true),8*ms);
+        m.sent(7,232*ms);m.ack(7,246*ms);
+        eq(m.interval(247*ms,true),12*ms);
         m.reset();eq(m.interval(90*ms,true),12*ms);
-        System.out.println("audio route, TTL, motion cadence and backoff OK");
+        var g = new VideoLink.FrameGaps();
+        g.frame(100,0xfffffff0L,0);
+        g.frame(240,17,138); // счётчик ПК перешёл через ноль
+        g.frame(270,47,245);
+        if (!g.take().equals(" пауза≤140 между кадрами ПК 33мс обработка на телефоне 38мс"))
+            throw new AssertionError("comparison for the same gap");
+        g.frame(300,77,275);
+        if (!g.take().equals(" пауза≤30")) throw new AssertionError("second boundary");
+        g.reset();
+        g.frame(9000,-1,302);
+        if (!g.take().equals(" пауза≤0")) throw new AssertionError("reconnect");
+        g.frame(9100,-1,9002);
+        if (g.take().contains("кадрами ПК")) throw new AssertionError("missing PC stamp");
+        System.out.println("audio route, TTL, motion cadence, backoff and frame gaps OK");
     }
 }
