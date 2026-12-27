@@ -94,8 +94,25 @@ public final class CursorCheck {
         check(c.shouldDraw(false), "reconnect");
     }
 
+    private static void savedMode() {
+        java.util.List<Pc> list = Pc.listFromJson("[{\"name\":\"A\"},{\"name\":\"B\"}]");
+        check(list.size() == 2 && !list.get(0).videoCursorOnly, "legacy cursor default");
+        list.get(0).videoCursorOnly = true;
+        list.get(0).lastConnection = 12345;
+        java.util.List<Pc> loaded = Pc.listFromJson(Pc.listToJson(list));
+        check(loaded.get(0).videoCursorOnly && !loaded.get(1).videoCursorOnly, "separate displays");
+        check(loaded.get(0).lastConnection == 12345, "metadata");
+        Cursor c = new Cursor();
+        c.onServer(12, 24, 1280, 720, 0);
+        check(!c.shouldDraw(loaded.get(0).videoCursorOnly) && c.shouldDraw(loaded.get(1).videoCursorOnly),
+                "one pointer after reopening");
+        loaded.get(0).videoCursorOnly = false;
+        check(!Pc.listFromJson(Pc.listToJson(loaded)).get(0).videoCursorOnly, "back to auto");
+    }
+
     public static void main(String[] args) throws java.io.IOException {
         visibility();
+        savedMode();
         int bad = 0;
         for (int hz : new int[]{60, 120}) {
             bad += drag(hz, 4, 2, 2, 1);

@@ -352,7 +352,7 @@ final class Stage extends FrameLayout {
         }
     }
 
-    // Только для текущего просмотра, включая повторное подключение.
+    // Только внешний вид: координаты и передача движений работают в обоих режимах.
     private boolean videoCursorOnly;
     void setVideoCursorOnly(boolean only) {
         videoCursorOnly = only;

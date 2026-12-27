@@ -1288,11 +1288,15 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         modeSeg = segBlock(items, R.drawable.ic_pointer, "Управление пальцем", new String[] { "Трекпад", "Касание" },
                 new String[] { "Палец водит курсор, как по тачпаду ноутбука", "Курсор встаёт туда, куда ткнул" },
                 direct ? 1 : 0, k -> { if ((k == 1) != direct) toggleMode(); });
+        Pc savedPc = store.savedWithToken(token);
+        boolean videoOnly = savedPc != null && savedPc.videoCursorOnly;
+        stage.setVideoCursorOnly(videoOnly);
         cursorSeg = segBlock(items, R.drawable.ic_cursor, "Курсор", new String[] { "Авто", "Только ПК" },
                 new String[] { "Если видишь две стрелки, выбери «Только ПК»",
-                        "Стрелка телефона скрыта до конца сеанса. Если курсор пропал, верни «Авто»" },
-                0, k -> {
+                        "Для этого компьютера стрелка телефона скрыта. Если курсор пропал, верни «Авто»" },
+                videoOnly ? 1 : 0, k -> {
                     stage.setVideoCursorOnly(k == 1);
+                    store.setVideoCursorOnly(token, k == 1);
                     cursorSeg.accept(k);
                 });
         row(items, R.drawable.ic_help, "Жесты", Ui.TEXT, () -> { closePanels(); showGestures(); });
