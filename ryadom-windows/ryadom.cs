@@ -10089,11 +10089,10 @@ sealed class ViewUi : Grid, IFrameTarget
     readonly StackPanel row = new StackPanel();
     readonly List<Border> seps = new List<Border>(), pills = new List<Border>();
     readonly List<DBtn> barBtns = new List<DBtn>();
-    Border nameSep;
     string side = "top";
     // Ряд «кольцо + надпись» на плашке: с кольцом он прижат влево, как строки под ним.
     readonly StackPanel plaqueRow;
-    readonly TextBlock plaqueTx, plaqueSub, plaqueWhy, hintTx, statsTx, nameTx;
+    readonly TextBlock plaqueTx, plaqueSub, plaqueWhy, hintTx, statsTx;
     readonly Viewbox plaqueSpin;
     readonly TranslateTransform barT = new TranslateTransform();
     public readonly DBtn BSound, BMic, BCapture, BKeys, BPad, BCad, BClip, BStats, BFull, BOff, BUpd, BRestart, BQuality;
@@ -10258,12 +10257,6 @@ sealed class ViewUi : Grid, IFrameTarget
         // включаются и выключаются | разовая команда | выход. Ширина панели от
         // подписей не зависит, и «Отключиться» не уезжает из-под руки.
         row.Orientation = Orientation.Horizontal;
-        nameTx = UI.Tx("", T.Body, D.Text, true);
-        nameTx.MaxWidth = 220;
-        nameTx.VerticalAlignment = VerticalAlignment.Center;
-        nameTx.Margin = new Thickness(6, 0, 10, 0);
-        row.Children.Add(nameTx);
-        nameSep = Sep(row, new Thickness(2, 0, 6, 0));
         BQuality = Add(row, new DBtn("Качество: Обычно", false), "Качество видео, частота кадров и битрейт", Tabler.Adjustments, null);
         BQuality.SetDrop();
         string[] ql = new string[Q.Names.Length + 1];
@@ -10627,12 +10620,7 @@ sealed class ViewUi : Grid, IFrameTarget
         BUpd.Tip = shortUpd ? "Обновление готово" : null;
         BUpd.Compact = lvl >= 3;
         BMic.Compact = lvl >= 2;
-        nameTx.MaxWidth = lvl >= 1 ? 140 : 220;
-        nameTx.Visibility = lvl >= 3 ? Visibility.Collapsed : Visibility.Visible;
-        nameSep.Visibility = nameTx.Visibility;
     }
-
-    public void SetName(string s) { nameTx.Text = s; }
 
     /// Кнопка геймпада: есть, пока он подключён. Ширина панели от неё меняется —
     /// пересчитываем, помещаются ли подписи.
@@ -10717,14 +10705,12 @@ sealed class ViewUi : Grid, IFrameTarget
     /// Край окна, у которого живёт панель: top (как у «Подключения к удалённому
     /// рабочему столу»), bottom, left, right. Сверху она закрывала вкладки браузера
     /// на компьютере — выбор в настройках. Слева и справа панель стоит столбиком
-    /// значков, имя компьютера в столбике не показывается.
+    /// значков.
     public void SetSide(string s)
     {
         side = Store.SideOk(s);
         bool vert = Vertical, top = side == "top", left = side == "left";
         row.Orientation = vert ? Orientation.Vertical : Orientation.Horizontal;
-        nameTx.Visibility = vert ? Visibility.Collapsed : Visibility.Visible;
-        nameSep.Visibility = nameTx.Visibility;
         foreach (Border sp in seps)
         {
             Thickness m = (Thickness)sp.Tag;
@@ -11229,7 +11215,6 @@ sealed class ViewWin : Window, ISessionListener
             if (pipe == null) layerFree = true;
             DropLayer();
         };
-        ui.SetName(name);
         ui.SetSide(store.BarSide);
         InputMethod.SetIsInputMethodEnabled(this, false);
 
@@ -12784,7 +12769,7 @@ static class Program
 {
     // Номер версии живёт только здесь: СОБРАТЬ.bat берёт его отсюда для
     // ryadom-pc.json, а по json программа на ноутбуке узнаёт, что пора обновиться.
-    public const int Version = 37;
+    public const int Version = 38;
     internal static bool InHost;
 
     /// Куда класть записку о подмене (Upd) и журнал окна просмотра. null — к настройкам.
@@ -13774,7 +13759,6 @@ static class Shots
     static ViewUi ViewFor(BitmapSource still, int[] geom)
     {
         ViewUi v = new ViewUi();
-        v.SetName("DESKTOP-7Q2");
         v.BSound.On = true; v.BKeys.On = true;
         if (still != null) v.SetStill(still, geom);
         return v;
