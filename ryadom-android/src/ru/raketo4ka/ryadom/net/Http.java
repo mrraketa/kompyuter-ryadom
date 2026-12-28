@@ -167,6 +167,9 @@ public final class Http {
         }
     }
     static Resp postStreams(Url u,String path,String token,byte[] body,int maxBody,InputStream source,OutputStream os) throws IOException {
+        return postStreams(u,path,token,body,maxBody,source,os,null);
+    }
+    static Resp postStreams(Url u,String path,String token,byte[] body,int maxBody,InputStream source,OutputStream os, Exchange.Pipe pipe) throws IOException {
         // Диалог могли закрыть, пока шло соединение. Сам запрос ещё можно отменить.
         if (Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException();
         StringBuilder rq = new StringBuilder();
@@ -180,7 +183,8 @@ public final class Http {
         rq.append("Content-Type: text/plain; charset=utf-8\r\n");
         rq.append("Content-Length: ").append(body.length).append("\r\n");
         if (token != null && !token.isEmpty()) rq.append("Cookie: t=").append(token).append("\r\n");
-        rq.append("Connection: close\r\n\r\n");
+        if(pipe!=null)rq.append("Connection: Upgrade\r\nUpgrade: ").append(Exchange.Pipe.PROTOCOL).append("\r\nX-Ryadom-Files: ").append(pipe.files).append("\r\n\r\n");
+        else rq.append("Connection: close\r\n\r\n");
         os.write(rq.toString().getBytes(StandardCharsets.UTF_8));
         os.write(body);
         os.flush();
@@ -191,7 +195,8 @@ public final class Http {
         readStatus(in, r);
         if (r.code == 401) return r;
         readHeaders(in, r);
-        readBody(in, r, null, null, maxBody);
+        if(pipe!=null&&r.code==101)pipe.open(r,in,os);
+        else readBody(in, r, null, null, maxBody);
         return r;
     }
 

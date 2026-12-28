@@ -253,13 +253,16 @@ final class ExchangeSheet {
         List<Source> selected=new ArrayList<>(queue);queue.clear();
         job("Отправляю на "+recipient+"…",true,()->{
             List<String> names=new ArrayList<>();
-            for(Source file:selected){
-                meter(file.name);
-                try(InputStream input=owner.getContentResolver().openInputStream(file.uri)){
-                    if(input==null)throw new IOException();
-                    names.add(client.send(input,file.name,file.size));
+            client.beginBatch(selected.size());
+            try{
+                for(Source file:selected){
+                    meter(file.name);
+                    try(InputStream input=owner.getContentResolver().openInputStream(file.uri)){
+                        if(input==null)throw new IOException();
+                        names.add(client.send(input,file.name,file.size));
+                    }
                 }
-            }
+            }finally{client.endBatch();}
             return ()->list("Отправлено на "+recipient+" · "+String.join(", ",names));
         });
     }

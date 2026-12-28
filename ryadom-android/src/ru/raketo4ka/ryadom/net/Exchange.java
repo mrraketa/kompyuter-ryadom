@@ -57,7 +57,7 @@ public final class Exchange {
         final ByteBuffer encrypted=ByteBuffer.allocate(98304), outgoing=ByteBuffer.allocate(32768);
         final ByteBuffer plain=ByteBuffer.allocate(32768);
         static final ByteBuffer EMPTY=ByteBuffer.allocate(0);
-        final long deadline=Net.now()+45000;
+        long deadline=Net.now()+45000;
 
         Router(Ws socket,Url target) throws IOException {
             ws=socket;
@@ -146,28 +146,93 @@ public final class Exchange {
     // SO_TIMEOUT ограничивает чтение. При зависшей записи прерываем только
     // сокет текущего блока. Команду отмены всё равно даём передать.
     private static final Timer watchdog=new Timer("ryadom-files",true);
-    private Http.Resp post(byte[] bytes,boolean stop)throws IOException{
-        Net.Dial dial=new Net.Dial();
-        long until=Net.now()+(stop?5000:45000);
-        TimerTask task=new TimerTask(){
-            @Override public void run(){
-                if((!stop&&cancelled)||Net.now()>=until){cancel();dial.cancel();}
-            }
-        };
-        watchdog.schedule(task,250,250);
-        try{return postBlock(bytes,dial);}
-        finally{task.cancel();}
-    }
-    private Http.Resp postBlock(byte[] bytes,Net.Dial dial)throws IOException{
-        if(router==null)return Http.postRead(route,"/exchange",token,bytes,15000,1024*1024,dial);
-        if(!router.tls||!router.key.isEmpty()||!router.host.equals(route.host)||router.port!=route.port)
-            throw new Failure("Неверный адрес обмена");
-        String nonce=Discovery.hex(16);
-        String path="/exchange-ws?fx="+nonce+"&k="+Discovery.tokId(token)+"&mac="+Discovery.hmac(token,"files-ws\n"+nonce);
-        try(Ws w=Ws.open(router,path,null,15000,dial)){
-            Router tunnel=new Router(w,route);
-            return Http.postStreams(route,"/exchange",token,bytes,1024*1024,tunnel.in,tunnel.out);
+// Одно проверенное TLS-соединение на файл. Старый ПК отвечает 200 и
+    // продолжает принимать блоки по прежнему протоколу.
+    static final class Pipe implements Closeable {
+        static final String PROTOCOL="ryadom-files/1";
+        final Net.Dial dial=new Net.Dial();
+        int files;
+        volatile long until;
+        TimerTask task;
+        Closeable transport;
+        Router tunnel;
+        DataInputStream reader;
+        OutputStream writer;
+        byte[] buffer;
+        void start(boolean stop,Exchange owner){
+            until=Net.now()+(stop?5000:45000);
+            task=new TimerTask(){
+                @Override public void run(){
+                    if((!stop&&owner.cancelled)||Net.now()>=until){cancel();dial.cancel();}
+                }
+            };
+            watchdog.schedule(task,250,250);
         }
+        void next(){
+            until=Net.now()+45000;
+            if(tunnel!=null)tunnel.deadline=until;
+        }
+        @Override public void close(){
+            if(task!=null)task.cancel();
+            if(transport!=null)try{transport.close();}catch(IOException ignored){}
+        }
+        void open(Http.Resp r, InputStream in,OutputStream out)throws IOException{
+            if(!PROTOCOL.equals(r.header("upgrade"))||!"Upgrade".equalsIgnoreCase(r.header("connection")))
+                throw new IOException("Неверный протокол передачи");
+            reader=new DataInputStream(in);writer=out;
+            r.body=read();r.code=200;
+        }
+        void write(String command,byte[] data,int n)throws IOException{
+            next();
+            byte[] line=(command+"\n").getBytes(UTF_8);
+            byte[] head=new byte[line.length+4];
+            ByteBuffer.wrap(head).putInt(n+line.length).put(line);
+            writer.write(head);
+            if(n>0)writer.write(data,0,n);
+            writer.flush();
+        }
+        byte[] read()throws IOException{
+            next();
+            int n=reader.readInt();
+            if(n<1||n>BLOCK+1)throw new IOException("Неверный размер блока");
+            if(n==BLOCK+1&&buffer==null)buffer=new byte[n];
+            byte[] bytes=n==BLOCK+1?buffer:new byte[n];
+            reader.readFully(bytes);
+            return bytes;
+        }
+    }
+    private Pipe pipe;
+    private int remaining;
+    public void beginBatch(int count){remaining=Math.min(100,count);}
+    public void endBatch(){remaining=0;disconnect();}
+    private void disconnect(){
+        if(pipe!=null){pipe.close();pipe=null;}
+    }
+    private Http.Resp post(byte[] bytes,boolean stop,boolean offer)throws IOException{
+        Pipe attempt=new Pipe();
+        attempt.files=Math.max(1,remaining);
+        attempt.start(stop,this);
+        try{
+            InputStream input;
+            OutputStream output;
+            if(router==null){
+                java.net.Socket sock=Net.open(route,15000,attempt.dial);
+                attempt.transport=sock;
+                input=sock.getInputStream();output=sock.getOutputStream();
+            }else{
+                if(!router.tls||!router.key.isEmpty()||!router.host.equals(route.host)||router.port!=route.port)
+                    throw new Failure("Неверный адрес обмена");
+                String nonce=Discovery.hex(16);
+                String path="/exchange-ws?fx="+nonce+"&k="+Discovery.tokId(token)+"&mac="+Discovery.hmac(token,"files-ws\n"+nonce);
+                Ws w=Ws.open(router,path,null,15000,attempt.dial);
+                attempt.transport=w;
+                Router tunnel=new Router(w,route);
+                attempt.tunnel=tunnel;input=tunnel.in;output=tunnel.out;
+            }
+            Http.Resp result=Http.postStreams(route,"/exchange",token,bytes,1024*1024,input,output,offer?attempt:null);
+            if(attempt.reader!=null)pipe=attempt;
+            return result;
+        }finally{if(pipe!=attempt)attempt.close();}
     }
     private String activeHeader;
     private boolean checkingPause;
@@ -229,7 +294,7 @@ public final class Exchange {
             if(route==null){if(attempt==0||stop) break;continue;}
             try {
                 if(!route.tls||route.key.length()!=43) throw new Failure("Не удалось проверить ключ ПК");
-                Http.Resp r=post(bytes,stop);
+                Http.Resp r=post(bytes,stop,!stop&&!checkingPause&&!cmd.equals("list")&&!cmd.startsWith("done\t"));
                 if(r.code==401||r.code==403) throw new Failure("Доступ закрыт. Подключись к ПК заново");
                 if(r.code!=200) throw new Failure("Обнови программу на ПК");
                 if(r.body.length>0&&r.body[0]==1) return r.body;
@@ -269,6 +334,82 @@ public final class Exchange {
     public void receive(Entry entry,OutputStream out) throws IOException {
         copy(null,out,entry.name,entry.size);
     }
+private static final class Chunk {
+        String command;
+        byte[] data;
+        int count;
+    }
+    private static byte[] checkedReply(byte[] answer)throws IOException{
+        if(answer.length>0&&answer[0]==1)return answer;
+        String value=text(answer);
+        if(value.startsWith("err\t"))throw new Failure(value.substring(4));
+        return answer;
+    }
+    private byte[] control(String cmd)throws IOException{
+        if(pipe!=null){
+            try{pipe.write(cmd,null,0);return checkedReply(pipe.read());}
+            catch(Failure denied){throw denied;}
+            catch(IOException broken){disconnect();}
+        }
+        return call(cmd,null,0);
+    }
+    private void blocks(InputStream in,OutputStream out,String id,long length,MessageDigest hash)throws IOException{
+        boolean send=in!=null;
+        final int window=8;
+        Chunk[] ring=new Chunk[window];
+        int first=0,pending=0,issued=0;
+        long done=0,queued=0;
+        while(done<length){
+            check();
+            byte[] answer=null;
+            boolean lost=false;
+            long until=Net.now()+75;
+            while(issued<window&&(issued<pending||queued<length)){
+                check();
+                int i=(first+issued)%window;
+                Chunk part=ring[i];
+                if(part==null)ring[i]=part=new Chunk();
+                if(issued==pending){
+                    part.count=(int)Math.min(BLOCK,length-queued);
+                    part.command=(send?"put\t":"read\t")+id+"\t"+queued;
+                    if(send){
+                        if(part.data==null)part.data=new byte[part.count];
+                        for(int off=0;off<part.count;){
+                            int n=in.read(part.data,off,part.count-off);
+                            if(n<=0)throw new EOFException();
+                            off+=n;
+                        }
+                    }
+                    pending++;queued+=part.count;
+                }
+                if(pipe==null)break;
+                try{pipe.write(part.command,part.data,send?part.count:0);}
+                catch(IOException e){lost=true;break;}
+                issued++;
+                if(send&&issued>=2&&Net.now()>=until)break;
+            }
+            Chunk current=ring[first];
+            if(!lost&&pipe!=null){
+                try{answer=pipe.read();issued--;}
+                catch(IOException e){lost=true;}
+            }
+            if(lost){disconnect();issued=0;}
+            if(answer==null)answer=call(current.command,current.data,send?current.count:0);
+            else checkedReply(answer);
+            check();
+            int n=current.count;
+            if(send){
+                if(!text(answer).equals("at\t"+(done+n)))throw new Failure("Не совпадает размер данных");
+                hash.update(current.data,0,n);
+            }else{
+                if(answer.length!=n+1||answer[0]!=1)throw new Failure("Файл получен не полностью");
+                out.write(answer,1,n);hash.update(answer,1,n);
+            }
+            pending--;done+=n;
+            if(pipe!=null||pending!=0)first=(first+1)%window;
+            if(meter!=null)meter.update(done,length);
+        }
+    }
     private String copy(InputStream in,OutputStream out,String filename,long length) throws IOException {
         boolean send=in!=null;
         if(length<0||length>(32L<<30))throw new Failure("Размер файла неизвестен или больше 32 ГБ");
@@ -279,42 +420,25 @@ public final class Exchange {
         String field=Base64.getEncoder().encodeToString(filename.getBytes(UTF_8));
         check();
         String header=(send?"send":"get")+"\t"+id+"\t"+field+"\t"+length;
-        String start=request(header);
-        if(!start.equals("at\t0")) throw new Failure("Не удалось начать передачу");
-        boolean complete=false;activeHeader=header;
+        boolean opened=false,complete=false;
         try {
-            byte[] data=send?new byte[BLOCK]:null;
-            long done=0;
-            while(done<length){
-                check();
-                int n=(int)Math.min(BLOCK,length-done);
-                if(send){
-                    for(int off=0;off<n;){
-                        int got=in.read(data,off,n-off);
-                        if(got<=0)throw new EOFException();
-                        off+=got;
-                    }
-                    if(!text(call("put\t"+id+"\t"+done,data,n)).equals("at\t"+(done+n)))throw new Failure("Не совпадает размер данных");
-                    hash.update(data,0,n);
-                }else{
-                    byte[] b=call("read\t"+id+"\t"+done,null,0);
-                    if(b.length!=n+1||b[0]!=1)throw new Failure("Файл получен не полностью");
-                    out.write(b,1,n);hash.update(b,1,n);
-                }
-                done+=n;
-                if(meter!=null) meter.update(done,length);
-            }
+            String start=text(control(header));
+            if(!start.equals("at\t0")) throw new Failure("Не удалось начать передачу");
+            opened=true;activeHeader=header;
+            blocks(in,out,id,length,hash);
             check();
             if(send&&in.read()!=-1)throw new Failure("Файл изменился во время передачи");
             StringBuilder digest=new StringBuilder();
             for(byte b:hash.digest())digest.append(Integer.toHexString((b&255)+256).substring(1));
-            String ok=request("done\t"+id+"\t"+digest);
+            String ok=text(control("done\t"+id+"\t"+digest));
             if(!ok.startsWith("done\t")) throw new Failure("Получение не подтверждено");
             complete=true;
             return name(ok.substring(5));
         }finally{
+            if(complete&&remaining>0)remaining--;
+            if(!complete||!send||remaining<1)disconnect();
             activeHeader=null;
-            if(!complete) try{request("cancel\t"+id);}catch(IOException ignored){}
+            if(opened&&!complete) try{request("cancel\t"+id);}catch(IOException ignored){}
         }
     }
 }

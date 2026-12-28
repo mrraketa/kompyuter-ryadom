@@ -18148,7 +18148,7 @@ static class Srv
                     Hdr(full,"origin").Length!=0||Hdr(full,"sec-fetch-site").Length!=0||
                     (!c.Vps&&(!fileLink||!(home||viaCable||fileTunnel)))||!Gate.Tokens(full,false).Contains(curTok))
                     Empty(ns,"403 Forbidden");
-                else Exchange.Serve(c,ns,full,curTok);
+                else Exchange.Serve(c,ns,full,curTok,homeNear);
                 c.Close();return;
             }
 
@@ -19683,7 +19683,7 @@ f.addEventListener('input',chk);chk();
         readonly Stream wire;
         readonly byte[] mask=new byte[4];
         int left,pos;
-        readonly int started=Tk.Now;
+        int started=Tk.Now;
         public FileFrames(Stream stream) { wire=stream; }
         void Deadline()
         {
@@ -19729,6 +19729,8 @@ f.addEventListener('input',chk);chk();
             if(n<=0) throw new EndOfStreamException();
             for(int i=0;i<n;i++) bytes[offset+i]^=mask[pos++&3];
             left-=n;
+            // Ограничение на один кадр, а не на весь многочасовой обмен.
+            if(left==0) started=Tk.Now;
             return n;
         }
         public override void Write(byte[] bytes,int offset,int count)
@@ -23011,6 +23013,9 @@ static class Exchange
     static readonly Dictionary<string,Request> pending = new Dictionary<string,Request>();
     static readonly Dictionary<string,DateTime> denied = new Dictionary<string,DateTime>();
     static readonly UTF8Encoding utf = new UTF8Encoding(false,true);
+    // Длинные потоки не должны занимать места для возобновления, отмены
+    // и клиентов предыдущих версий. При нагрузке остаётся обычный POST.
+    static readonly Semaphore streamSlots = new Semaphore(3,3);
     static readonly Semaphore slots = new Semaphore(3,3);
     static readonly Timer sweep = new Timer(delegate { Sweep(); },null,30000,30000);
     internal sealed class Request
@@ -23023,6 +23028,7 @@ static class Exchange
     sealed class Transfer : IDisposable
     {
         public string Device, User, Tag, Name, Tmp, Result;
+        public volatile Conn Wire;
         public long Size, Offset;
         public FileStream Stream;
         public Crypto.SHA256 Sha;
@@ -23265,6 +23271,10 @@ static class Exchange
     }
     static void DisposeJob(Transfer x)
     {
+        // Это отдельное соединение файлов. Отзыв прерывает в том числе
+        // заблокированную передачу данных, но не видео и ввод.
+        Conn channel=x.Wire;
+        if(channel!=null)try{channel.Close();}catch{}
         try { AsUser(delegate(string sid,string path) {
             if(sid==x.User) return InFolder(path,delegate(string root){ x.Dispose();return true;});
             return false;
@@ -23318,30 +23328,116 @@ static class Exchange
         }
         return current;
     }
-    internal static void Serve(Conn conn,Stream stream,string head,string token)
+// Запрос на переход идёт только внутри уже проверенного TLS. Каждая
+    // команда привязана к прежнему устройству, пользователю и одному файлу.
+    const int WindowBytes=16*Block;
+    const string Protocol="ryadom-files/1";
+    sealed class FilePipe
     {
-        byte[] result;
-        if(!slots.WaitOne(0)) { Reply(stream,Answer("busy"));return; }
+        public readonly string User,Device,Verb;
+        public string Id;
+        public int Remaining;
+        public readonly List<string> Ticket;
+        public readonly byte[] Input,Output,Prefix=new byte[4],Small=new byte[1100];
+        public FilePipe(string user,string key,string token,string id,bool put)
+        {
+            User=user;Device=key;Id=id;Verb=put?"put":"read";
+            Ticket=new List<string>{token};
+            Input=new byte[put?Block+1024:1024];
+            if(!put) Output=new byte[Block+1];
+        }
+        public void Write(Stream wire,byte[] data)
+        {
+            int n=data.Length;
+            byte[] head=n+4<=Small.Length?Small:Prefix;
+            head[0]=(byte)(n>>24);head[1]=(byte)(n>>16);head[2]=(byte)(n>>8);head[3]=(byte)n;
+            if(head==Small){Buffer.BlockCopy(data,0,head,4,n);wire.Write(head,0,4+n);}
+            else{wire.Write(head,0,4);wire.Write(data,0,n);}
+            wire.Flush();
+        }
+    }
+    static void Fill(Stream s,byte[] b,int length,int start)
+    {
+        int last=0;
+        for(int i=0;i<length;)
+        {
+            int elapsed=Tk.Now-start;
+            if(elapsed<0||elapsed>=20000)throw new IOException();
+            if(i==0||elapsed-last>=500){s.ReadTimeout=20000-elapsed;last=elapsed;}
+            int got=s.Read(b,i,length-i);
+            if(got<=0)throw new EndOfStreamException();
+            i+=got;
+        }
+    }
+    internal static void Serve(Conn conn,Stream stream,string head,string token,bool homeNear)
+    {
+        bool offer=Srv.Hdr(head,"upgrade")==Protocol&&String.Equals(Srv.Hdr(head,"connection"),"Upgrade",StringComparison.OrdinalIgnoreCase);
+        Semaphore held=streamSlots;
+        if(!offer||!held.WaitOne(0))
+        {
+            offer=false;
+            held=slots;
+            if(!held.WaitOne(0)){Reply(stream,Answer("busy"));return;}
+        }
         try
         {
-            stream.ReadTimeout=15000; stream.WriteTimeout=15000;
+            stream.WriteTimeout=15000;
             int len;
             if(!int.TryParse(Srv.Hdr(head,"content-length"),out len)||len<2||len>Block+1024||
-                Srv.Hdr(head,"transfer-encoding")!="") throw new Problem("Неверный размер запроса");
+                Srv.Hdr(head,"transfer-encoding")!=""){Reply(stream,Answer("err\tНеверный размер запроса"));return;}
             byte[] data=new byte[len];
-            int start=Tk.Now;
-            for(int i=0;i<len;)
+            Fill(stream,data,len,Tk.Now);
+            FilePipe pipe;
+            byte[] result=Step(conn,head,token,homeNear,data,len,null,offer,out pipe);
+            if(pipe==null){Reply(stream,result);return;}
+            byte[] hello=Encoding.ASCII.GetBytes("HTTP/1.1 101 Switching Protocols\r\nUpgrade: "+Protocol+"\r\nConnection: Upgrade\r\n\r\n");
+            stream.Write(hello,0,hello.Length);
+            pipe.Write(stream,result);
+            while(conn.Alive&&Srv.Run)
             {
-                int left=20000-(Tk.Now-start);
-                if(left<=0) throw new IOException();
-                stream.ReadTimeout=left;
-                int n=stream.Read(data,i,len-i); if(n<=0) throw new EndOfStreamException();i+=n;
+                int t=Tk.Now;
+                byte[] size=pipe.Prefix;
+                Fill(stream,size,4,t);
+                len=(size[0]<<24)|(size[1]<<16)|(size[2]<<8)|size[3];
+                if(len<2||len>pipe.Input.Length)return;
+                Fill(stream,pipe.Input,len,t);
+                FilePipe unused;
+                result=Step(conn,head,token,homeNear,pipe.Input,len,pipe,false,out unused);
+                pipe.Write(stream,result);
+                // Только после подтверждённого конца разрешена следующая
+                // отправка из того же выбора. Приём и отправку не смешиваем.
+                if(result.Length>=5&&result[0]=='d'&&pipe.Verb=="put"&&--pipe.Remaining>0)pipe.Id=null;
+                else if(result.Length==0||(result[0]!=1&&result[0]!=(byte)'a'))return;
             }
-            int cut=Array.IndexOf(data,(byte)10);
+        }
+        catch(IOException){} // Потерю связи клиент повторяет с подтверждённого смещения.
+        finally{held.Release();}
+    }
+    static byte[] Step(Conn conn,string head,string token,bool homeNear,byte[] data,int len,FilePipe session,bool offer,out FilePipe next)
+    {
+        next=null;
+        byte[] result;
+        try
+        {
+            int cut=Array.IndexOf(data,(byte)10,0,Math.Min(len,1025));
             Need(cut>0&&cut<=1024,"Неверная команда обмена");
             string[] cmd=utf.GetString(data,0,cut).Split('\t');
             Need(cmd[0]=="put"||cut+1==len,"Неверные данные");
+            if(session!=null)
+            {
+                if(session.Id==null){
+                    Need(cmd.Length==4&&cmd[0]=="send"&&session.Verb=="put","Выбери файл ещё раз");
+                    session.Id=cmd[1];
+                }
+                else Need(cmd.Length==3&&cmd[1]==session.Id&&(cmd[0]==session.Verb||cmd[0]=="done"),"Неверная команда передачи");
+            }
             string sid=AsUser(delegate(string user,string profile){return user;});
+            if(session!=null)
+            {
+                Need(sid==session.User && Srv.Run && conn.Alive && (!conn.Vps||VpsApp.Bound(token,conn.AppKey)),"Доступ закрыт");
+                Need((Gate.PerDev&&Gate.Allow(session.Ticket,homeNear)!=null) ||
+                    ((!Gate.PerDev||Gate.SharedToo)&&token==Srv.SharedToken),"Подключись к ПК заново");
+            }
             string key;
             var tickets=Gate.PerDev&&!Gate.SharedToo?Gate.AllTokens():null;
             bool allowed;
@@ -23350,6 +23446,7 @@ static class Exchange
                 var grants=Grants(sid);
                 key=ResolveRight(sid,token,conn.AppKey,tickets,grants);
                 allowed=grants.Exists(delegate(Request grant){return grant.Id==key;});
+                if(session!=null) Need(allowed&&key==session.Device,"Доступ к папке закрыт");
                 if(!allowed)
                 {
                     DateTime until;
@@ -23371,18 +23468,23 @@ static class Exchange
             {
                 result=AsUser(delegate(string current,string profile){
                     Need(sid==current,"В Windows сменился пользователь");
-                    return InFolder(profile,delegate(string root){ return Run(cmd,data,cut+1,root,sid,key,conn); });
+                    return InFolder(profile,delegate(string root){ return Run(cmd,data,cut+1,len,root,sid,key,conn,session); });
                 });
                 // Путь и ключи не попадают в журнал даже при ошибке диска.
                 lock(sync) Need(Grants(sid).Exists(delegate(Request grant){return grant.Id==key;}),"Доступ к папке закрыт");
+                if(session==null&&offer&&cmd.Length>=2&&(cmd[0]=="send"||cmd[0]=="get"||cmd[0]=="put"||cmd[0]=="read"))
+                {
+                    int count;
+                    if(!int.TryParse(Srv.Hdr(head,"x-ryadom-files"),out count)||count<1||count>100)count=1;
+                    next=new FilePipe(sid,key,token,cmd[1],cmd[0]=="send"||cmd[0]=="put"){Remaining=count};
+                }
             }
         }
         catch(Problem e) { result=Answer("err\t"+e.Message); }
         catch(UnauthorizedAccessException) {result=Answer("err\tWindows не разрешила открыть папку обмена");}
         catch(IOException) {result=Answer("err\tНе удалось прочитать или записать файл. Проверь место на диске и повтори");}
         catch(Exception) {result=Answer("err\tНе удалось выполнить обмен. Обнови приложение и повтори");}
-        finally {slots.Release();}
-        Reply(stream,result);
+        return result;
     }
     static byte[] ListFiles(string root)
     {
@@ -23403,7 +23505,7 @@ static class Exchange
         }
         return Answer("list\n"+string.Join("\n",rows.ToArray()));
     }
-    static byte[] Run(string[] p,byte[] data,int at,string root,string sid,string device,Conn conn)
+    static byte[] Run(string[] p,byte[] data,int at,int length,string root,string sid,string device,Conn conn,FilePipe pipe)
     {
         string op=p[0];
         if(op=="list"&&p.Length==1) return ListFiles(root);
@@ -23438,9 +23540,12 @@ static class Exchange
         {
             Need(!x.Closed&&x.User==sid&&conn.Alive&&Srv.Run,"Передача остановлена");
             x.Until=DateTime.UtcNow.AddMinutes(4);
+            if(x.Result==null&&(pipe!=null||op=="put"||op=="read"))x.Wire=conn;
             if(op=="cancel")
             {
                 lock(sync) jobs.Remove(tag);
+                Conn active=x.Wire;
+                if(active!=null&&active!=conn)try{active.Close();}catch{}
                 x.Dispose();return Answer("ok");
             }
             if(x.Result!=null) return Answer(x.Result);
@@ -23467,14 +23572,14 @@ static class Exchange
                             x.Stream=ReadFile(actual);
                             Need(x.Stream.Length==x.Size,"Файл изменился. Обнови список");
                         }
-                        x.Sha=Crypto.SHA256.Create();
+                        x.Sha=new Crypto.SHA256Cng();
                     }
                     return Answer("at\t"+x.Offset);
                 }
                 Need(x.Stream!=null,"Файл ещё не выбран");
                 if(op=="put"&&x.Sending&&p.Length==3)
                 {
-                    long off=Count(p[2]); int size=data.Length-at;
+                    long off=Count(p[2]); int size=length-at;
                     Need(size>0&&size<=Block&&off+size<=x.Size,"Неверная длина блока");
                     if(off==x.Offset)
                     {
@@ -23482,16 +23587,18 @@ static class Exchange
                         x.Sha.TransformBlock(data,at,size,null,0);
                         x.Offset+=size;
                     }
-                    else Need(off+size==x.Offset,"Позиция записи изменилась");
-                    return Answer("at\t"+x.Offset);
+                    // При разрыве пропасть могли несколько подтверждений. Уже
+                    // принятые байты не пишем и не включаем в SHA второй раз.
+                    else Need(off+size<=x.Offset&&x.Offset-off<=WindowBytes,"Позиция записи изменилась");
+                    return Answer("at\t"+(off+size));
                 }
                 if(op=="read"&&!x.Sending&&p.Length==3)
                 {
                     long off=Count(p[2]);
                     int n=(int)Math.Min(Block,x.Size-off);
-                    Need(n>0&&(off==x.Offset||off+n==x.Offset),"Позиция чтения изменилась");
-                    byte[] bytes=new byte[n+1]; bytes[0]=1;
-                    x.Stream.Position=off;
+                    Need(n>0&&(off==x.Offset||(off+n<=x.Offset&&x.Offset-off<=WindowBytes)),"Позиция чтения изменилась");
+                    byte[] bytes=pipe!=null&&n==Block?pipe.Output:new byte[n+1]; bytes[0]=1;
+                    if(x.Stream.Position!=off)x.Stream.Position=off;
                     for(int i=1;i<=n;){int got=x.Stream.Read(bytes,i,n+1-i);if(got<=0) throw new EndOfStreamException();i+=got;}
                     if(off==x.Offset){x.Sha.TransformBlock(bytes,1,n,null,0);x.Offset+=n;}
                     return bytes;
@@ -23528,6 +23635,7 @@ static class Exchange
                             catch(IOException){ if(!File.Exists(target)&&!Directory.Exists(target)) throw; }
                         }
                     }
+                    x.Wire=null;
                     x.Result="done\t"+B64(name);
                     x.Until=DateTime.UtcNow.AddMinutes(2);
                     return Answer(x.Result);
@@ -33917,7 +34025,7 @@ static class Upd
 
     // Номер этой версии. Поднимать при каждой выкладке: tools\podpisat.ps1 берёт
     // его отсюда и номер не больше прошлого подписанного не подписывает.
-    public const int Version = 78;
+    public const int Version = 79;
 
     static bool Verify(byte[] data, byte[] sg, string pub)
     {

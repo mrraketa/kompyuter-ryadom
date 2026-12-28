@@ -1497,21 +1497,65 @@ static class Http
         public override long Seek(long n,SeekOrigin origin){throw new NotSupportedException();}
     }
 
-    internal static Resp FilePost(Url u,string token,byte[] body,Url router=null)
+internal sealed class FileLink : IDisposable
+    {
+        const string Protocol="ryadom-files/1";
+        readonly Stream wire;
+        readonly InBuf reader;
+        readonly byte[] count=new byte[4];
+        byte[] buffer;
+        public const string Upgrade="Connection: Upgrade\r\nUpgrade: "+Protocol+"\r\n";
+        internal FileLink(Stream stream,InBuf input,Resp r)
+        {
+            if(r.Header("upgrade")!=Protocol||!String.Equals(r.Header("connection"),"Upgrade",StringComparison.OrdinalIgnoreCase))
+                throw new IOException("Неизвестный протокол передачи");
+            wire=stream;reader=input;
+        }
+        public void Dispose(){try{wire.Dispose();}catch{}}
+        public void Write(byte[] message,byte[] data,int n)
+        {
+            int len=message.Length+n;
+            byte[] prefix=new byte[4+message.Length];
+            prefix[0]=(byte)(len>>24);prefix[1]=(byte)(len>>16);prefix[2]=(byte)(len>>8);prefix[3]=(byte)len;
+            Buffer.BlockCopy(message,0,prefix,4,message.Length);
+            wire.Write(prefix,0,prefix.Length);
+            if(n!=0)wire.Write(data,0,n);
+            wire.Flush();
+        }
+        public byte[] Read()
+        {
+            reader.ReadFully(count,0,4);
+            int size=(count[0]<<24)|(count[1]<<16)|(count[2]<<8)|count[3];
+            if(size<1||size>524289)throw new IOException("Неверный размер блока");
+            if(size==524289&&buffer==null)buffer=new byte[size];
+            byte[] b=size==524289?buffer:new byte[size];
+            reader.ReadFully(b,0,size);
+            return b;
+        }
+    }
+    internal static Resp FilePost(Url u,string token,byte[] body,Url router=null,Action<FileLink> keep=null,int remaining=1)
     {
         if(!u.Tls||u.Key.Length!=43) throw new IOException("Для обмена нужен защищённый канал");
         Socket socket;
-        using(Stream s=router==null?Net.Open(u,15000,out socket):FileFrames.Open(router,u,token))
+        Stream s=router==null?Net.Open(u,15000,out socket):FileFrames.Open(router,u,token);
+        try
         {
             byte[] head=Encoding.ASCII.GetBytes("POST /exchange HTTP/1.1\r\nHost: "+u.HostHeader()+
                 "\r\nUser-Agent: RyadomWin/"+Program.Version+"\r\nX-Ryadom-Device: "+Convert.ToBase64String(Encoding.UTF8.GetBytes(Environment.MachineName))+"\r\nContent-Type: application/octet-stream\r\nCookie: t="+token+
-                "\r\nContent-Length: "+body.Length+"\r\nConnection: close\r\n\r\n");
+                "\r\nContent-Length: "+body.Length+"\r\n"+(keep==null?"Connection: close\r\n":FileLink.Upgrade+"X-Ryadom-Files: "+remaining+"\r\n")+"\r\n");
             s.Write(head,0,head.Length);s.Write(body,0,body.Length);s.Flush();
             InBuf input=new InBuf(s); Resp r=new Resp();
             ReadHead(input,r);
-            if(r.Code==200) ReadBody(input,r,1024*1024);
+            if(r.Code==101&&keep!=null)
+            {
+                var link=new FileLink(s,input,r);
+                r.Body=link.Read();r.Code=200;
+                keep(link);s=null;
+            }
+            else if(r.Code==200) ReadBody(input,r,1024*1024);
             return r;
         }
+        finally{if(s!=null)s.Dispose();}
     }
 
     internal static void ReadHead(InBuf inb, Resp r)
@@ -8192,7 +8236,10 @@ sealed class FileRemote
             if(selected==null) {if(attempt==0||cancel)break;continue;}
             try
             {
-                Resp resp=Http.FilePost(selected,token,data,router);
+                Action<Http.FileLink> keep=null;
+                if(!checkingPause&&!cancel&&command!="list"&&!command.StartsWith("done\t",StringComparison.Ordinal))
+                    keep=delegate(Http.FileLink link){pipe=link;};
+                Resp resp=Http.FilePost(selected,token,data,router,keep,Math.Max(1,remaining));
                 if(resp.Code==401||resp.Code==403) throw new Denied("Доступ закрыт. Подключись к ПК заново");
                 if(resp.Code!=200) throw new Denied("Обнови программу на другом ПК");
                 byte[] b=resp.Body;
@@ -8244,51 +8291,139 @@ sealed class FileRemote
     {
         return Copy(false,output,item.Name,item.Size);
     }
+// Держим ограниченное число блоков в пути. После обрыва снова передаём
+    // только неподтверждённые. Это подходит и потокам без возможности перемотки.
+    Http.FileLink pipe;
+    int remaining;
+    public void BeginBatch(int count){remaining=Math.Min(100,count);}
+    public void EndBatch(){remaining=0;Disconnect();}
+    void Disconnect()
+    {
+        var p=pipe;pipe=null;
+        if(p!=null)p.Dispose();
+    }
+    sealed class Chunk
+    {
+        public string Command;
+        public byte[] Data;
+        public int Count;
+    }
+    static bool Interrupted(Exception e)
+    {
+        return e is IOException||e is SocketException||e is AuthenticationException||e is ObjectDisposedException;
+    }
+    byte[] CheckedReply(byte[] b)
+    {
+        if(b.Length>0&&b[0]==1)return b;
+        string value=Text(b);
+        if(value.StartsWith("err\t")) throw new Denied(value.Substring(4));
+        return b;
+    }
+    void Blocks(bool send,Stream stream,string id,long length,Crypto.SHA256 hash)
+    {
+        const int window=16;
+        Chunk[] ring=new Chunk[window];
+        int first=0,pending=0,issued=0;
+        long done=0,queued=0;
+        while(done<length)
+        {
+            Check();
+            byte[] answer=null;
+            bool lost=false;
+            long until=Clock.Ms+75;
+            while(issued<window&& (issued<pending||queued<length))
+            {
+                Check();
+                int i=(first+issued)%window;
+                Chunk part=ring[i];
+                if(part==null) ring[i]=part=new Chunk();
+                if(issued==pending)
+                {
+                    part.Count=(int)Math.Min(Block,length-queued);
+                    part.Command=(send?"put\t":"read\t")+id+"\t"+queued;
+                    if(send)
+                    {
+                        if(part.Data==null)part.Data=new byte[part.Count];
+                        int used=0;
+                        while(used<part.Count){
+                            int got=stream.Read(part.Data,used,part.Count-used);
+                            if(got<=0)throw new EndOfStreamException();
+                            used+=got;
+                        }
+                    }
+                    pending++;queued+=part.Count;
+                }
+                if(pipe==null)break;
+                try{pipe.Write(utf.GetBytes(part.Command+"\n"),part.Data,send?part.Count:0);}
+                catch(Exception e){if(!Interrupted(e))throw;lost=true;break;}
+                issued++;
+                if(send&&issued>=2&&Clock.Ms>=until)break;
+            }
+            var current=ring[first];
+            if(!lost&&pipe!=null)
+            {
+                try{answer=pipe.Read();issued--;}
+                catch(Exception e){if(!Interrupted(e))throw;lost=true;}
+            }
+            if(lost){Disconnect();issued=0;}
+            if(answer==null)answer=Call(current.Command,current.Data,send?current.Count:0);
+            else CheckedReply(answer);
+            Check();
+            int n=current.Count;
+            if(send)
+            {
+                if(Text(answer)!="at\t"+(done+n))throw new Denied("Не совпадает размер переданных данных");
+                hash.TransformBlock(current.Data,0,n,null,0);
+            }
+            else
+            {
+                if(answer.Length!=n+1||answer[0]!=1)throw new Denied("Файл получен не полностью");
+                stream.Write(answer,1,n);hash.TransformBlock(answer,1,n,null,0);
+            }
+            pending--;done+=n;
+            if(pipe!=null||pending!=0)first=(first+1)%window;
+            if(Progress!=null)Progress(done,length);
+        }
+    }
+    byte[] Control(string command)
+    {
+        if(pipe!=null)
+        {
+            try
+            {
+                pipe.Write(utf.GetBytes(command+"\n"),null,0);
+                return CheckedReply(pipe.Read());
+            }
+            catch(Denied){throw;}
+            catch(Exception e){if(!Interrupted(e))throw;Disconnect();}
+        }
+        return Call(command);
+    }
     string Copy(bool send,Stream stream,string name,long length)
     {
         string id=Guid.NewGuid().ToString("N");
         if(length<0||length>(32L<<30)) throw new Denied("Сейчас можно передавать до 32 ГБ за файл");
-        bool active=false;
+        bool active=false,completed=false;
         try
         {
             Check();
             string header=(send?"send":"get")+"\t"+id+"\t"+B64(name)+"\t"+length;
-            if(Text(Call(header))!="at\t0") throw new Denied("ПК не открыл файл");
+            if(Text(Control(header))!="at\t0") throw new Denied("ПК не открыл файл");
             active=true;activeHeader=header;
-            using(var hash=Crypto.SHA256.Create())
+            using(var hash=new Crypto.SHA256Cng())
             {
-                byte[] data=send?new byte[Block]:null;
-                long done=0;
-                while(done<length)
-                {
-                    Check();
-                    int n=(int)Math.Min(Block,length-done);
-                    if(send)
-                    {
-                        int used=0;
-                        while(used<n){int c=stream.Read(data,used,n-used);if(c<=0) throw new EndOfStreamException();used+=c;}
-                        if(Text(Call("put\t"+id+"\t"+done,data,n))!="at\t"+(done+n)) throw new Denied("Не совпадает размер переданных данных");
-                        hash.TransformBlock(data,0,n,null,0);
-                    }
-                    else
-                    {
-                        byte[] bytes=Call("read\t"+id+"\t"+done);
-                        if(bytes.Length!=n+1||bytes[0]!=1) throw new Denied("Файл получен не полностью");
-                        stream.Write(bytes,1,n);hash.TransformBlock(bytes,1,n,null,0);
-                    }
-                    done+=n;
-                    if(Progress!=null) Progress(done,length);
-                }
+                Blocks(send,stream,id,length,hash);
                 Check();
                 hash.TransformFinalBlock(new byte[0],0,0);
                 string digest=BitConverter.ToString(hash.Hash).Replace("-","").ToLowerInvariant();
-                string ack=Text(Call("done\t"+id+"\t"+digest));
+                string ack=Text(Control("done\t"+id+"\t"+digest));
                 if(!ack.StartsWith("done\t")) throw new Denied("ПК не подтвердил получение");
-                active=false;
-                return Name(ack.Substring(5));
+                string received=Name(ack.Substring(5));
+                active=false;completed=true;
+                return received;
             }
         }
-        finally {activeHeader=null;if(active) try { Call("cancel\t"+id); } catch {}}
+        finally {if(completed&&remaining>0)remaining--;if(!completed||remaining<1||!send)Disconnect();activeHeader=null;if(active) try { Call("cancel\t"+id); } catch {}}
     }
 }
 
@@ -8440,12 +8575,17 @@ sealed class ExchangePanel : StackPanel
         var files=paths.ToArray();
         Job("Отправляю на "+recipient+"…",true,delegate{
             var result=new List<string>();
-            foreach(string path in files)
+            remote.BeginBatch(files.Length);
+            try
             {
-                Meter(Path.GetFileName(path));
-                result.Add(remote.Send(path));
-                Dispatcher.BeginInvoke(new Action(delegate {paths.Remove(path);selection.Text=string.Join("\n",Array.ConvertAll(paths.ToArray(),Path.GetFileName));}));
+                foreach(string path in files)
+                {
+                    Meter(Path.GetFileName(path));
+                    result.Add(remote.Send(path));
+                    Dispatcher.BeginInvoke(new Action(delegate {paths.Remove(path);selection.Text=string.Join("\n",Array.ConvertAll(paths.ToArray(),Path.GetFileName));}));
+                }
             }
+            finally{remote.EndBatch();}
             return delegate{selection.Text="Можно выбрать или перетащить другие файлы.";Refresh("Отправлено · "+string.Join(", ",result.ToArray()));};
         });
     }
@@ -13347,7 +13487,7 @@ static class Program
 {
     // Номер версии живёт только здесь: СОБРАТЬ.bat берёт его отсюда для
     // ryadom-pc.json, а по json программа на ноутбуке узнаёт, что пора обновиться.
-    public const int Version = 41;
+    public const int Version = 42;
     internal static bool InHost;
 
     /// Куда класть записку о подмене (Upd) и журнал окна просмотра. null — к настройкам.
