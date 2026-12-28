@@ -10,6 +10,8 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 /** Общая папка. Файлы передаются только по TLS с проверенным ключом ПК.
  * Ответы и запросы ограничены размером блока, файл не собирается в памяти. */
 public final class Exchange {
+    public static volatile String deviceName="";
+    public volatile String waiting="";
     private static final int BLOCK=512*1024;
     private final List<Url> routes;
     private final String token;
@@ -167,8 +169,19 @@ public final class Exchange {
             return Http.postStreams(route,"/exchange",token,bytes,1024*1024,tunnel.in,tunnel.out);
         }
     }
+    private String activeHeader;
+    private boolean checkingPause;
     private void check() throws IOException {
-        while(paused&&!cancelled) delay(80);
+        long at=System.nanoTime();
+        while(paused&&!cancelled&&!checkingPause){
+            delay(80);
+            if(activeHeader==null||cancelled||System.nanoTime()-at<60000000000L)continue;
+            checkingPause=true;
+            try{
+                if(!request(activeHeader).startsWith("at\t"))throw new Failure("Передача на ПК завершена. Попробуй ещё раз.");
+            }finally{checkingPause=false;}
+            at=System.nanoTime();
+        }
         if(cancelled) throw new InterruptedIOException("Передача отменена");
     }
     private static void delay(int ms) throws InterruptedIOException {
@@ -223,15 +236,19 @@ public final class Exchange {
                 String answer=text(r.body);
                 if(answer.equals("busy")) {message="Компьютер занят передачей файлов";continue;}
                 if(answer.startsWith("err\t")) throw new Failure(answer.substring(4));
-                if(answer.startsWith("wait\t")) throw new Failure("Первый обмен. На ПК открой «Настройки → Обмен файлами». Сверь номер "+answer.substring(5)+" и разреши обмен. Здесь нажми «Обновить».");
+                if(answer.startsWith("wait\t")){
+                    waiting=answer.substring(5);
+                    throw new Failure("Сверь номер "+waiting+" и нажми «Доверять» на самом ПК. Запрос также есть в настройках обмена. Папка откроется сама.");
+                }
                 return r.body;
             }
             catch(Failure e){throw e;}
-            catch(IOException e){if(attempt>0||routes.size()>1)route=null;message="Нет связи с ПК. Проверь подключение";}
+            catch(IOException e){if(KeyMismatchException.in(e))throw new Failure(KeyMismatchException.TEXT);if(attempt>0||routes.size()>1)route=null;message="Нет связи с ПК. Проверь подключение";}
         }
         throw new Failure(message);
     }
     public List<Entry> list() throws IOException {
+        waiting="";
         String[] rows=request("list").split("\n");
         if(rows.length==0||!rows[0].equals("list")||rows.length>1001) throw new Failure("Не удалось получить список файлов");
         List<Entry> result=new ArrayList<>();
@@ -261,9 +278,10 @@ public final class Exchange {
         catch(java.security.NoSuchAlgorithmException e){throw new IOException(e);}
         String field=Base64.getEncoder().encodeToString(filename.getBytes(UTF_8));
         check();
-        String start=request((send?"send":"get")+"\t"+id+"\t"+field+"\t"+length);
+        String header=(send?"send":"get")+"\t"+id+"\t"+field+"\t"+length;
+        String start=request(header);
         if(!start.equals("at\t0")) throw new Failure("Не удалось начать передачу");
-        boolean complete=false;
+        boolean complete=false;activeHeader=header;
         try {
             byte[] data=send?new byte[BLOCK]:null;
             long done=0;
@@ -295,6 +313,7 @@ public final class Exchange {
             complete=true;
             return name(ok.substring(5));
         }finally{
+            activeHeader=null;
             if(!complete) try{request("cancel\t"+id);}catch(IOException ignored){}
         }
     }

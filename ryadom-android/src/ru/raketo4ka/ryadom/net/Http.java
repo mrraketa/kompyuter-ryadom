@@ -174,6 +174,9 @@ public final class Http {
         rq.append("Host: ").append(u.hostHeader()).append("\r\n");
         rq.append("User-Agent: Ryadom/1\r\n");
         rq.append("Accept-Encoding: identity\r\n");
+        if("/exchange".equals(path)&&u.tls&&!u.key.isEmpty()&&!Exchange.deviceName.isEmpty())
+            rq.append("X-Ryadom-Device: ").append(java.util.Base64.getEncoder().encodeToString(
+                    Exchange.deviceName.getBytes(java.nio.charset.StandardCharsets.UTF_8))).append("\r\n");
         rq.append("Content-Type: text/plain; charset=utf-8\r\n");
         rq.append("Content-Length: ").append(body.length).append("\r\n");
         if (token != null && !token.isEmpty()) rq.append("Cookie: t=").append(token).append("\r\n");

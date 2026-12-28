@@ -3621,6 +3621,9 @@ class MainWindow : Window
         var gateLink = PcMenu.Link("Вход и устройства ›", OpenGate);
         gateLink.Margin = new Thickness(0, 0, 14, 0);
         links.Children.Add(gateLink);
+        var exchangeLink=PcMenu.Link("Файлы ›",delegate{ExchangePage(Home);});
+        exchangeLink.Margin=new Thickness(0,0,14,0);
+        links.Children.Add(exchangeLink);
         links.Children.Add(PcMenu.Link("Все способы подключения ›", OpenWays));
         qr.Children.Add(links);
         qr.VerticalAlignment = VerticalAlignment.Center;
@@ -4031,9 +4034,73 @@ class MainWindow : Window
     void OpenPhoneSettings() { OpenDetail(new SettingsWindow(null, true, this)); }
     void OpenLog() { OpenDetail(new LogWindow(this)); }
     const string AndroidDownload = PhoneCast.Upd.Releases + "latest/download/ryadom.apk";
-void OpenExchange()
+// Один запрос показываем один раз. Повторное чтение состояния не перекрывает рабочий стол.
+    Window exchangePrompt;
+    PhoneCast.Exchange.Request shownFileRequest;
+    readonly HashSet<PhoneCast.Exchange.Request> postponed=new HashSet<PhoneCast.Exchange.Request>();
+    void CheckFileRequests()
     {
-        var page=PcMenu.Page("Обмен файлами",OpenSettings);
+        if(Core.Shot || Core.Test) return;
+        if(!PhoneCast.Exchange.Waiting && exchangePrompt==null && postponed.Count==0) return;
+        var rows=PhoneCast.Exchange.PendingForDesktop();
+        postponed.RemoveWhere(delegate(PhoneCast.Exchange.Request r){return !rows.Contains(r);});
+        bool visible=PhoneCast.Svc.DeskName=="Default" && !PhoneCast.Svc.LocalPause;
+        if(exchangePrompt!=null && (!visible || !rows.Contains(shownFileRequest)))
+        {
+            shownFileRequest=null;
+            exchangePrompt.Close();
+        }
+        if(!visible || exchangePrompt!=null || rows.Count==0) return;
+        var ask=rows.Find(delegate(PhoneCast.Exchange.Request r){return !postponed.Contains(r);});
+        if(ask==null)return;
+        Rect area=SystemParameters.WorkArea;
+        var box=new Window {ShowActivated=false,ShowInTaskbar=false,Topmost=true,
+            WindowStartupLocation=WindowStartupLocation.Manual,ResizeMode=ResizeMode.NoResize,
+            SizeToContent=SizeToContent.Height,Title="Компьютер рядом · Файлы",
+            Background=T.Bg,Width=Math.Min(404,area.Width),MaxHeight=area.Height};
+        var body=new StackPanel{Margin=new Thickness(20,14,20,16)};
+        box.Content=new ScrollViewer{Content=body,VerticalScrollBarVisibility=ScrollBarVisibility.Auto};
+        body.Children.Add(UI.Tx("Доверять устройству?",T.Value,T.Text,true));
+        body.Children.Add(PcMenu.Description(ask.Label+" просит доступ к папке «Обмен». Сверь номер на своём устройстве."));
+        var code=UI.Tx(ask.Code,T.Title,T.Text,true);
+        code.Margin=new Thickness(0,6,0,2);body.Children.Add(code);
+        var status=PcMenu.Description("Нажми на самом ПК один раз. Дальше файлы можно отправлять и скачивать без повторных запросов.");
+        body.Children.Add(status);
+        var buttons=new WrapPanel{Margin=new Thickness(0,12,0,0)};
+        Action<bool> decide=delegate(bool allow){
+            if(allow&&PhoneCast.Inp.DrivenRemotely){
+                status.Text="Подтверди за самим ПК. Подожди четыре секунды после последнего удалённого нажатия.";return;
+            }
+            try{
+                PhoneCast.Exchange.Permit(ask,allow);
+                shownFileRequest=null;box.Close();
+            }
+            catch{status.Text="Запрос истёк или недоступен. Открой «Файлы» ещё раз.";}
+        };
+        var ok=PcMenu.Button("Доверять",true,delegate{decide(true);});
+        ok.Margin=new Thickness(0,0,8,4);ok.IsEnabled=false;
+        buttons.Children.Add(ok);
+        buttons.Children.Add(PcMenu.Button("Отклонить",false,delegate{decide(false);}));
+        body.Children.Add(buttons);
+        var delay=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(750)};
+        delay.Tick+=delegate {delay.Stop();ok.IsEnabled=true;};
+        box.SizeChanged+=delegate {
+            box.Left=Math.Max(area.Left,area.Right-box.ActualWidth-16);
+            box.Top=Math.Max(area.Top,area.Bottom-box.ActualHeight-16);
+        };
+        box.Closed+=delegate{
+            delay.Stop();
+            if(shownFileRequest==ask)postponed.Add(ask);
+            shownFileRequest=null;exchangePrompt=null;
+        };
+        shownFileRequest=ask;exchangePrompt=box;
+        box.Show();delay.Start();
+    }
+
+    void OpenExchange(){ExchangePage(OpenSettings);}
+    void ExchangePage(Action back)
+    {
+        var page=PcMenu.Page("Обмен файлами",back);
         var info=new StackPanel();
         info.Children.Add(PcMenu.Description("Положи сюда файлы для других устройств. Сюда же попадут отправленные на этот компьютер файлы. Остальные папки в приложении не видны."));
         var status=PcMenu.Description("");
@@ -4044,13 +4111,14 @@ void OpenExchange()
         open.HorizontalAlignment=HorizontalAlignment.Left;open.Margin=new Thickness(0,12,0,4);
         info.Children.Add(open);info.Children.Add(status);
         PcMenu.Section(page,"На этом компьютере",Card(info));
+        var requests=new StackPanel();
         var devices=new StackPanel();
-        PcMenu.Section(page,"Доступ к папке",new Border { Child=devices });
-        var instructions=PcMenu.Description("На другом устройстве открой «Файлы» в карточке этого ПК. Сверь номер запроса и разреши обмен один раз. После этого устройство сможет скачивать и добавлять файлы без подтверждения на ПК.");
-        page.Children.Add(instructions);
+        PcMenu.Section(page,"Запросы на обмен",new Border{Child=requests});
+        PcMenu.Section(page,"Доверенные устройства",new Border{Child=devices});
+        page.Children.Add(PcMenu.Description("Доверие открывает только папку «Обмен». Удаление из списка остановит передачу. Доступ к экрану настраивается отдельно в разделе «Вход и устройства»."));
         string last=null;
         var timer=new DispatcherTimer {Interval=TimeSpan.FromSeconds(2)};
-        Action update=delegate {
+        Action update=null;update=delegate {
             try
             {
                 var items=PhoneCast.Exchange.Devices();
@@ -4058,28 +4126,33 @@ void OpenExchange()
                 foreach(var item in items) keys.Append(item.Id).Append(item.Allowed).Append(item.Until.Ticks);
                 if(last==keys.ToString()) return;
                 last=keys.ToString();
-                devices.Children.Clear();
-                if(items.Count==0) devices.Children.Add(Card(PcMenu.Description("Пока нет запросов и разрешённых устройств")));
+                devices.Children.Clear();requests.Children.Clear();
+                if(!items.Exists(delegate(PhoneCast.Exchange.Request x){return !x.Allowed;}))
+                    requests.Children.Add(Card(PcMenu.Description("Новых запросов нет. Открой «Файлы» на другом устройстве, чтобы добавить его.")));
+                if(!items.Exists(delegate(PhoneCast.Exchange.Request x){return x.Allowed;}))
+                    devices.Children.Add(Card(PcMenu.Description("Доверенных устройств пока нет.")));
                 foreach(var entry in items)
                 {
                     var request=entry;
                     var line=new StackPanel();
-                    line.Children.Add(PcMenu.Description((entry.Allowed?"Разрешено":"Запрос")+" · "+entry.Label+" · "+entry.Code));
+                    line.Children.Add(PcMenu.Description(entry.Label));
+                    line.Children.Add(PcMenu.Description((entry.Allowed?"Номер устройства · ":"Сверь номер · ")+entry.Code));
                     var buttons=new WrapPanel {Margin=new Thickness(0,8,0,0)};
                     Action<bool> save=delegate(bool allow){
+                        if(allow&&PhoneCast.Inp.DrivenRemotely){status.Text="Подтверди за самим ПК. Подожди четыре секунды после последнего удалённого нажатия.";return;}
                         try {PhoneCast.Exchange.Permit(request,allow);last=null;status.Text=allow?"Доступ к папке разрешён":"Доступ закрыт";}
-                        catch {status.Text="Не удалось сохранить разрешение. Открой «Файлы» на устройстве ещё раз.";}
-                        timer.Stop();timer.Start();
+                        catch {status.Text="Запрос изменился. Сверь список устройств перед подтверждением.";}
+                        timer.Stop();page.Dispatcher.BeginInvoke(new Action(delegate{if(page.IsLoaded){update();timer.Start();}}));
                     };
                     if(!entry.Allowed)
                     {
-                        var yes=PcMenu.Button("Разрешить обмен",true,delegate{save(true);});
+                        var yes=PcMenu.Button("Доверять",true,delegate{save(true);});
                         yes.Margin=new Thickness(0,0,8,4);buttons.Children.Add(yes);
                     }
-                    buttons.Children.Add(PcMenu.Button(entry.Allowed?"Отозвать доступ":"Отклонить",false,delegate{save(false);}));
+                    buttons.Children.Add(PcMenu.Button(entry.Allowed?"Убрать из доверенных":"Отклонить",false,delegate{save(false);}));
                     line.Children.Add(buttons);
                     var row=Card(line);row.Margin=new Thickness(0,0,0,8);
-                    devices.Children.Add(row);
+                    (entry.Allowed?devices:requests).Children.Add(row);
                 }
             }
             catch {status.Text="Для обмена нужен вход в Windows и доступ к папке профиля.";}
@@ -4278,7 +4351,7 @@ void OpenExchange()
         botSt = PcMenu.Description("");
         updateSummary = PcMenu.Description("Версия " + PhoneCast.Upd.Version + " · Автообновление и записи о работе");
         PcMenu.Section(settingsPage, "Доступ к компьютеру", PcMenu.List(
-            PcMenu.Item(PcMenu.Icon.Folder, "Обмен файлами", "Открыть папку и разрешить доступ устройствам", OpenExchange),
+            PcMenu.Item(PcMenu.Icon.Folder, "Обмен файлами", "Папка «Обмен» и доверенные устройства", OpenExchange),
             PcMenu.Item(PcMenu.Icon.Lock, "Вход и устройства", "Пароль, аутентификатор и доверенные устройства", OpenGate),
             PcMenu.Item(PcMenu.Icon.Network, "Сеть и подключение", "Домашняя сеть, белый IP и свой VPS", delegate { Navigate(netPage); })));
         PcMenu.Section(settingsPage, "Экран и управление", PcMenu.List(
@@ -4367,6 +4440,7 @@ void OpenExchange()
     {
         bool hidden = !IsVisible || WindowState == WindowState.Minimized;
         PhoneCast.Upd.Tick(hidden && IsEnabled, UpdateInUse);
+        try{CheckFileRequests();}catch{ /* Список доступен из настроек. */ }
         if (!hidden && downloadPage != null && pages.Content == downloadPage) ShowInst();
         if (!hidden) RefreshUpdate();
         // Окно спрятано к часам или свёрнуто (П-30): перерисовывать некому.
@@ -23105,6 +23179,32 @@ static class Exchange
         }
         return list;
     }
+    // Личность определяется пропуском, ключом приложения и профилем Windows.
+    // Название присылает сам клиент. Оно нужно только для отображения.
+    static string DeviceLabel(string head)
+    {
+        string agent=Srv.Hdr(head,"user-agent");
+        string kind=agent.Contains("RyadomWin/")?"Windows":agent.Contains("RyadomIOS/")?"iPhone или iPad":"Android";
+        string value=Srv.Hdr(head,"x-ryadom-device");
+        if(value.Length==0||value.Length>192) return kind;
+        try{
+            string name=utf.GetString(Convert.FromBase64String(value)).Trim();
+            if(name.Length<1||name.Length>40) return kind;
+            foreach(char ch in name)
+                if(!Char.IsLetterOrDigit(ch)&&" ._()+-".IndexOf(ch)<0) return kind;
+            return kind+" · "+name;
+        }catch{return kind;}
+    }
+    internal static bool Waiting {get{lock(sync)return pending.Count!=0;}}
+    internal static List<Request> PendingForDesktop()
+    {
+        var list=new List<Request>();
+        if(!Waiting) return list;
+        string sid=AsUser(delegate(string id,string path){return id;});
+        lock(sync) foreach(var p in pending.Values)
+            if(p.User==sid && p.Until>DateTime.UtcNow) list.Add(p);
+        return list;
+    }
     internal static List<Request> Devices()
     {
         string sid=AsUser(delegate(string id,string path){return id;});
@@ -23127,7 +23227,16 @@ static class Exchange
         lock(sync)
         {
             Request active;
-            if(value) Need(pending.TryGetValue(device.Id,out active)&&active==device&&device.Until>DateTime.UtcNow,"Открой «Файлы» на устройстве ещё раз");
+            if(value)Need(!Inp.DrivenRemotely && Svc.DeskName=="Default" && !Svc.LocalPause,"Подтверди за самим ПК, пока им не управляют удалённо.");
+            if(value||!device.Allowed)
+            {
+                bool current=pending.TryGetValue(device.Id,out active)&&active==device&&device.Until>DateTime.UtcNow;
+                Need(current,"Открой «Файлы» на устройстве ещё раз");
+            }
+            else
+            {
+                Need(Grants(device.User).Exists(delegate(Request r){return r.Id==device.Id;}),"Разрешение уже отозвано");
+            }
             var lines=File.Exists(Rights)?new List<string>(File.ReadAllLines(Rights,Encoding.UTF8)):new List<string>();
             string prefix=device.User+"\t"+device.Id+"\t";
             lines.RemoveAll(delegate(string line){return line.StartsWith(prefix,StringComparison.Ordinal);});
@@ -23247,13 +23356,13 @@ static class Exchange
                     if(denied.TryGetValue(key,out until)&&until>DateTime.UtcNow) throw new Problem("ПК отозвал доступ к папке обмена");
                     Need(cmd[0]=="list","Доступ к папке закрыт");
                     Request ask;
-                    if(!pending.TryGetValue(key,out ask))
+                    if(!pending.TryGetValue(key,out ask)||ask.Until<=DateTime.UtcNow)
                     {
+                        pending.Remove(key);
                         Need(pending.Count<12,"Слишком много запросов. Повтори через пару минут");
-                        ask=new Request{Id=key,User=sid,Label=Srv.Hdr(head,"user-agent").Contains("RyadomWin/")?"Windows":"Телефон"};
+                        ask=new Request{Id=key,User=sid,Label=DeviceLabel(head),Until=DateTime.UtcNow.AddMinutes(3)};
                         pending[key]=ask;
                     }
-                    ask.Until=DateTime.UtcNow.AddMinutes(3);
                     result=Answer("wait\t"+ask.Code);
                 }
                 else result=null;
@@ -33808,7 +33917,7 @@ static class Upd
 
     // Номер этой версии. Поднимать при каждой выкладке: tools\podpisat.ps1 берёт
     // его отсюда и номер не больше прошлого подписанного не подписывает.
-    public const int Version = 77;
+    public const int Version = 78;
 
     static bool Verify(byte[] data, byte[] sg, string pub)
     {

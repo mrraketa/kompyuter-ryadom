@@ -28,12 +28,12 @@ final class PanelPrefs {
         STATS("Статистика",R.drawable.ic_chart), PAD("Геймпад",R.drawable.ic_gamepad),
         COPY("Ctrl+C",R.drawable.ic_copy), PASTE("Ctrl+V",R.drawable.ic_paste),
         DESKTOP("Рабочий стол",R.drawable.ic_desktop), FILL("Масштаб",R.drawable.ic_maximize),
-        MENU("Ещё",R.drawable.ic_dots);
+        FILES("Файлы",R.drawable.ic_folder), MENU("Ещё",R.drawable.ic_dots);
         final String label;
         final int icon;
         Action(String label,int icon){this.label=label;this.icon=icon;}
     }
-    private static final String DEFAULT="KEYBOARD,RIGHT,WIN,TAB,SOUND";
+    private static final String DEFAULT="KEYBOARD,RIGHT,WIN,TAB,SOUND,FILES";
     static final int LIMIT=7;
     static int style(Store s) {
         long value=s.lnum(STYLE, BUTTON);

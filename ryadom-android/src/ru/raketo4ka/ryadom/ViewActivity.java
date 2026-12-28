@@ -444,6 +444,37 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
 
     private final Runnable endFileSession=()->{if(!started&&session!=null)disconnect();};
     private ExchangeSheet fileSheet;
+    private android.widget.TextView fileChip;
+    private void openFiles(){
+        closePanels();
+        if(fileSheet!=null&&fileSheet.reopen())return;
+        List<Url> routes=new ArrayList<>(urls);
+        Session current=session;
+        if(current!=null&&!current.waitingLan()){
+            Url first=current.url();routes.remove(first);routes.add(0,first);
+        }
+        fileSheet=new ExchangeSheet(this,routes,token,pcName);
+    }
+    void fileStatus(String text){
+        if(root==null||isFinishing()||isDestroyed())return;
+        if(text==null){
+            if(fileChip!=null)fileChip.setVisibility(View.GONE);
+            return;
+        }
+        if(fileChip==null){
+            fileChip=Ui.text(this,"",14,0xffffffff,true);
+            int u=Ui.dp(this,8);
+            fileChip.setPadding(2*u,u,2*u,u);
+            fileChip.setBackground(Ui.round(0xee18558b,u*3));
+            fileChip.setMaxLines(2);
+            fileChip.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            fileChip.setOnClickListener(v->openFiles());
+            FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(-2,-2,android.view.Gravity.TOP|android.view.Gravity.CENTER_HORIZONTAL);
+            lp.topMargin=5*u;lp.leftMargin=lp.rightMargin=3*u;
+            root.addView(fileChip,lp);
+        }
+        fileChip.setText(text);fileChip.setVisibility(View.VISIBLE);fileChip.bringToFront();
+    }
     @Override protected void onActivityResult(int request,int result,android.content.Intent data) {
         super.onActivityResult(request,result,data);
         if(fileSheet!=null)fileSheet.result(request,result,data);
@@ -1216,6 +1247,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
             case TAB: cmd("c=v&k=9&m=a");break;
             case ESC: key(Keys.ESC);break;
             case SOUND: toggleSound();break;
+            case FILES: openFiles();break;
             case FN: if(kbWanted)hideKb();showFKeys();break;
             case MOUSE: openPage("Курсор и жесты");break;
             case QUALITY: openPage("Качество видео");break;
@@ -1307,15 +1339,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         link(controls,R.drawable.ic_quality,"Качество видео");
         link(controls,R.drawable.ic_cursor,"Курсор и жесты");
         link(controls,R.drawable.ic_keyboard,"Клавиши и буфер обмена");
-        MenuUi.row(controls,R.drawable.ic_folder,"Файлы",()->{
-            List<Url> routes=new ArrayList<>(urls);
-            Session current=session;
-            if(current!=null&&!current.waitingLan()){
-                Url first=current.url();routes.remove(first);routes.add(0,first);
-            }
-            if(fileSheet!=null)fileSheet.close();
-            fileSheet=new ExchangeSheet(this,routes,token,pcName);
-        });
+        MenuUi.row(controls,R.drawable.ic_folder,"Файлы",this::openFiles);
         link(controls,R.drawable.ic_mic,"Звук и микрофон");
         link(controls,R.drawable.ic_gamepad,"Геймпад");
         moreStats=MenuUi.row(controls,R.drawable.ic_chart,"Статистика",this::toggleStats);

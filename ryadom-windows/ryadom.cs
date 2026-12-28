@@ -565,6 +565,7 @@ static class Tabler
                                    "M9 5a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v14a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1l0 -14 M4 20h14";
     public const string Maximize = "M4 8v-2a2 2 0 0 1 2 -2h2 M4 16v2a2 2 0 0 0 2 2h2 M16 4h2a2 2 0 0 1 2 2v2 M16 20h2a2 2 0 0 0 2 -2v-2";
     public const string Minimize = "M15 19v-2a2 2 0 0 1 2 -2h2 M15 5v2a2 2 0 0 0 2 2h2 M5 15h2a2 2 0 0 1 2 2v2 M5 9h2a2 2 0 0 0 2 -2v-2";
+    public const string FolderIcon = "M3 6 Q3 4 5 4 H10 L13 7 H19 Q21 7 21 9 V18 Q21 20 19 20 H5 Q3 20 3 18 Z M3 10 H21";
     public const string Clipboard = "M9 5h-2a2 2 0 0 0 -2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2 -2v-12a2 2 0 0 0 -2 -2h-2 " +
                                     "M9 5a2 2 0 0 1 2 -2h2a2 2 0 0 1 2 2a2 2 0 0 1 -2 2h-2a2 2 0 0 1 -2 -2";
     public const string ShieldLock = "M12 3a12 12 0 0 0 8.5 3a12 12 0 0 1 -8.5 15a12 12 0 0 1 -8.5 -15a12 12 0 0 0 8.5 -3 " +
@@ -1503,7 +1504,7 @@ static class Http
         using(Stream s=router==null?Net.Open(u,15000,out socket):FileFrames.Open(router,u,token))
         {
             byte[] head=Encoding.ASCII.GetBytes("POST /exchange HTTP/1.1\r\nHost: "+u.HostHeader()+
-                "\r\nUser-Agent: RyadomWin/"+Program.Version+"\r\nContent-Type: application/octet-stream\r\nCookie: t="+token+
+                "\r\nUser-Agent: RyadomWin/"+Program.Version+"\r\nX-Ryadom-Device: "+Convert.ToBase64String(Encoding.UTF8.GetBytes(Environment.MachineName))+"\r\nContent-Type: application/octet-stream\r\nCookie: t="+token+
                 "\r\nContent-Length: "+body.Length+"\r\nConnection: close\r\n\r\n");
             s.Write(head,0,head.Length);s.Write(body,0,body.Length);s.Flush();
             InBuf input=new InBuf(s); Resp r=new Resp();
@@ -8133,9 +8134,21 @@ sealed class FileRemote
         if(address.Tls) router=address;
         return new Url(true,address.Host,address.Port,pin);
     }
+    string activeHeader;
+    bool checkingPause;
     void Check()
     {
-        while(Paused&&!Cancelled) Thread.Sleep(80);
+        long at=Clock.Ms;
+        while(Paused&&!Cancelled&&!checkingPause)
+        {
+            Thread.Sleep(80);
+            if(activeHeader==null||Cancelled||Clock.Ms-at<60000)continue;
+            checkingPause=true;
+            try{
+                if(!Text(Call(activeHeader)).StartsWith("at\t"))throw new Denied("Передача на ПК завершена. Повтори отправку.");
+            }finally{checkingPause=false;}
+            at=Clock.Ms;
+        }
         if(Cancelled) throw new OperationCanceledException();
     }
     static string Text(byte[] b)
@@ -8187,12 +8200,17 @@ sealed class FileRemote
                 string value=Text(b);
                 if(value=="busy") {reason="Компьютер занят другими передачами";continue;}
                 if(value.StartsWith("err\t")) throw new Denied(value.Substring(4));
-                if(value.StartsWith("wait\t")) throw new Denied("Первый обмен. На ПК открой «Настройки → Обмен файлами». Сверь номер "+value.Substring(5)+" и разреши обмен. Затем нажми «Обновить».");
+                if(value.StartsWith("wait\t"))
+                {
+                    Waiting=value.Substring(5);
+                    throw new Denied("Сверь номер "+Waiting+" и нажми «Доверять» на самом ПК. Запрос также есть в настройках обмена. Папка откроется сама.");
+                }
                 return b;
             }
             catch(Denied){throw;}
             catch(Exception e)
             {
+                if(KeyMismatchException.In(e))throw new Denied("Не совпал ключ ПК. Проверь адрес и заново отсканируй QR-код с компьютера.");
                 if(!(e is IOException||e is SocketException||e is AuthenticationException)) throw;
                 if(attempt>0||addresses.Count>1) selected=null;
                 reason="Связь прервалась. Проверь подключение к ПК";
@@ -8200,8 +8218,10 @@ sealed class FileRemote
         }
         throw new Denied(reason);
     }
+    public string Waiting;
     public List<Entry> List()
     {
+        Waiting=null;
         string[] rows=Text(Call("list")).Split('\n');
         if(rows[0]!="list"||rows.Length>1001) throw new Denied("Не удалось получить список файлов");
         var result=new List<Entry>();
@@ -8232,8 +8252,9 @@ sealed class FileRemote
         try
         {
             Check();
-            if(Text(Call((send?"send":"get")+"\t"+id+"\t"+B64(name)+"\t"+length))!="at\t0") throw new Denied("ПК не открыл файл");
-            active=true;
+            string header=(send?"send":"get")+"\t"+id+"\t"+B64(name)+"\t"+length;
+            if(Text(Call(header))!="at\t0") throw new Denied("ПК не открыл файл");
+            active=true;activeHeader=header;
             using(var hash=Crypto.SHA256.Create())
             {
                 byte[] data=send?new byte[Block]:null;
@@ -8267,7 +8288,7 @@ sealed class FileRemote
                 return Name(ack.Substring(5));
             }
         }
-        finally {if(active) try { Call("cancel\t"+id); } catch {}}
+        finally {activeHeader=null;if(active) try { Call("cancel\t"+id); } catch {}}
     }
 }
 
@@ -8280,7 +8301,23 @@ sealed class ExchangePanel : StackPanel
     readonly ProgressBar progress=new ProgressBar{Minimum=0,Maximum=100,Height=5,Margin=new Thickness(0,8,0,8)};
     readonly string recipient;
     readonly List<string> paths=new List<string>();
-    bool busy,closed,ready;
+    bool busy,ready,movingNow;
+    volatile bool closed;
+    string[] offered;
+    public Action<string> Update;
+    public void Offer(string[] files)
+    {
+        if(files==null||files.Length==0||closed)return;
+        if(movingNow){status.Text="Дождись окончания передачи и добавь файлы ещё раз.";return;}
+        if(busy||!ready){
+            var combined=new List<string>(offered??new string[0]);
+            foreach(var item in files)if(!combined.Contains(item))combined.Add(item);
+            if(combined.Count+paths.Count>100){status.Text="До 100 файлов за раз. Предыдущий выбор сохранён.";return;}
+            offered=combined.ToArray();selection.Text="Выбрано файлов · "+(combined.Count+paths.Count)+". После подключения проверь список и нажми «Отправить».";return;}
+        Select(files);
+    }
+    public void Finish(){closed=true;remote.Cancelled=true;}
+    void Report(string text){if(Update!=null)Update(text);}
     static string Size(long n)
     {
         return n<1024?n+" Б":n<1048576?(n/1024.0).ToString("0.#")+" КБ":(n/1048576.0).ToString("0.##")+" МБ";
@@ -8298,12 +8335,12 @@ sealed class ExchangePanel : StackPanel
         note.Margin=new Thickness(0,6,0,12);
         Children.Add(note);return note;
     }
-    public ExchangePanel(Pc pc,List<Url> order,Action back)
+    public ExchangePanel(Pc pc,List<Url> order,Action back,bool stream=false)
     {
         remote=new FileRemote(order,pc.Token);
         recipient=String.IsNullOrWhiteSpace(pc.Name)?"Компьютер":pc.Name;
         Margin=new Thickness(24,18,24,24);MaxWidth=720;Background=T.Bg;
-        Children.Add(UI.Link("Назад",T.Body,back));
+        Children.Add(UI.Link(stream?"К трансляции":"Назад",T.Body,back));
         var title=UI.Tx("Файлы · "+recipient,T.Title,T.Text,true);
         title.TextWrapping=TextWrapping.Wrap;title.TextTrimming=TextTrimming.None;title.Margin=new Thickness(0,14,0,0);Children.Add(title);
         selection=Note("Выбери файлы или перетащи их сюда. Сначала покажем, что уйдёт в папку «Обмен».");
@@ -8329,36 +8366,43 @@ sealed class ExchangePanel : StackPanel
         AllowDrop=true;
         DragOver+=delegate(object sender,DragEventArgs e) {e.Effects=!busy&&ready&&e.Data.GetDataPresent(DataFormats.FileDrop)?DragDropEffects.Copy:DragDropEffects.None;e.Handled=true;};
         Drop+=delegate(object sender,DragEventArgs e){e.Handled=true;if(!busy&&e.Data.GetDataPresent(DataFormats.FileDrop)) Select((string[])e.Data.GetData(DataFormats.FileDrop));};
-        Loaded+=delegate { if(!closed&&!busy) Refresh(""); };
-        Unloaded+=delegate {closed=true;remote.Cancelled=true;};
+        Loaded+=delegate { if(!closed&&!busy&&!ready) Refresh(""); };
+        if(!stream)Unloaded+=delegate {Finish();};
         State(false,false);
     }
     void Select(string[] files)
     {
         if(busy||!ready||files==null||files.Length==0) return;
-        paths.Clear();
+        var combined=new List<string>(paths);
         long size=0;
         try
         {
             foreach(string path in files)
             {
-                var item=new FileInfo(path);
-                if(!item.Exists||(item.Attributes&FileAttributes.ReparsePoint)!=0||files.Length>100) throw new IOException();
-                size+=item.Length;paths.Add(path);
+                if(String.IsNullOrWhiteSpace(path)||path.StartsWith(@"\\")||!Path.IsPathRooted(path))throw new IOException();
+                if(!combined.Exists(delegate(string other){return String.Equals(other,path,StringComparison.OrdinalIgnoreCase);}))combined.Add(path);
+                if(combined.Count>100) throw new IOException();
             }
+            foreach(string path in combined)
+            {
+                var item=new FileInfo(path);
+                if(!item.Exists||(item.Attributes&FileAttributes.ReparsePoint)!=0) throw new IOException();
+                size+=item.Length;
+            }
+            paths.Clear();paths.AddRange(combined);
             selection.Text="В «Обмен» на "+recipient+" · "+Size(size)+"\n"+string.Join("\n",Array.ConvertAll(paths.ToArray(),Path.GetFileName));
         }
-        catch {paths.Clear();selection.Text="Выбери до 100 обычных файлов без папок и ссылок.";}
+        catch {status.Text="Выбери до 100 обычных файлов без папок и ссылок.";selection.Text=paths.Count>0?string.Join("\n",Array.ConvertAll(paths.ToArray(),Path.GetFileName)):"Файлы не выбраны.";}
         State(false,false);
     }
     void State(bool running,bool moving)
     {
-        busy=running;
+        busy=running;movingNow=moving;
         choose.IsEnabled=!running&&ready;
         rows.IsEnabled=!running&&ready&&paths.Count==0;
         refresh.IsEnabled=!running;
         refresh.SetText(paths.Count>0?"Снять выбор":"Обновить");
-        send.Visibility=paths.Count>0&&!running?Visibility.Visible:Visibility.Collapsed;
+        send.Visibility=paths.Count>0&&!running&&ready?Visibility.Visible:Visibility.Collapsed;
         pause.Visibility=stop.Visibility=progress.Visibility=moving?Visibility.Visible:Visibility.Collapsed;
         progress.Value=0; pause.SetText("Пауза");
     }
@@ -8372,7 +8416,7 @@ sealed class ExchangePanel : StackPanel
             catch(Exception e)
             {
                 string why=e is OperationCanceledException?"Передача отменена":e is FileRemote.Denied?e.Message:"Не удалось завершить передачу. Проверь сеть и место на диске.";
-                done=delegate {status.Text=why;rows.Children.Clear();};
+                done=delegate {status.Text=why;rows.Children.Clear();Report(why);};
             }
             if(!Dispatcher.HasShutdownStarted) Dispatcher.BeginInvoke(new Action(delegate{
                 if(closed)return;
@@ -8410,9 +8454,30 @@ sealed class ExchangePanel : StackPanel
         if(busy||closed)return;
         ready=false;
         Job("Открываю папку…",false,delegate{
-            var files=remote.List();
+            List<FileRemote.Entry> files;
+            var watch=Stopwatch.StartNew();
+            string previous=null;
+            while(true)
+            {
+                if(closed)throw new OperationCanceledException();
+                try{files=remote.List();break;}
+                catch(FileRemote.Denied e)
+                {
+                    if(remote.Waiting==null)throw;
+                    if(watch.ElapsedMilliseconds>=180000)throw new FileRemote.Denied("Подтверждение не получено. Нажми «Обновить», чтобы проверить ещё раз.");
+                    if(previous!=remote.Waiting)
+                    {
+                        previous=remote.Waiting;string hint=e.Message,code=remote.Waiting;
+                        Dispatcher.BeginInvoke(new Action(delegate{if(!closed){status.Text=hint;Report("Сверь номер "+code+" на ПК");}}));
+                    }
+                    for(int w=0;w<20&&!closed;w++)Thread.Sleep(100);
+                }
+            }
             return delegate {
-                ready=true;State(false,false);rows.Children.Clear();status.Text=msg.Length>0?msg:files.Count==0?"Папка пуста":"Выбери файл, чтобы скачать его на этот компьютер.";
+                ready=true;State(false,false);
+                if(offered!=null){Select(offered);offered=null;}
+                Report(msg.Length>0?msg:"Папка обмена открыта");
+                rows.Children.Clear();status.Text=msg.Length>0?msg:files.Count==0?"Папка пуста":"Выбери файл, чтобы скачать его на этот компьютер.";
                 foreach(var item in files)
                 {
                     var entry=item;
@@ -10570,7 +10635,7 @@ sealed class ViewUi : Grid, IFrameTarget
     readonly TextBlock plaqueTx, plaqueSub, plaqueWhy, hintTx, statsTx;
     readonly Viewbox plaqueSpin;
     readonly TranslateTransform barT = new TranslateTransform();
-    public readonly DBtn BSound, BMic, BCapture, BKeys, BPad, BCad, BClip, BStats, BFull, BOff, BUpd, BRestart, BQuality;
+    public readonly DBtn BSound, BMic, BCapture, BKeys, BPad, BCad, BFiles, BClip, BStats, BFull, BOff, BUpd, BRestart, BQuality;
     /// «Отключиться» на самой плашке: пока картинки нет, панель спрятана.
     public readonly DBtn BPlaqueOff;
     readonly Border updMenu = new Border(), qMenu = new Border();
@@ -10757,7 +10822,8 @@ sealed class ViewUi : Grid, IFrameTarget
         Sep(row, new Thickness(4, 0, 4, 0));
         BCad = Add(row, new DBtn("Ctrl+Alt+Del", false), "Послать Ctrl+Alt+Del компьютеру", Tabler.ShieldLock, null);
         // Общий буфер текста (идея из TwinDesk, код свой): щелчок — меню из двух пунктов.
-        BClip = Add(row, new DBtn("Файлы и текст", false), "Папка обмена и буфер текста", Tabler.Clipboard, null);
+        BFiles = Add(row, new DBtn("Файлы", false), "Открыть обмен или перетащить файлы на трансляцию", Tabler.FolderIcon, null);
+        BClip = Add(row, new DBtn("Буфер", false), "Буфер текста", Tabler.Clipboard, null);
         Sep(row, new Thickness(4, 0, 4, 0));
         BOff = Add(row, new DBtn("Отключиться", true), null, Tabler.PlugX, null);
         bar.Child = row;
@@ -11086,7 +11152,7 @@ sealed class ViewUi : Grid, IFrameTarget
     // Одна отметка проходит те же ступени: подпись, пока помещается.
     void BarLevel(int lvl)
     {
-        BCad.Compact = BClip.Compact = BStats.Compact = BFull.Compact = lvl >= 1;
+        BCad.Compact = BFiles.Compact = BClip.Compact = BStats.Compact = BFull.Compact = lvl >= 1;
         BKeys.Compact = BCapture.Compact = BPad.Compact = lvl >= 2;
         BSound.Compact = BOff.Compact = lvl >= 3;
         BQuality.Compact = lvl >= 4;
@@ -11723,6 +11789,19 @@ sealed class ViewWin : Window, ISessionListener
         };
         ui.BCad.Clicked += delegate { Cmd("c=v&k=46&m=ca"); ui.Hint("Ctrl+Alt+Del отправлено", 1800); };
         ui.BClip.Clicked += delegate { ClipMenu(); };
+        ui.BFiles.Clicked += delegate { OpenSessionFiles(null); };
+        AllowDrop=true;
+        PreviewDragOver+=delegate(object from,DragEventArgs e){
+            if(!e.Data.GetDataPresent(DataFormats.FileDrop))return;
+            e.Handled=true;e.Effects=ses==null?DragDropEffects.None:DragDropEffects.Copy;
+        };
+        PreviewDrop+=delegate(object from,DragEventArgs e){
+            if(!e.Data.GetDataPresent(DataFormats.FileDrop))return;
+            e.Handled=true;
+            try{OpenSessionFiles((string[])e.Data.GetData(DataFormats.FileDrop));}
+            catch{ui.Hint("Не удалось добавить файлы. Открой «Файлы» и выбери их вручную.",3000);}
+        };
+        Closed+=delegate{if(filePanel!=null)filePanel.Finish();};
         ui.BPad.Clicked += PadToggle;
         // Режим меняет компьютер и отвечает 0xB2. Не ответил — программа там
         // старая и геймпада не знает: сказать, а не молча ничего не делать.
@@ -12410,6 +12489,30 @@ sealed class ViewWin : Window, ISessionListener
     }
 
     // Меню буфера: текст ноутбука → в буфер компьютера, и обратно (/clip).
+    Window fileWindow;
+    ExchangePanel filePanel;
+    void OpenSessionFiles(string[] paths)
+    {
+        if(ses==null){ui.Hint("Дождись подключения к ПК",2200);return;}
+        if(fileWindow==null)
+        {
+            var window=new Window {Owner=this,WindowStartupLocation=WindowStartupLocation.CenterOwner,MinWidth=380,MinHeight=350};
+            UI.Setup(window,"Компьютер рядом · Файлы",570,570);
+            var addresses=new List<Url>(urls);
+            addresses.Remove(ses.Url);addresses.Insert(0,ses.Url);
+            var body=new ExchangePanel(pc,addresses,delegate{window.Hide();Activate();},true);
+            body.Update=delegate(string info) {
+                if(!window.IsVisible && IsVisible)ui.Hint(info,4000);
+                ui.BFiles.Tip=info;
+            };
+            window.Content=new ScrollViewer{Content=body,VerticalScrollBarVisibility=ScrollBarVisibility.Auto};
+            window.Closed+=delegate {body.Finish();fileWindow=null;filePanel=null;};
+            fileWindow=window;filePanel=body;
+        }
+        filePanel.Offer(paths);
+        fileWindow.Show();fileWindow.WindowState=WindowState.Normal;fileWindow.Activate();
+    }
+
     void ClipMenu()
     {
         ContextMenu m = new ContextMenu();
@@ -12462,18 +12565,6 @@ sealed class ViewWin : Window, ISessionListener
                 }));
             });
         };
-        var files=new MenuItem{Header="Файлы · открыть папку обмена"};
-        files.Click+=delegate {
-            if(ses==null)return;
-            var window=new Window {Owner=this,WindowStartupLocation=WindowStartupLocation.CenterOwner,MinWidth=380,MinHeight=350};
-            UI.Setup(window,"Компьютер рядом · Файлы",570,570);
-            var addresses=new List<Url>(urls);
-            addresses.Remove(ses.Url);addresses.Insert(0,ses.Url);
-            var body=new ExchangePanel(pc,addresses,delegate{window.Close();});
-            window.Content=new ScrollViewer{Content=body,VerticalScrollBarVisibility=ScrollBarVisibility.Auto};
-            window.Show();
-        };
-        m.Items.Add(files);m.Items.Add(new Separator());
         m.Items.Add(to);
         m.Items.Add(from);
         m.PlacementTarget = ui.BClip;
@@ -13256,7 +13347,7 @@ static class Program
 {
     // Номер версии живёт только здесь: СОБРАТЬ.bat берёт его отсюда для
     // ryadom-pc.json, а по json программа на ноутбуке узнаёт, что пора обновиться.
-    public const int Version = 40;
+    public const int Version = 41;
     internal static bool InHost;
 
     /// Куда класть записку о подмене (Upd) и журнал окна просмотра. null — к настройкам.

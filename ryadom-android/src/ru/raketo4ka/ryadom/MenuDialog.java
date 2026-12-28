@@ -108,6 +108,17 @@ final class MenuDialog extends Dialog {
         return this;
     }
 
+    private Runnable minimize;
+    MenuDialog minimize(String label,Runnable run) {
+        minimize=run;
+        button(label,false,null).setOnClickListener(v->run.run());
+        return this;
+    }
+    @Override public void cancel() {
+        if(minimize!=null){minimize.run();return;}
+        super.cancel();
+    }
+
     MenuDialog close(String label) {
         button(label, false, null);
         return this;

@@ -41,6 +41,7 @@ final class ExchangeSheet {
     }
     ExchangeSheet(Activity a,List<Url> urls,String token,String pc){
         owner=a;
+        Exchange.deviceName=android.os.Build.MODEL==null?"":android.os.Build.MODEL;
         client=new Exchange(urls,token);
         recipient=pc==null||pc.trim().isEmpty()?"Компьютер":pc;
         LinearLayout body=MenuUi.column(a);
@@ -66,18 +67,46 @@ final class ExchangeSheet {
         });
         MenuUi.section(body,"Папка «Обмен»");
         files=MenuUi.card(body);
-        dialog=new MenuDialog(a,R.drawable.ic_folder,"Файлы · "+recipient).content(body).close("Закрыть");
+        dialog=new MenuDialog(a,R.drawable.ic_folder,"Файлы · "+recipient).content(body);
+        if(a instanceof ViewActivity)dialog.minimize("К трансляции",this::hide);
+        else dialog.close("Закрыть");
         dialog.setOnDismissListener(ignored->dispose());
         dialog.setCanceledOnTouchOutside(false);
         dialog.open();
         list("");
     }
     private void pauseText(){pause.setText(client.paused?"Продолжить":"Пауза");}
+    private boolean hidden;
+    private String notice;
+    private Runnable pendingSave;
+    private void status(String text){
+        notice=text;
+        if(hidden&&!closed)((ViewActivity)owner).fileStatus(text);
+    }
+    private void hide(){
+        if(closed)return;
+        hidden=true;dialog.hide();
+        status(notice);
+    }
+    boolean reopen(){
+        if(closed)return false;
+        if(hidden){
+            hidden=false;
+            ((ViewActivity)owner).fileStatus(null);
+            dialog.open();
+            if(pendingSave!=null){
+                Runnable run=pendingSave;pendingSave=null;run.run();
+            }
+        }
+        return true;
+    }
     private void dispose(){
+        if(owner instanceof ViewActivity)((ViewActivity)owner).fileStatus(null);
+        pendingSave=null;
         closed=true;client.cancelled=true;clearTemp();
     }
     void close(){
-        dispose();if(dialog.isShowing())dialog.dismiss();
+        dispose();dialog.dismiss();
     }
     private void clearTemp(){File f=temp;temp=null;if(f!=null)f.delete();}
     private static String size(long n){
@@ -93,37 +122,59 @@ final class ExchangeSheet {
         refresh.setText(queue.isEmpty()?"Обновить":"Снять выбор");
         send.setVisibility(!run&&!queue.isEmpty()?View.VISIBLE:View.GONE);
         files.setVisibility(run||!queue.isEmpty()?View.GONE:View.VISIBLE);
-        dialog.setCancelable(!transfer);
+        dialog.setCancelable(owner instanceof ViewActivity||!transfer);
     }
     private interface Work { Runnable run() throws IOException; }
     private void job(String message,boolean transfer,Work task){
         if(busy||closed)return;
         client.cancelled=client.paused=false;
-        render(true,transfer);state.setText(message);
+        render(true,transfer);state.setText(message);status("Файлы · "+message);
         new Thread(()->{
             Runnable after;
             try{after=task.run();}
             catch(IOException|RuntimeException e){
                 String msg=client.cancelled?"Передача отменена":e instanceof Exchange.Failure?e.getMessage():
                         "Не удалось передать файл. Проверь доступ к нему и свободное место.";
-                after=()->{files.removeAllViews();state.setText(msg);};
+                after=()->{files.removeAllViews();state.setText(msg);status("Файлы · "+msg);};
                 clearTemp();
             }
             Runnable action=after;
             owner.runOnUiThread(()->{
                 if(closed||owner.isDestroyed()||owner.isFinishing()){clearTemp();return;}
-                render(false,false);action.run();
+                render(false,false);status("Файлы · Открыть");action.run();
             });
         },"Ryadom-files").start();
+    }
+    private List<Exchange.Entry> awaitFolder() throws IOException {
+        long until=SystemClock.elapsedRealtime()+180000;
+        String prior="";
+        while(!closed){
+            try{return client.list();}
+            catch(Exchange.Failure e){
+                String code=client.waiting;
+                if(code.isEmpty())throw e;
+                if(SystemClock.elapsedRealtime()>=until)throw new Exchange.Failure("Подтверждение не получено. Нажми «Обновить», чтобы проверить ещё раз.");
+                if(!prior.equals(code)){
+                    prior=code;
+                    owner.runOnUiThread(()->{
+                        if(closed)return;
+                        state.setText(e.getMessage());status("Сверь на ПК · "+code);
+                    });
+                }
+                for(int i=0;i<20&&!closed;i++)SystemClock.sleep(100);
+            }
+        }
+        throw new InterruptedIOException();
     }
     private void list(String message){
         if(busy||closed)return;
         queue.clear();
         ready=false;
         job("Открываю папку…",false,()->{
-            List<Exchange.Entry> result=client.list();
+            List<Exchange.Entry> result=awaitFolder();
             return ()->{
                 ready=true;render(false,false);
+                status(hidden?(message.isEmpty()?"Файлы · Открыть папку":"Файлы · Отправлено"):null);
                 files.removeAllViews();
                 state.setText(!message.isEmpty()?message:result.isEmpty()?"Папка пуста. Выбери файлы на телефоне, чтобы отправить их на ПК.":"Нажми на файл, чтобы скачать его на телефон.");
                 for(Exchange.Entry e:result)
@@ -194,7 +245,7 @@ final class ExchangeSheet {
             if(now-last[0]<180&&n<total)return;
             last[0]=now;
             String label=name+"\n"+size(n)+" из "+size(total)+" · "+size(n*1000/Math.max(1,now-start))+"/с";
-            owner.runOnUiThread(()->{if(!closed&&busy){state.setText(label);progress.setProgress((int)(n*1000/Math.max(1,total)));}});
+            owner.runOnUiThread(()->{if(!closed&&busy){state.setText(label);status("Файлы · "+(n*100/Math.max(1,total))+" %");progress.setProgress((int)(n*1000/Math.max(1,total)));}});
         };
     }
     private void submit(){
@@ -227,8 +278,12 @@ final class ExchangeSheet {
                 state.setText("Копия проверена. Выбери, куда сохранить файл.");
                 Intent intent=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
                         .setType("application/octet-stream").putExtra(Intent.EXTRA_TITLE,item.name);
-                try{owner.startActivityForResult(intent,SAVE);picking=true;}
-                catch(RuntimeException e){clearTemp();state.setText("Не удалось открыть выбор папки");}
+                Runnable save=()->{
+                    try{owner.startActivityForResult(intent,SAVE);picking=true;}
+                    catch(RuntimeException e){clearTemp();state.setText("Не удалось открыть выбор папки");}
+                };
+                if(hidden){pendingSave=save;status("Файлы · Сохранить");}
+                else save.run();
             };
         });
     }
