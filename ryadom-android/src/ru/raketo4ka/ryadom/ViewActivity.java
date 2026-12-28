@@ -354,10 +354,15 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
     @Override protected void onStart() {
         super.onStart();
         started = true;
+        ui.removeCallbacks(endFileSession);
         network = new Handoff();
         screens = getSystemService(android.hardware.display.DisplayManager.class);
         if (screens != null) screens.registerDisplayListener(screenRates, ui);
-        connect();
+        if(session==null)connect();
+        else {
+            if(surfaceReady)startVideo();
+            if(soundOn)startSound();
+        }
         ui.post(statTick);
         ui.removeCallbacks(lanProbe);
         if (!training) ui.postDelayed(lanProbe, 5000);
@@ -425,10 +430,29 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         ui.removeCallbacks(lanProbe);
         listenPads(false);
         if (kbWanted) hideKb();
-        disconnect();
+        // Выбор файла временно закрывает окно. Не воспроизводим звук,
+        // не получаем видео в фоне, ненадолго сохраняем авторизованный сеанс.
+        Session current=session;
+        if(fileSheet!=null&&fileSheet.selecting()&&!isFinishing()&&current!=null){
+            stopSound();
+            VideoLink old=video;video=null;
+            if(old!=null) current.remove(old);
+            ui.removeCallbacks(endFileSession);
+            ui.postDelayed(endFileSession,30000);
+        }else disconnect();
+    }
+
+    private final Runnable endFileSession=()->{if(!started&&session!=null)disconnect();};
+    private ExchangeSheet fileSheet;
+    @Override protected void onActivityResult(int request,int result,android.content.Intent data) {
+        super.onActivityResult(request,result,data);
+        if(fileSheet!=null)fileSheet.result(request,result,data);
     }
 
     @Override protected void onDestroy() {
+        ui.removeCallbacks(endFileSession);
+        if(session!=null)disconnect();
+        if(fileSheet!=null)fileSheet.close();
         super.onDestroy();
         java.lang.ref.WeakReference<ViewActivity> w = live;
         if (w != null && w.get() == this) live = null;
@@ -1283,6 +1307,15 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         link(controls,R.drawable.ic_quality,"Качество видео");
         link(controls,R.drawable.ic_cursor,"Курсор и жесты");
         link(controls,R.drawable.ic_keyboard,"Клавиши и буфер обмена");
+        MenuUi.row(controls,R.drawable.ic_folder,"Файлы",()->{
+            List<Url> routes=new ArrayList<>(urls);
+            Session current=session;
+            if(current!=null&&!current.waitingLan()){
+                Url first=current.url();routes.remove(first);routes.add(0,first);
+            }
+            if(fileSheet!=null)fileSheet.close();
+            fileSheet=new ExchangeSheet(this,routes,token,pcName);
+        });
         link(controls,R.drawable.ic_mic,"Звук и микрофон");
         link(controls,R.drawable.ic_gamepad,"Геймпад");
         moreStats=MenuUi.row(controls,R.drawable.ic_chart,"Статистика",this::toggleStats);

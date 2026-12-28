@@ -2944,7 +2944,7 @@ class ValIcon : Panel
 // в том числе на компьютерах без Segoe Fluent Icons.
 static class PcMenu
 {
-    public enum Icon { Phone, Desktop, Lock, Network, Audio, Pad, Telegram, Power, Update, Back, Next, Eye, Hidden, Log, Download, Warning, Info, Search }
+    public enum Icon { Folder, Phone, Desktop, Lock, Network, Audio, Pad, Telegram, Power, Update, Back, Next, Eye, Hidden, Log, Download, Warning, Info, Search }
     static string Drawing(Icon kind)
     {
         switch (kind)
@@ -2952,6 +2952,7 @@ static class PcMenu
             case Icon.Warning: return "M10 4Q12 .5 14 4L22 18Q23.5 21 20 21H4Q.5 21 2 18ZM12 9V13.5M12 17V17.2";
             case Icon.Info: return "M12 2A10 10 0 1 1 11.99 2ZM12 11V17M12 7V7.25";
             case Icon.Search: return "M10 3A7 7 0 1 1 9.99 3ZM15.5 15.5L21 21";
+            case Icon.Folder: return "M3 7V5Q3 3 5 3H10L13 6H19Q21 6 21 8V18Q21 20 19 20H5Q3 20 3 18V7ZM3 9H21";
             case Icon.Download: return "M12 3V15M6.8 9.9L12 15.2L17.2 9.9M3 15V19Q3 21 5 21H19Q21 21 21 19V15";
             case Icon.Phone: return "M8 2H16Q18.5 2 18.5 4.5V19.5Q18.5 22 16 22H8Q5.5 22 5.5 19.5V4.5Q5.5 2 8 2ZM10.5 18.8H13.5";
             case Icon.Desktop: return "M4 4H20Q22 4 22 6V15Q22 17 20 17H4Q2 17 2 15V6Q2 4 4 4ZM12 17V20.5M7.5 20.5H16.5";
@@ -4030,6 +4031,65 @@ class MainWindow : Window
     void OpenPhoneSettings() { OpenDetail(new SettingsWindow(null, true, this)); }
     void OpenLog() { OpenDetail(new LogWindow(this)); }
     const string AndroidDownload = PhoneCast.Upd.Releases + "latest/download/ryadom.apk";
+void OpenExchange()
+    {
+        var page=PcMenu.Page("Обмен файлами",OpenSettings);
+        var info=new StackPanel();
+        info.Children.Add(PcMenu.Description("Положи сюда файлы для других устройств. Сюда же попадут отправленные на этот компьютер файлы. Остальные папки в приложении не видны."));
+        var status=PcMenu.Description("");
+        var open=PcMenu.Button("Открыть папку «Обмен»",true,delegate {
+            try { PhoneCast.Svc.ShowExchangeFolder(); }
+            catch { status.Text="Не удалось открыть папку. Проверь, выполнен ли вход в Windows."; }
+        });
+        open.HorizontalAlignment=HorizontalAlignment.Left;open.Margin=new Thickness(0,12,0,4);
+        info.Children.Add(open);info.Children.Add(status);
+        PcMenu.Section(page,"На этом компьютере",Card(info));
+        var devices=new StackPanel();
+        PcMenu.Section(page,"Доступ к папке",new Border { Child=devices });
+        var instructions=PcMenu.Description("На другом устройстве открой «Файлы» в карточке этого ПК. Сверь номер запроса и разреши обмен один раз. После этого устройство сможет скачивать и добавлять файлы без подтверждения на ПК.");
+        page.Children.Add(instructions);
+        string last=null;
+        var timer=new DispatcherTimer {Interval=TimeSpan.FromSeconds(2)};
+        Action update=delegate {
+            try
+            {
+                var items=PhoneCast.Exchange.Devices();
+                var keys=new StringBuilder();
+                foreach(var item in items) keys.Append(item.Id).Append(item.Allowed).Append(item.Until.Ticks);
+                if(last==keys.ToString()) return;
+                last=keys.ToString();
+                devices.Children.Clear();
+                if(items.Count==0) devices.Children.Add(Card(PcMenu.Description("Пока нет запросов и разрешённых устройств")));
+                foreach(var entry in items)
+                {
+                    var request=entry;
+                    var line=new StackPanel();
+                    line.Children.Add(PcMenu.Description((entry.Allowed?"Разрешено":"Запрос")+" · "+entry.Label+" · "+entry.Code));
+                    var buttons=new WrapPanel {Margin=new Thickness(0,8,0,0)};
+                    Action<bool> save=delegate(bool allow){
+                        try {PhoneCast.Exchange.Permit(request,allow);last=null;status.Text=allow?"Доступ к папке разрешён":"Доступ закрыт";}
+                        catch {status.Text="Не удалось сохранить разрешение. Открой «Файлы» на устройстве ещё раз.";}
+                        timer.Stop();timer.Start();
+                    };
+                    if(!entry.Allowed)
+                    {
+                        var yes=PcMenu.Button("Разрешить обмен",true,delegate{save(true);});
+                        yes.Margin=new Thickness(0,0,8,4);buttons.Children.Add(yes);
+                    }
+                    buttons.Children.Add(PcMenu.Button(entry.Allowed?"Отозвать доступ":"Отклонить",false,delegate{save(false);}));
+                    line.Children.Add(buttons);
+                    var row=Card(line);row.Margin=new Thickness(0,0,0,8);
+                    devices.Children.Add(row);
+                }
+            }
+            catch {status.Text="Для обмена нужен вход в Windows и доступ к папке профиля.";}
+        };
+        timer.Tick+=delegate {update();};
+        page.Loaded+=delegate {update();timer.Start();};
+        page.Unloaded+=delegate {timer.Stop();};
+        Navigate(page);
+    }
+
     StackPanel downloadPage;
     Btn instBtn;
     TextBlock instSt;
@@ -4218,6 +4278,7 @@ class MainWindow : Window
         botSt = PcMenu.Description("");
         updateSummary = PcMenu.Description("Версия " + PhoneCast.Upd.Version + " · Автообновление и записи о работе");
         PcMenu.Section(settingsPage, "Доступ к компьютеру", PcMenu.List(
+            PcMenu.Item(PcMenu.Icon.Folder, "Обмен файлами", "Открыть папку и разрешить доступ устройствам", OpenExchange),
             PcMenu.Item(PcMenu.Icon.Lock, "Вход и устройства", "Пароль, аутентификатор и доверенные устройства", OpenGate),
             PcMenu.Item(PcMenu.Icon.Network, "Сеть и подключение", "Домашняя сеть, белый IP и свой VPS", delegate { Navigate(netPage); })));
         PcMenu.Section(settingsPage, "Экран и управление", PcMenu.List(
@@ -17575,12 +17636,26 @@ static class Srv
 
             StringBuilder head = new StringBuilder();
             bool done = false;
+            // На одном домашнем порту оставляем прежний HTTP для просмотра,
+            // для обмена принимаем только TLS с ключом устройства.
+            bool fileLink=false;
+            if(!c.Tls&&!c.Vps&&c.Tc!=null)
+            {
+                byte[] start=new byte[1];
+                if(c.So.Receive(start,0,1,SocketFlags.Peek)!=1) {c.Close();return;}
+                if(start[0]==22)
+                {
+                    if(!Gate.IsHome(ra,"")&&!loop||Tls.Pin.Length!=43) {c.Close();return;}
+                    ns.WriteTimeout=HeadMs;
+                    ns=c.S=Tls.Accept(ns); c.Tls=true; fileLink=true;
+                }
+            }
             if (c.Tls)
             {
                 // Через TLS заглянуть в сокет нельзя (Peek видит шифр): читаем кусками,
                 // а пришедшее следом за заголовком (тело POST, кадр WebSocket) поток
                 // потом отдаёт первым (PrefixStream). Срок — те же 10 с на весь заголовок.
-                if (c.Vps)
+                if (c.Vps || fileLink)
                 {
                     int firstByte = ns.ReadByte();
                     if (firstByte < 0) { c.Close(); return; }
@@ -17686,6 +17761,8 @@ static class Srv
             where = (parts[0].Length > 8 ? parts[0].Substring(0, 8) + "…" : parts[0]) + " " + (path.Length > 60 ? path.Substring(0, 60) + "…" : path);
             Dictionary<string, string> q = Query(qs);
 
+            if(fileLink && (path!="/exchange" || c.AppKey==null))
+            { Empty(ns,"403 Forbidden"); c.Close(); return; }
             // Пробный вход допускает только одноразовую проверку именно этой трубы.
             // Обычный /hello, проверка роутера и обновление её подтвердить не могут.
             if (probeOnly || (path == "/hello" && q.ContainsKey("vps")))
@@ -17924,6 +18001,8 @@ static class Srv
                 string proof = "";
                 if (home && !c.Vps && parts[0] == "GET" && q.ContainsKey("lan"))
                     proof = Ryadom.LocalProof(c, S(q, "lan"), S(q, "k"));
+                if((home||viaCable)&&!c.Vps&&parts[0]=="GET"&&q.ContainsKey("fx"))
+                    proof+=Exchange.Probe(S(q,"fx"),S(q,"k"),S(q,"mac"));
                 byte[] ab = Encoding.UTF8.GetBytes("{\"mode\":\"" + (Gate.On ? "totp" : "pin") + "\",\"home\":" + (home ? "true" : "false") + proof +
 #if RYADOM_HOSTING
                                                    ",\"training\":true" +
@@ -17967,6 +18046,16 @@ static class Srv
                 if (ok) curTok = tk;
             }
             if (ok) Admit(sl);
+            if(path=="/exchange")
+            {
+                if(!ok) Empty(ns,"401 Unauthorized");
+                else if(!c.Tls||c.AppKey==null||parts[0]!="POST"||qi>=0||
+                    Hdr(full,"origin").Length!=0||Hdr(full,"sec-fetch-site").Length!=0||
+                    (!c.Vps&&(!fileLink||!(home||viaCable)))||!Gate.Tokens(full,false).Contains(curTok))
+                    Empty(ns,"403 Forbidden");
+                else Exchange.Serve(c,ns,full,curTok);
+                c.Close();return;
+            }
 
             // Вход логином и паролем (способ «Логин и пароль» или «Оба сразу»): только POST,
             // поля — в теле формы. Пароль в адресе запроса не принимаем: адрес оседает в
@@ -19867,6 +19956,8 @@ f.addEventListener('input',chk);chk();
 <meta name='viewport' content='width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover'>
 <meta name='mobile-web-app-capable' content='yes'>
 <meta name='apple-mobile-web-app-capable' content='yes'>
+<meta name='apple-mobile-web-app-title' content='Компьютер рядом'>
+<meta name='apple-mobile-web-app-status-bar-style' content='black-translucent'>
 <meta name='theme-color' content='#0d0e10'>
 <link rel='manifest' href='/m.json'>
 <title>@@PC@@</title>
@@ -20038,6 +20129,25 @@ justify-content:center;padding:0 2px}
 body.land .row{padding:7px 2px 2px;min-height:44px}
 body.land .sh{margin:10px 2px 6px}
 body.land .b.done{height:40px}
+/* На iPhone панель выше индикатора «Домой». На повороте важно учитывать
+   и левый, и правый вырез. Размер изображения читается из реального #wrap. */
+@supports (padding:env(safe-area-inset-bottom)){
+  :root{--top:env(safe-area-inset-top,0px);--bt:env(safe-area-inset-bottom,0px);
+    --lf:env(safe-area-inset-left,0px);--rt:env(safe-area-inset-right,0px)}
+  #bar,body.land #bar{height:calc(62px + var(--bt));padding:0 calc(8px + var(--rt)) var(--bt) calc(8px + var(--lf))}
+  body.land #bar{height:calc(46px + var(--bt))}
+  #wrap{top:var(--top);bottom:calc(62px + var(--bt))}
+  body.land #wrap{bottom:calc(46px + var(--bt))}
+  #show{right:calc(10px + var(--rt));bottom:calc(10px + var(--bt))}
+  #hint{top:calc(12px + var(--top))}
+  #typebar,body.land #typebar{padding-left:calc(8px + var(--lf));padding-right:calc(8px + var(--rt));padding-bottom:calc(7px + var(--bt))}
+  #typebar.ime,body.land #typebar.ime{padding-bottom:6px}
+  body.land #tin{font-size:16px}
+  #sheet,body.land #sheet{padding-left:calc(12px + var(--lf));padding-right:calc(12px + var(--rt));padding-bottom:calc(14px + var(--bt));
+    max-height:calc(94dvh - var(--top))}
+}
+#installApple{padding:10px 6px;font-size:15px;line-height:1.45;color:#c5c9ce}
+#installApple[hidden]{display:none}
 </style></head><body>
 <div id='wrap'><canvas id='cv'></canvas><img id='v'><svg id='cur' viewBox='0 0 24 24'>
 <path d='M4 2 L4 20 L9 15.5 L12 22 L15 20.5 L12 14.5 L18.5 14.5 Z' fill='#fff' stroke='#000' stroke-width='1.4'/>
@@ -20176,6 +20286,7 @@ body.land .b.done{height:40px}
 
   <div class='sh touchonly'>Экран</div>
   <div class='grid touchonly'>
+    <div id='installApple' hidden>Чтобы открыть без панелей Safari, нажми «Поделиться» → «На экран „Домой“». Затем запусти «Компьютер рядом» с экрана «Домой».</div>
     <div class='b touchonly' id='bfs'>Развернуть на весь телефон</div>
   </div>
   <div class='row touchonly'>
@@ -20272,8 +20383,10 @@ var hint=document.getElementById('hint');
 var direct=false,zoom=1,ox=0,oy=0,fit=1;
 var cropX=0,cropY=0,cropW=0,cropH=0;
 var base=(location.protocol=='https:'?'wss://':'ws://')+location.host;
-var ws=null,wsRdy=false,wsTry=0;
+var appleMobile=/iPhone|iPad|iPod/.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);
+var parked=appleMobile&&document.hidden, ws=null,wsRdy=false,wsTry=0;
 function wsOpen(){
+  if(parked||ws)return;
   try{
     ws=new WebSocket(base+'/ws');
     ws.binaryType='arraybuffer';
@@ -20453,6 +20566,7 @@ function vPaint(f){
   cx.drawImage(f,0,0);f.close();vDraw++;
 }
 function vOut(f){
+  if(parked){f.close();return;}
   decFailures=0;
   if(f.timestamp/1000<=performance.now()+2){
     while(vq.length)vq.shift().close();
@@ -20526,6 +20640,7 @@ function feedH264(ab){
 }
 
 function wvOpen(){
+  if(parked||wv)return;
   try{
     wv=new WebSocket(base+'/wsv'+vQuery());
     wv.binaryType='arraybuffer';
@@ -20566,6 +20681,7 @@ function wvOpen(){
    приходят в никуда, телефон решает, что H.264 не работает, и навсегда
    уходит на медленный запасной jpeg — а там свой курсор не рисуется вовсе. */
 function videoStart(){
+  if(parked||wv)return;
   if(!canH264){ wvOpen(); fallbackLater(); return; }
   var t0=Date.now();
   (function w(){
@@ -20583,7 +20699,7 @@ videoStart();
    Мышь берём в захват (Pointer Lock): курсор ноутбука прячется, движения идут
    как сдвиги — ровно то же, что делает палец на трекпаде, поэтому вся починка
    дёрганья и сверка по номерам работают и здесь. Выход — Esc. */
-var isDesk = !!(window.matchMedia && matchMedia('(pointer:fine)').matches);
+var isDesk = !appleMobile && !!(window.matchMedia && matchMedia('(pointer:fine)').matches);
 var locked=false;
 
 var VK={Escape:27,Tab:9,CapsLock:20,Space:32,Enter:13,NumpadEnter:13,Backspace:8,
@@ -20733,7 +20849,7 @@ deskInit();
    Пока ждём раскодировщик, попытки ещё не было — торопиться незачем. */
 function fallbackLater(){
 setTimeout(function(){
-  if(!wvOk&&!mjpeg){mjpeg=true;cv.style.display='none';v.style.display='block';v.src='/s';
+  if(!parked&&!wvOk&&!mjpeg){mjpeg=true;cv.style.display='none';v.style.display='block';v.src='/s';
     /* и здесь курсор наш: компьютер его больше никуда не вжимает */
     curShow(true);}
 },2500);
@@ -20756,7 +20872,7 @@ function landCheck(){
   document.body.classList.toggle('land',land);
   return land;
 }
-function barH(){ return document.body.classList.contains('land')?46:62; }
+function barH(){ return bar.offsetHeight||(document.body.classList.contains('land')?46:62); }
 
 /* Пересчитать «вписанный» масштаб, НЕ трогая текущий: когда открывается
    клавиатура, окно становится узкой полоской, и вписывать в неё весь экран
@@ -21228,6 +21344,7 @@ bar.addEventListener('click',barTimer);
 function layoutKb(){
   var vv=window.visualViewport;
   var kbH = vv ? Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop)) : 0;
+  typebar.classList.toggle('ime',kbH>60);
   typebar.style.bottom = kbH + 'px';
   if(tbOpen){
     bar.style.display='none';
@@ -21252,7 +21369,7 @@ function typeOpen(on){
   tbOpen=on;
   typebar.classList.toggle('s',on);
   if(on){
-    tin.focus();
+    try{tin.focus({preventScroll:true});}catch(e){tin.focus();}
     setTimeout(layoutKb,60);
     /* Полоска, что осталась над клавиатурой, должна быть та, где появится
        текст — иначе набираешь вслепую. Один раз подводим её к курсору. */
@@ -21655,24 +21772,51 @@ function memSet(k,v){try{localStorage.setItem(k,v);}catch(e){}}
    как ему удобно. Полный экран сам по себе, поворот — только если попросили. */
 var landOn=memGet('landlock','0')==='1';
 function lockLand(on){
-  try{ if(on)screen.orientation.lock('landscape'); else screen.orientation.unlock(); }catch(x){}
+  try{
+    if(on){var p=screen.orientation.lock('landscape');if(p&&p.catch)p.catch(function(){});}
+    else screen.orientation.unlock();
+  }catch(x){}
+}
+function fsElement(){return document.fullscreenElement||document.webkitFullscreenElement;}
+function fsAvailable(){
+  var e=document.documentElement;
+  return !!((e.requestFullscreen&&document.fullscreenEnabled!==false)||
+    (e.webkitRequestFullscreen&&document.webkitFullscreenEnabled!==false));
 }
 function goFs(){
   var e=document.documentElement;
-  if(document.fullscreenElement||!e.requestFullscreen)return;
-  e.requestFullscreen().then(function(){ if(landOn)lockLand(true); }).catch(function(){});
-  setTimeout(doFit,700);setTimeout(doFit,1400);
+  if(fsElement()||!fsAvailable())return;
+  try{
+    var p=(e.requestFullscreen||e.webkitRequestFullscreen).call(e);
+    if(p&&p.catch)p.catch(function(){tip('Браузер не разрешил полный экран');});
+  }catch(x){tip('Браузер не разрешил полный экран');}
 }
 function leaveFs(){
-  if(!document.fullscreenElement)return;
+  if(!fsElement())return;
   lockLand(false);
-  document.exitFullscreen();
-  setTimeout(doFit,700);setTimeout(doFit,1400);
+  try{
+    var p=(document.exitFullscreen||document.webkitExitFullscreen).call(document);
+    if(p&&p.catch)p.catch(function(){});
+  }catch(e){}
 }
-document.getElementById('bfs').addEventListener('click',function(){
-  if(document.fullscreenElement){leaveFs();tip('Обычный режим');}
-  else{goFs();tip('Во весь экран');}
-});
+var fsButton=document.getElementById('bfs');
+function fsChanged(){
+  fsButton.textContent=fsElement()?'Выйти из полного экрана':'Развернуть на весь телефон';
+  if(landOn&&fsElement())lockLand(true);
+  setTimeout(reflow,60);setTimeout(reflow,450);
+}
+document.addEventListener('fullscreenchange',fsChanged);
+document.addEventListener('webkitfullscreenchange',fsChanged);
+fsButton.addEventListener('click',function(){if(fsElement())leaveFs();else goFs();});
+if(!fsAvailable()){
+  fsButton.style.display='none';
+  document.getElementById('swfs').parentNode.style.display='none';
+  var standalone=navigator.standalone||(window.matchMedia&&matchMedia('(display-mode: standalone)').matches);
+  if(appleMobile&&!standalone)document.getElementById('installApple').hidden=false;
+  else fsButton.parentNode.style.display='none';
+}
+if(!screen.orientation||!screen.orientation.lock||!fsAvailable())
+  document.getElementById('swland').parentNode.style.display='none';
 var swland=document.getElementById('swland');
 swland.classList.toggle('on',landOn);
 swland.addEventListener('click',function(){
@@ -21845,7 +21989,7 @@ function adecOpen(){
   }catch(e){ adec=null; try{console.warn('звук: декодер не поднялся', e&&e.message);}catch(x){} }
 }
 function saOpen(){
-  if(!sndOn)return;
+  if(!sndOn||parked||sa)return;
   try{
     var s=new WebSocket(base+'/wsa'); s.binaryType='arraybuffer'; sa=s;
     s.onopen=function(){ saTry=0; };
@@ -21905,6 +22049,44 @@ if(canSnd&&memGet('snd','0')==='1'){
   };
   document.addEventListener('touchend',sndFirst,true);
   document.addEventListener('mousedown',sndFirst,true);
+}
+/* Safari может вернуть страницу с прежними, уже не работающими сокетами.
+   Выключаем каналы в фоне и поднимаем один комплект при возвращении.
+   Код входа и адрес не сохраняются в браузерном хранилище. */
+if(appleMobile){
+  function retire(s){
+    if(!s)return;
+    s.onopen=s.onclose=s.onmessage=s.onerror=null;
+    try{s.close();}catch(e){}
+  }
+  function park(){
+    if(parked)return;
+    parked=true;
+    retire(ws);ws=null;wsRdy=false;
+    retire(wv);wv=null;wvOk=false;waitKey=true;
+    if(mjpeg){v.removeAttribute('src');v.style.display='none';cv.style.display='block';mjpeg=false;}
+    frameReset();vLast=0;vRoad.length=0;
+    clearTimeout(vRaf);vRaf=0;
+    while(vq.length)vq.shift().close();
+    retire(sa);sa=null;sndFlush();
+    if(actx)try{actx.suspend().catch(function(){});}catch(e){}
+  }
+  function returnAudio(){
+    if(!parked&&sndOn&&actx&&actx.state!=='running')
+      try{actx.resume().catch(function(){});}catch(e){}
+  }
+  function unpark(){
+    if(!parked||document.hidden)return;
+    parked=false;
+    if(decReady&&(!dec||dec.state==='closed')){decReady=false;decInit();}
+    wsOpen();videoStart();
+    if(sndOn){returnAudio();saOpen();}
+    reflow();
+  }
+  window.addEventListener('pagehide',park);
+  window.addEventListener('pageshow',unpark);
+  document.addEventListener('visibilitychange',function(){if(document.hidden)park();else unpark();});
+  document.addEventListener('touchend',returnAudio,true);
 }
 /* ---- запись проверки (20.10.2026, docs/proverka.md) ----
    Как в приложениях: раз в секунду строка с цифрами звука, картинки и сети,
@@ -22619,6 +22801,511 @@ static class Smooth
 
 // Буфер обмена компьютера для /clip. Буфер Windows живёт только в потоке STA,
 // а запросы приходят из потоков сервера — поэтому каждый раз свой короткий STA-поток.
+// Только один каталог обычного пользователя. Код доступа к экрану не даёт
+// права на его чтение. Дополнительно нужен ключ приложения, одобренный на ПК.
+static class Exchange
+{
+    const int Block = 512 * 1024;
+    const long MaxFile = 32L << 30;
+    static readonly object sync = new object();
+    static readonly Dictionary<string,Transfer> jobs = new Dictionary<string,Transfer>();
+    static readonly Dictionary<string,Request> pending = new Dictionary<string,Request>();
+    static readonly Dictionary<string,DateTime> denied = new Dictionary<string,DateTime>();
+    static readonly UTF8Encoding utf = new UTF8Encoding(false,true);
+    static readonly Semaphore slots = new Semaphore(3,3);
+    static readonly Timer sweep = new Timer(delegate { Sweep(); },null,30000,30000);
+    internal sealed class Request
+    {
+        public string Id, Label, User;
+        public DateTime Until;
+        public bool Allowed;
+        public string Code { get { return Id.Substring(0,4)+" "+Id.Substring(4,4); } }
+    }
+    sealed class Transfer : IDisposable
+    {
+        public string Device, User, Tag, Name, Tmp, Result;
+        public long Size, Offset;
+        public FileStream Stream;
+        public Crypto.SHA256 Sha;
+        public DateTime Until;
+        public bool Sending, Closed;
+        public void Dispose()
+        {
+            lock(this)
+            {
+                Closed=true;
+                if(Stream!=null) { try {Stream.Dispose();} catch {} Stream=null; }
+                if(Sha!=null) { Sha.Dispose(); Sha=null; }
+                if(Tmp!=null) { try {File.Delete(Tmp);} catch {} Tmp=null; }
+            }
+        }
+    }
+    sealed class Problem : Exception { public Problem(string text) : base(text){} }
+    static void Need(bool b,string text) { if(!b) throw new Problem(text); }
+    static string Hash(string s)
+    {
+        using(var h=Crypto.SHA256.Create()) return Hex(h.ComputeHash(utf.GetBytes(s)));
+    }
+    static string Hex(byte[] b) { return BitConverter.ToString(b).Replace("-","").ToLowerInvariant(); }
+    static string B64(string s) { return Convert.ToBase64String(utf.GetBytes(s)); }
+    static string ReadName(string s)
+    {
+        Need(s.Length<=800,"Слишком длинное имя файла");
+        string name=utf.GetString(Convert.FromBase64String(s));
+        Need(Safe(name),"Выбери обычный файл с допустимым для Windows именем");
+        return name;
+    }
+    internal static bool Safe(string name)
+    {
+        if(String.IsNullOrWhiteSpace(name)||name.Length>180||name[0]=='.'||name!=name.Trim()||
+            name.EndsWith(".")||name.IndexOfAny(Path.GetInvalidFileNameChars())>=0||
+            name.IndexOfAny(new char[]{'/','\\',':','*','?','"','<','>','|'})>=0) return false;
+        foreach(char c in name) if(char.IsControl(c)||Char.GetUnicodeCategory(c)==System.Globalization.UnicodeCategory.Format) return false;
+        string n=name.ToLowerInvariant(), part=n.Split('.')[0].TrimEnd();
+        return !System.Text.RegularExpressions.Regex.IsMatch(part,@"^(con|prn|aux|nul|conin\$|conout\$|clock\$|com[0-9¹²³]|lpt[0-9¹²³])$") &&
+            n!="desktop.ini" && n!="thumbs.db" && !System.Text.RegularExpressions.Regex.IsMatch(n,@"\.(lnk|url|scf|library-ms|search-ms|searchconnector-ms|local|website|settingcontent-ms|theme|pif|desklink)$");
+    }
+    // До начала TLS клиент проверяет подпись одноразовой метки. Сам пропуск
+    // при этом по HTTP не передаётся. Прямой TLS принимает только /exchange.
+    internal static string Probe(string nonce,string kid,string mac)
+    {
+        if(!Ryadom.IsHex(nonce,32,32)||!Ryadom.IsHex(kid,16,16)||!Ryadom.IsHex(mac,64,64)) return "";
+        string token=null;
+        if(Gate.PerDev) Gate.TokIds().TryGetValue(kid,out token);
+        if(token==null && (!Gate.PerDev||Gate.SharedToo))
+        {
+            string t=Srv.SharedToken;
+            if(!String.IsNullOrEmpty(t)&&Ryadom.TokId(t)==kid) token=t;
+        }
+        if(token==null||!Srv.Same(mac,Ryadom.Hmac(token,"files-ask\n"+nonce))) return "";
+        if(Tls.Cert()==null||Tls.Pin.Length!=43) return "";
+        return ",\"files\":\""+Tls.Pin+"\",\"fileSig\":\""+Ryadom.Hmac(token,"files-key\n"+nonce+"\n"+Tls.Pin)+"\"";
+    }
+
+    [DllImport("wtsapi32.dll",SetLastError=true)] static extern bool WTSQueryUserToken(uint session,out IntPtr token);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("userenv.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern bool GetUserProfileDirectory(IntPtr tok,StringBuilder path,ref int length);
+    // В полной установке даже операции с временными файлами выполняются
+    // под вошедшим пользователем этой сессии, в его профиле.
+    static T AsUser<T>(Func<string,string,T> action)
+    {
+        IntPtr handle=IntPtr.Zero;
+        try
+        {
+            using(var self=System.Security.Principal.WindowsIdentity.GetCurrent())
+            {
+                if(self.IsSystem)
+                {
+                    uint session;
+                    using(var me=System.Diagnostics.Process.GetCurrentProcess()) session=(uint)me.SessionId;
+                    Need(session!=0&&WTSQueryUserToken(session,out handle),"Для обмена сначала войди в Windows на ПК");
+                }
+                using(var user=new System.Security.Principal.WindowsIdentity(handle==IntPtr.Zero?self.Token:handle))
+                using(var context=user.Impersonate())
+                {
+                    Need(!user.IsSystem&&user.User!=null,"Для обмена сначала войди в Windows на ПК");
+                    string path;
+                    if(Core.Test) path=Path.Combine(Core.TxtDir,"exchange-test");
+                    else
+                    {
+                        int n=1024;
+                        var b=new StringBuilder(n);
+                        Need(GetUserProfileDirectory(user.Token,b,ref n),"Папка профиля недоступна");
+                        path=b.ToString();
+                    }
+                    Need(Path.IsPathRooted(path)&&!path.StartsWith(@"\\")&&new DriveInfo(Path.GetPathRoot(path)).DriveType==DriveType.Fixed,"Нужен локальный диск");
+                    return action(user.User.Value,path);
+                }
+            }
+        }
+        finally { if(handle!=IntPtr.Zero) CloseHandle(handle); }
+    }
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFile(string path,uint access,uint share,IntPtr sec,uint mode,uint flags,IntPtr temp);
+    [StructLayout(LayoutKind.Sequential)] struct Info
+    {
+        public uint Attr;
+        public System.Runtime.InteropServices.ComTypes.FILETIME Created,Access,Written;
+        public uint Volume,High,Low,Links,IndexHigh,IndexLow;
+    }
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle handle,out Info info);
+    static Microsoft.Win32.SafeHandles.SafeFileHandle LockDirectory(string path)
+    {
+        Directory.CreateDirectory(path);
+        var h=CreateFile(path,128,3,IntPtr.Zero,3,0x02200000,IntPtr.Zero);
+        Info info;
+        if(h.IsInvalid||!GetFileInformationByHandle(h,out info)||(info.Attr&0x410)!=0x10)
+        { h.Dispose(); throw new Problem("Для обмена нужна обычная папка без ссылок"); }
+        return h;
+    }
+    static T InFolder<T>(string profile,Func<string,T> action)
+    {
+        string parent=Path.Combine(profile,"Компьютер рядом"), root=Path.Combine(parent,"Обмен");
+        using(LockDirectory(profile)) using(LockDirectory(parent)) using(LockDirectory(root)) return action(root);
+    }
+    static FileStream ReadFile(string path)
+    {
+        var h=CreateFile(path,0x80000000,1,IntPtr.Zero,3,0x00200000,IntPtr.Zero);
+        Info info;
+        if(h.IsInvalid||!GetFileInformationByHandle(h,out info)||(info.Attr&0x416)!=0||info.Links!=1)
+        {h.Dispose();throw new Problem("Файл занят, удалён или является ссылкой");}
+        return new FileStream(h,FileAccess.Read,65536,false);
+    }
+    internal static string Folder()
+    {
+        return AsUser(delegate(string sid,string path) { return InFolder(path,delegate(string root){return root;}); });
+    }
+
+    static string Rights { get {return Path.Combine(Core.TxtDir,"exchange-devices.txt");} }
+    static List<Request> Grants(string user)
+    {
+        var list=new List<Request>();
+        if(File.Exists(Rights)) foreach(string line in File.ReadAllLines(Rights,Encoding.UTF8))
+        {
+            var p=line.Split('\t');
+            if(p.Length==3&&p[0]==user&&Ryadom.IsHex(p[1],64,64))
+                list.Add(new Request{User=user,Id=p[1],Label=p[2],Allowed=true});
+        }
+        return list;
+    }
+    internal static List<Request> Devices()
+    {
+        string sid=AsUser(delegate(string id,string path){return id;});
+        {
+            lock(sync)
+            {
+                var rows=Grants(sid);
+                foreach(Request p in pending.Values) if(p.User==sid&&p.Until>DateTime.UtcNow) rows.Insert(0,p);
+                return rows;
+            }
+        }
+    }
+    internal static void Permit(Request device,bool value)
+    {
+        AsUser(delegate(string sid,string path) {
+            Need(device.User==sid,"Пользователь изменился");
+            return true;
+        });
+        var close=new List<Transfer>();
+        lock(sync)
+        {
+            Request active;
+            if(value) Need(pending.TryGetValue(device.Id,out active)&&active==device&&device.Until>DateTime.UtcNow,"Открой «Файлы» на устройстве ещё раз");
+            var lines=File.Exists(Rights)?new List<string>(File.ReadAllLines(Rights,Encoding.UTF8)):new List<string>();
+            string prefix=device.User+"\t"+device.Id+"\t";
+            lines.RemoveAll(delegate(string line){return line.StartsWith(prefix,StringComparison.Ordinal);});
+            if(value)
+            {
+                Need(lines.Count<64,"Удали старое устройство из списка обмена");
+                lines.Add(prefix+device.Label);
+            }
+            string tmp=Rights+"."+Guid.NewGuid().ToString("N");
+            try
+            {
+                File.WriteAllLines(tmp,lines.ToArray(),Encoding.UTF8);
+                if(File.Exists(Rights)) File.Replace(tmp,Rights,null); else File.Move(tmp,Rights);
+            }
+            finally { try { File.Delete(tmp); } catch {} }
+            pending.Remove(device.Id);
+            if(value) denied.Remove(device.Id);
+            if(!value)
+            {
+                denied[device.Id]=DateTime.UtcNow.AddSeconds(30);
+                foreach(Transfer job in jobs.Values) if(job.Device==device.Id) close.Add(job);
+                foreach(Transfer job in close) jobs.Remove(job.Tag);
+            }
+        }
+        foreach(var job in close) DisposeJob(job);
+    }
+    static void DisposeJob(Transfer x)
+    {
+        try { AsUser(delegate(string sid,string path) {
+            if(sid==x.User) return InFolder(path,delegate(string root){ x.Dispose();return true;});
+            return false;
+        }); } catch {}
+        lock(x){x.Tmp=null;x.Dispose();}
+    }
+    static void Sweep()
+    {
+        var close=new List<Transfer>();
+        lock(sync)
+        {
+            DateTime now=DateTime.UtcNow;
+            foreach(Transfer x in jobs.Values) if(x.Until<now) close.Add(x);
+            foreach(Transfer x in close) jobs.Remove(x.Tag);
+            foreach(string k in new List<string>(pending.Keys)) if(pending[k].Until<now) pending.Remove(k);
+            foreach(string k in new List<string>(denied.Keys)) if(denied[k]<now) denied.Remove(k);
+        }
+        foreach(var x in close) DisposeJob(x);
+    }
+
+    static byte[] Answer(string text) { return utf.GetBytes(text+"\n"); }
+    static void Reply(Stream stream,byte[] data)
+    {
+        byte[] header=Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nContent-Type: application/octet-stream\r\nX-Content-Type-Options: nosniff\r\nContent-Length: "+data.Length+"\r\nConnection: close\r\n\r\n");
+        stream.Write(header,0,header.Length);stream.Write(data,0,data.Length);stream.Flush();
+    }
+    static long Count(string s)
+    {
+        long n;
+        if(!long.TryParse(s,System.Globalization.NumberStyles.None,System.Globalization.CultureInfo.InvariantCulture,out n)||n>MaxFile)
+            throw new Problem("Неверный размер. Сейчас можно передавать до 32 ГБ за файл");
+        return n;
+    }
+    // Вход из интернета может выдать новый личный пропуск. Ищем разрешение
+    // того же открытого ключа только среди ещё действующих записей этого ПК.
+    // Сама авторизация запроса уже выполнена отдельно для текущего маршрута.
+    static string RightId(string sid,string token,string app)
+    {
+        return Hash("files/1\n"+sid+"\n"+token+"\n"+app);
+    }
+    static string ResolveRight(string sid,string token,string app,List<string> active,List<Request> grants)
+    {
+        string current=RightId(sid,token,app);
+        if(active==null||grants.Count==0||!active.Contains(token)||
+            grants.Exists(delegate(Request grant){return grant.Id==current;})) return current;
+        foreach(string other in active)
+        {
+            if(other==token) continue;
+            string existing=RightId(sid,other,app);
+            if(grants.Exists(delegate(Request grant){return grant.Id==existing;})) return existing;
+        }
+        return current;
+    }
+    internal static void Serve(Conn conn,Stream stream,string head,string token)
+    {
+        byte[] result;
+        if(!slots.WaitOne(0)) { Reply(stream,Answer("busy"));return; }
+        try
+        {
+            stream.ReadTimeout=15000; stream.WriteTimeout=15000;
+            int len;
+            if(!int.TryParse(Srv.Hdr(head,"content-length"),out len)||len<2||len>Block+1024||
+                Srv.Hdr(head,"transfer-encoding")!="") throw new Problem("Неверный размер запроса");
+            byte[] data=new byte[len];
+            int start=Tk.Now;
+            for(int i=0;i<len;)
+            {
+                int left=20000-(Tk.Now-start);
+                if(left<=0) throw new IOException();
+                stream.ReadTimeout=left;
+                int n=stream.Read(data,i,len-i); if(n<=0) throw new EndOfStreamException();i+=n;
+            }
+            int cut=Array.IndexOf(data,(byte)10);
+            Need(cut>0&&cut<=1024,"Неверная команда обмена");
+            string[] cmd=utf.GetString(data,0,cut).Split('\t');
+            Need(cmd[0]=="put"||cut+1==len,"Неверные данные");
+            string sid=AsUser(delegate(string user,string profile){return user;});
+            string key;
+            var tickets=Gate.PerDev&&!Gate.SharedToo?Gate.AllTokens():null;
+            bool allowed;
+            lock(sync)
+            {
+                var grants=Grants(sid);
+                key=ResolveRight(sid,token,conn.AppKey,tickets,grants);
+                allowed=grants.Exists(delegate(Request grant){return grant.Id==key;});
+                if(!allowed)
+                {
+                    DateTime until;
+                    if(denied.TryGetValue(key,out until)&&until>DateTime.UtcNow) throw new Problem("ПК отозвал доступ к папке обмена");
+                    Need(cmd[0]=="list","Доступ к папке закрыт");
+                    Request ask;
+                    if(!pending.TryGetValue(key,out ask))
+                    {
+                        Need(pending.Count<12,"Слишком много запросов. Повтори через пару минут");
+                        ask=new Request{Id=key,User=sid,Label=Srv.Hdr(head,"user-agent").Contains("RyadomWin/")?"Windows":"Телефон"};
+                        pending[key]=ask;
+                    }
+                    ask.Until=DateTime.UtcNow.AddMinutes(3);
+                    result=Answer("wait\t"+ask.Code);
+                }
+                else result=null;
+            }
+            if(allowed)
+            {
+                result=AsUser(delegate(string current,string profile){
+                    Need(sid==current,"В Windows сменился пользователь");
+                    return InFolder(profile,delegate(string root){ return Run(cmd,data,cut+1,root,sid,key,conn); });
+                });
+                // Путь и ключи не попадают в журнал даже при ошибке диска.
+                lock(sync) Need(Grants(sid).Exists(delegate(Request grant){return grant.Id==key;}),"Доступ к папке закрыт");
+            }
+        }
+        catch(Problem e) { result=Answer("err\t"+e.Message); }
+        catch(UnauthorizedAccessException) {result=Answer("err\tWindows не разрешила открыть папку обмена");}
+        catch(IOException) {result=Answer("err\tНе удалось прочитать или записать файл. Проверь место на диске и повтори");}
+        catch(Exception) {result=Answer("err\tНе удалось выполнить обмен. Обнови приложение и повтори");}
+        finally {slots.Release();}
+        Reply(stream,result);
+    }
+    static byte[] ListFiles(string root)
+    {
+        var rows=new List<string>();
+        int scanned=0;
+        foreach(string path in Directory.EnumerateFiles(root))
+        {
+            Need(++scanned<=5000,"В папке слишком много файлов. Перенеси часть из неё через Проводник");
+            string name=Path.GetFileName(path);
+            if(!Safe(name)) continue;
+            try
+            {
+                using(var input=ReadFile(path))
+                    rows.Add(input.Length+"\t"+B64(name));
+            }
+            catch(Exception e) { if(!(e is IOException||e is Problem||e is UnauthorizedAccessException)) throw; }
+            Need(rows.Count<=1000,"В «Обмене» больше 1000 файлов. Перенеси часть через Проводник");
+        }
+        return Answer("list\n"+string.Join("\n",rows.ToArray()));
+    }
+    static byte[] Run(string[] p,byte[] data,int at,string root,string sid,string device,Conn conn)
+    {
+        string op=p[0];
+        if(op=="list"&&p.Length==1) return ListFiles(root);
+        Need(p.Length>=2&&Ryadom.IsHex(p[1],32,32),"Неверный номер передачи");
+        string tag=device+":"+p[1];
+        Transfer x;
+        lock(sync)
+        {
+            DateTime expiry;
+            Need(!denied.TryGetValue(device,out expiry)||expiry<=DateTime.UtcNow,"Доступ к папке закрыт");
+            if(!jobs.TryGetValue(tag,out x))
+            {
+                if(op=="cancel") return Answer("ok");
+                Need((op=="send"||op=="get")&&p.Length==4,"Передача закончилась. Выбери файл заново");
+                int live=0, mine=0;
+                foreach(Transfer other in jobs.Values) if(other.Result==null){live++; if(other.Device==device) mine++;}
+                Need(live<8&&mine<3,"Дождись завершения предыдущей передачи");
+                // Храним подтверждения для повторной доставки, но не занимаем ими места активных передач.
+                if(jobs.Count>=512)
+                {
+                    Transfer oldest=null;
+                    foreach(Transfer old in jobs.Values)
+                        if(old.Result!=null&&(oldest==null||old.Until<oldest.Until)) oldest=old;
+                    if(oldest!=null) jobs.Remove(oldest.Tag);
+                }
+                x=new Transfer{Device=device,User=sid,Tag=tag,Name=ReadName(p[2]),Size=Count(p[3]),Sending=op=="send",
+                    Until=DateTime.UtcNow.AddMinutes(4)};
+                jobs.Add(tag,x);
+            }
+        }
+        lock(x)
+        {
+            Need(!x.Closed&&x.User==sid&&conn.Alive&&Srv.Run,"Передача остановлена");
+            x.Until=DateTime.UtcNow.AddMinutes(4);
+            if(op=="cancel")
+            {
+                lock(sync) jobs.Remove(tag);
+                x.Dispose();return Answer("ok");
+            }
+            if(x.Result!=null) return Answer(x.Result);
+            try
+            {
+                if(op=="send"||op=="get")
+                {
+                    Need(p.Length==4&&x.Sending==(op=="send")&&ReadName(p[2])==x.Name&&Count(p[3])==x.Size,"Параметры файла изменились");
+                    if(x.Stream==null)
+                    {
+                        if(x.Sending)
+                        {
+                            Need(new DriveInfo(Path.GetPathRoot(root)).AvailableFreeSpace>=x.Size+67108864,"На ПК мало места. Освободи место и повтори");
+                            string tmp=Path.Combine(root,".ryadom-"+Guid.NewGuid().ToString("N")+".part");
+                            x.Stream=new FileStream(tmp,FileMode.CreateNew,FileAccess.Write,FileShare.None,65536,FileOptions.SequentialScan);
+                            x.Tmp=tmp;
+                        }
+                        else
+                        {
+                            string actual=null;
+                            foreach(string path in Directory.EnumerateFiles(root))
+                                if(String.Equals(Path.GetFileName(path),x.Name,StringComparison.Ordinal)){actual=path;break;}
+                            Need(actual!=null,"Файл перемещён. Обнови список");
+                            x.Stream=ReadFile(actual);
+                            Need(x.Stream.Length==x.Size,"Файл изменился. Обнови список");
+                        }
+                        x.Sha=Crypto.SHA256.Create();
+                    }
+                    return Answer("at\t"+x.Offset);
+                }
+                Need(x.Stream!=null,"Файл ещё не выбран");
+                if(op=="put"&&x.Sending&&p.Length==3)
+                {
+                    long off=Count(p[2]); int size=data.Length-at;
+                    Need(size>0&&size<=Block&&off+size<=x.Size,"Неверная длина блока");
+                    if(off==x.Offset)
+                    {
+                        x.Stream.Write(data,at,size);
+                        x.Sha.TransformBlock(data,at,size,null,0);
+                        x.Offset+=size;
+                    }
+                    else Need(off+size==x.Offset,"Позиция записи изменилась");
+                    return Answer("at\t"+x.Offset);
+                }
+                if(op=="read"&&!x.Sending&&p.Length==3)
+                {
+                    long off=Count(p[2]);
+                    int n=(int)Math.Min(Block,x.Size-off);
+                    Need(n>0&&(off==x.Offset||off+n==x.Offset),"Позиция чтения изменилась");
+                    byte[] bytes=new byte[n+1]; bytes[0]=1;
+                    x.Stream.Position=off;
+                    for(int i=1;i<=n;){int got=x.Stream.Read(bytes,i,n+1-i);if(got<=0) throw new EndOfStreamException();i+=got;}
+                    if(off==x.Offset){x.Sha.TransformBlock(bytes,1,n,null,0);x.Offset+=n;}
+                    return bytes;
+                }
+                Need(op=="done"&&p.Length==3&&x.Offset==x.Size&&Ryadom.IsHex(p[2],64,64),"Файл передан не полностью");
+                x.Sha.TransformFinalBlock(new byte[0],0,0);
+                Need(Srv.Same(Hex(x.Sha.Hash),p[2]),"Файл изменился при передаче. Повтори отправку");
+                x.Sha.Dispose();x.Sha=null;
+                if(x.Sending) x.Stream.Flush(true);
+                x.Stream.Dispose(); x.Stream=null;
+                lock(sync)
+                {
+                    Need(jobs.ContainsKey(tag)&&conn.Alive&&Srv.Run,"Передача остановлена");
+                    string name=x.Name;
+                    if(x.Sending)
+                    {
+                        // Сохраняем метку полученного файла. Только переименование
+                        // на том же диске, без замены уже существующего документа.
+                        using(var zone=CreateFile(x.Tmp+":Zone.Identifier",0x40000000,0,IntPtr.Zero,2,0x00200000,IntPtr.Zero))
+                        {
+                            Need(!zone.IsInvalid,"Не удалось сохранить метку полученного файла");
+                            using(var z=new FileStream(zone,FileAccess.Write))
+                            {
+                                byte[] mark=Encoding.ASCII.GetBytes("[ZoneTransfer]\r\nZoneId=3\r\n");
+                                z.Write(mark,0,mark.Length);
+                            }
+                        }
+                        for(int i=1;;i++)
+                        {
+                            Need(i<1000,"Слишком много одноимённых файлов");
+                            if(i>1) name=Unique(x.Name,i);
+                            string target=Path.Combine(root,name);
+                            try { File.Move(x.Tmp,target); x.Tmp=null; break; }
+                            catch(IOException){ if(!File.Exists(target)&&!Directory.Exists(target)) throw; }
+                        }
+                    }
+                    x.Result="done\t"+B64(name);
+                    x.Until=DateTime.UtcNow.AddMinutes(2);
+                    return Answer(x.Result);
+                }
+            }
+            catch
+            {
+                lock(sync) jobs.Remove(tag);
+                x.Dispose();throw;
+            }
+        }
+    }
+    static string Unique(string name,int i)
+    {
+        string ext=Path.GetExtension(name), stem=Path.GetFileNameWithoutExtension(name), suffix=" ("+i+")";
+        Need(ext.Length<160,"Слишком длинное расширение");
+        if(stem.Length+suffix.Length+ext.Length>180) stem=stem.Substring(0,180-suffix.Length-ext.Length).TrimEnd();
+        if(stem.Length>0&&Char.IsHighSurrogate(stem[stem.Length-1])) stem=stem.Substring(0,stem.Length-1);
+        return stem+suffix+ext;
+    }
+}
+
 static class Clip
 {
     const int Max = 256 * 1024;
@@ -32484,6 +33171,24 @@ static class Svc
 
     // Просмотр работает с личным профилем того, кто сейчас за этим ПК.
     // Не передаём адреса и пропуска, не используем системный профиль как запасной.
+    internal static void ShowExchangeFolder()
+    {
+        string dir=Exchange.Folder();
+        if(Core.Test||Core.Shot) return;
+        if(!Agent) { Process.Start(new ProcessStartInfo(dir){UseShellExecute=true});return; }
+        uint session;
+        using(Process me=Process.GetCurrentProcess()) session=(uint)me.SessionId;
+        IntPtr user;
+        if(session==0||!WTSQueryUserToken(session,out user)) throw new InvalidOperationException();
+        IntPtr env=IntPtr.Zero;
+        try
+        {
+            if(!CreateEnvironmentBlock(out env,user,false)) throw new InvalidOperationException();
+            Launch(user,Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),"explorer.exe"),"\""+dir+"\"",env);
+        }
+        finally {if(env!=IntPtr.Zero) DestroyEnvironmentBlock(env); CloseHandle(user);}
+    }
+
     internal static void OpenUserViewer()
     {
         uint session;
@@ -32968,7 +33673,7 @@ static class Upd
 
     // Номер этой версии. Поднимать при каждой выкладке: tools\podpisat.ps1 берёт
     // его отсюда и номер не больше прошлого подписанного не подписывает.
-    public const int Version = 75;
+    public const int Version = 76;
 
     static bool Verify(byte[] data, byte[] sg, string pub)
     {

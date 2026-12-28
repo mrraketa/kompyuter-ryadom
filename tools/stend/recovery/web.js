@@ -87,6 +87,10 @@ async function tick(ms) {
 }
 (async()=>{
     await tick(0);
+    context.wv=null;context.parked=true;
+    context.videoStart();
+    assert.equal(attempts.length,0,'запуск видео в фоне');
+    context.parked=false;
     context.videoStart();
     assert(attempts[0].ready && attempts[0].url.includes('av1'));
     context.wv.onopen();

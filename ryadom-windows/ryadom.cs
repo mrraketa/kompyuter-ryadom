@@ -1432,6 +1432,23 @@ static class Http
         }
     }
 
+    internal static Resp FilePost(Url u,string token,byte[] body)
+    {
+        if(!u.Tls||u.Key.Length!=43) throw new IOException("Для обмена нужен защищённый канал");
+        Socket socket;
+        using(Stream s=Net.Open(u,15000,out socket))
+        {
+            byte[] head=Encoding.ASCII.GetBytes("POST /exchange HTTP/1.1\r\nHost: "+u.HostHeader()+
+                "\r\nUser-Agent: RyadomWin/"+Program.Version+"\r\nContent-Type: application/octet-stream\r\nCookie: t="+token+
+                "\r\nContent-Length: "+body.Length+"\r\nConnection: close\r\n\r\n");
+            s.Write(head,0,head.Length);s.Write(body,0,body.Length);s.Flush();
+            InBuf input=new InBuf(s); Resp r=new Resp();
+            ReadHead(input,r);
+            if(r.Code==200) ReadBody(input,r,1024*1024);
+            return r;
+        }
+    }
+
     internal static void ReadHead(InBuf inb, Resp r)
     {
         string first = ReadLine(inb);
@@ -8002,6 +8019,382 @@ sealed class Target
     }
 }
 
+// Файлы не используют канал видео или буфер текста. В локальной сети
+// получаем подписанный отпечаток, потом тот же закреплённый TLS, что и на VPS.
+sealed class FileRemote
+{
+    const int Block=512*1024;
+    readonly List<Url> addresses;
+    readonly string token;
+    Url selected;
+    public volatile bool Cancelled,Paused;
+    public Action<long,long> Progress;
+    public sealed class Entry
+    {
+        public string Name;
+        public long Size;
+    }
+    internal sealed class Denied : IOException { public Denied(string msg):base(msg){} }
+    public FileRemote(List<Url> order,string auth)
+    {
+        addresses=new List<Url>(order);token=auth;
+    }
+    static readonly UTF8Encoding utf=new UTF8Encoding(false,true);
+    static string B64(string name) { return Convert.ToBase64String(utf.GetBytes(name)); }
+    static string Name(string encoded)
+    {
+        string name=utf.GetString(Convert.FromBase64String(encoded));
+        if(name.Length>180||name.Length==0||name[0]=='.'||name.EndsWith(".")||name!=name.Trim()||
+            name.IndexOfAny(Path.GetInvalidFileNameChars())>=0||name!=Path.GetFileName(name)||
+            Regex.IsMatch(name,@"(?i)^(?:con|prn|aux|nul|conin\$|conout\$|clock\$|com[0-9¹²³]|lpt[0-9¹²³]) *(?:\.|$)|^(?:desktop\.ini|thumbs\.db)$|\.(?:lnk|url|scf|library-ms|search-ms|searchconnector-ms|local|website|settingcontent-ms|theme|pif|desklink)$"))
+            throw new Denied("ПК передал недопустимое имя");
+        foreach(char c in name) if(char.IsControl(c)||Char.GetUnicodeCategory(c)==UnicodeCategory.Format) throw new Denied("Недопустимое имя");
+        return name;
+    }
+    Url Pin(Url address)
+    {
+        if(address.Tls)
+        {
+            if(address.Key.Length==43) return address;
+            throw new IOException("Для обмена подключись по домашней сети или своему VPS");
+        }
+        string nonce=Guid.NewGuid().ToString("N");
+        string path="/auth?fx="+nonce+"&k="+Discovery.TokId(token)+"&mac="+Discovery.Hmac(token,"files-ask\n"+nonce);
+        Resp resp=Http.Get(address,path,null,6000,8192);
+        var o=Js.Obj(resp.Text());
+        string pin=Js.Str(o,"files",""),sig=Js.Str(o,"fileSig","");
+        if(resp.Code!=200||pin.Length!=43||Url.NormKey(pin)!=pin||
+            sig!=Discovery.Hmac(token,"files-key\n"+nonce+"\n"+pin))
+            throw new IOException("Нет защищённого обмена. Проверь версию программы на ПК");
+        return new Url(true,address.Host,address.Port,pin);
+    }
+    void Check()
+    {
+        while(Paused&&!Cancelled) Thread.Sleep(80);
+        if(Cancelled) throw new OperationCanceledException();
+    }
+    static string Text(byte[] b)
+    {
+        if(b.Length==0||b[b.Length-1]!=10) throw new Denied("Некорректный ответ ПК");
+        return utf.GetString(b,0,b.Length-1);
+    }
+    byte[] Call(string command,byte[] chunk=null,int size=0)
+    {
+        byte[] line=utf.GetBytes(command+"\n"), data=line;
+        if(size!=0)
+        {
+            data=new byte[line.Length+size];
+            Buffer.BlockCopy(line,0,data,0,line.Length); Buffer.BlockCopy(chunk,0,data,line.Length,size);
+        }
+        string reason="Компьютер недоступен. Проверь сеть и доступ";
+        bool cancel=command.StartsWith("cancel\t",StringComparison.Ordinal);
+        if(String.IsNullOrEmpty(token)) throw new Denied("Сначала подключись к компьютеру");
+        for(int attempt=0;attempt<(cancel?1:7);attempt++)
+        {
+            if(!cancel) Check();
+            if(attempt>0)
+            {
+                int delay=Math.Min(3000,250<<(attempt-1));
+                for(int i=0;i<delay;i+=50) {Check();Thread.Sleep(50);}
+                Check();
+            }
+            if(selected==null)
+            {
+                foreach(Url address in addresses)
+                {
+                    try {selected=Pin(address);break;}
+                    catch(IOException e){reason=e.Message;}
+                    catch(Exception){reason="Не удалось проверить защищённое соединение";}
+                }
+            }
+            if(selected==null) {if(attempt==0||cancel)break;continue;}
+            try
+            {
+                Resp resp=Http.FilePost(selected,token,data);
+                if(resp.Code==401||resp.Code==403) throw new Denied("Доступ закрыт. Подключись к ПК заново");
+                if(resp.Code!=200) throw new Denied("Обнови программу на другом ПК");
+                byte[] b=resp.Body;
+                if(b.Length>0&&b[0]==1) return b;
+                string value=Text(b);
+                if(value=="busy") {reason="Компьютер занят другими передачами";continue;}
+                if(value.StartsWith("err\t")) throw new Denied(value.Substring(4));
+                if(value.StartsWith("wait\t")) throw new Denied("Первый обмен. На ПК открой «Настройки → Обмен файлами». Сверь номер "+value.Substring(5)+" и разреши обмен. Затем нажми «Обновить».");
+                return b;
+            }
+            catch(Denied){throw;}
+            catch(Exception e)
+            {
+                if(!(e is IOException||e is SocketException||e is AuthenticationException)) throw;
+                if(attempt>0) selected=null;
+                reason="Связь прервалась. Проверь подключение к ПК";
+            }
+        }
+        throw new Denied(reason);
+    }
+    public List<Entry> List()
+    {
+        string[] rows=Text(Call("list")).Split('\n');
+        if(rows[0]!="list"||rows.Length>1001) throw new Denied("Не удалось получить список файлов");
+        var result=new List<Entry>();
+        for(int i=1;i<rows.Length;i++)
+        {
+            if(rows[i].Length==0) continue;
+            string[] fields=rows[i].Split('\t');long size;
+            if(fields.Length!=2||!long.TryParse(fields[0],out size)||size<0) throw new Denied("Неверный размер файла");
+            result.Add(new Entry{Name=Name(fields[1]),Size=size});
+        }
+        result.Sort(delegate(Entry a,Entry b){return StringComparer.CurrentCultureIgnoreCase.Compare(a.Name,b.Name);});
+        return result;
+    }
+    public string Send(string path)
+    {
+        using(var input=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read))
+            return Copy(true,input,Path.GetFileName(path),input.Length);
+    }
+    public string Receive(Entry item,Stream output)
+    {
+        return Copy(false,output,item.Name,item.Size);
+    }
+    string Copy(bool send,Stream stream,string name,long length)
+    {
+        string id=Guid.NewGuid().ToString("N");
+        if(length<0||length>(32L<<30)) throw new Denied("Сейчас можно передавать до 32 ГБ за файл");
+        bool active=false;
+        try
+        {
+            Check();
+            if(Text(Call((send?"send":"get")+"\t"+id+"\t"+B64(name)+"\t"+length))!="at\t0") throw new Denied("ПК не открыл файл");
+            active=true;
+            using(var hash=Crypto.SHA256.Create())
+            {
+                byte[] data=send?new byte[Block]:null;
+                long done=0;
+                while(done<length)
+                {
+                    Check();
+                    int n=(int)Math.Min(Block,length-done);
+                    if(send)
+                    {
+                        int used=0;
+                        while(used<n){int c=stream.Read(data,used,n-used);if(c<=0) throw new EndOfStreamException();used+=c;}
+                        if(Text(Call("put\t"+id+"\t"+done,data,n))!="at\t"+(done+n)) throw new Denied("Не совпадает размер переданных данных");
+                        hash.TransformBlock(data,0,n,null,0);
+                    }
+                    else
+                    {
+                        byte[] bytes=Call("read\t"+id+"\t"+done);
+                        if(bytes.Length!=n+1||bytes[0]!=1) throw new Denied("Файл получен не полностью");
+                        stream.Write(bytes,1,n);hash.TransformBlock(bytes,1,n,null,0);
+                    }
+                    done+=n;
+                    if(Progress!=null) Progress(done,length);
+                }
+                Check();
+                hash.TransformFinalBlock(new byte[0],0,0);
+                string digest=BitConverter.ToString(hash.Hash).Replace("-","").ToLowerInvariant();
+                string ack=Text(Call("done\t"+id+"\t"+digest));
+                if(!ack.StartsWith("done\t")) throw new Denied("ПК не подтвердил получение");
+                active=false;
+                return Name(ack.Substring(5));
+            }
+        }
+        finally {if(active) try { Call("cancel\t"+id); } catch {}}
+    }
+}
+
+sealed class ExchangePanel : StackPanel
+{
+    readonly FileRemote remote;
+    readonly StackPanel rows=new StackPanel();
+    readonly TextBlock status,selection;
+    readonly Btn send,choose,refresh,pause,stop;
+    readonly ProgressBar progress=new ProgressBar{Minimum=0,Maximum=100,Height=5,Margin=new Thickness(0,8,0,8)};
+    readonly string recipient;
+    readonly List<string> paths=new List<string>();
+    bool busy,closed,ready;
+    static string Size(long n)
+    {
+        return n<1024?n+" Б":n<1048576?(n/1024.0).ToString("0.#")+" КБ":(n/1048576.0).ToString("0.##")+" МБ";
+    }
+    static Btn Button(Panel parent,string label,bool main,Action run)
+    {
+        var btn=new Btn(label,main){Margin=new Thickness(0,0,8,8),HorizontalAlignment=HorizontalAlignment.Left};
+        btn.Clicked+=delegate {run();};
+        parent.Children.Add(btn);return btn;
+    }
+    TextBlock Note(string text)
+    {
+        var note=UI.Tx(text,T.Body,T.SubText,false);
+        note.TextWrapping=TextWrapping.Wrap;note.TextTrimming=TextTrimming.None;note.MaxHeight=Double.PositiveInfinity;
+        note.Margin=new Thickness(0,6,0,12);
+        Children.Add(note);return note;
+    }
+    public ExchangePanel(Pc pc,List<Url> order,Action back)
+    {
+        remote=new FileRemote(order,pc.Token);
+        recipient=String.IsNullOrWhiteSpace(pc.Name)?"Компьютер":pc.Name;
+        Margin=new Thickness(24,18,24,24);MaxWidth=720;Background=T.Bg;
+        Children.Add(UI.Link("Назад",T.Body,back));
+        var title=UI.Tx("Файлы · "+recipient,T.Title,T.Text,true);
+        title.TextWrapping=TextWrapping.Wrap;title.TextTrimming=TextTrimming.None;title.Margin=new Thickness(0,14,0,0);Children.Add(title);
+        selection=Note("Выбери файлы или перетащи их сюда. Сначала покажем, что уйдёт в папку «Обмен».");
+        var actions=new WrapPanel();Children.Add(actions);
+        choose=Button(actions,"Выбрать файлы",false,delegate {
+            if(busy) return;
+            var dialog=new Microsoft.Win32.OpenFileDialog{Title="Что отправить на "+recipient,Multiselect=true,CheckFileExists=true};
+            if(dialog.ShowDialog(Window.GetWindow(this))==true) Select(dialog.FileNames);
+        });
+        send=Button(actions,"Отправить",true,Send);
+        refresh=Button(actions,"Обновить",false,delegate {
+            if(busy)return;
+            if(paths.Count>0){paths.Clear();selection.Text="Выбери файлы или перетащи их сюда.";State(false,false);}
+            Refresh("");
+        });
+        pause=Button(actions,"Пауза",false,delegate {remote.Paused=!remote.Paused;pause.SetText(remote.Paused?"Продолжить":"Пауза");});
+        stop=Button(actions,"Отменить",false,delegate {remote.Cancelled=true;status.Text="Останавливаю передачу…";});
+        Children.Add(progress);
+        status=Note("");status.Foreground=T.Text;
+        Children.Add(UI.Tx("Папка «Обмен»",T.Large,T.Text,true));
+        rows.Margin=new Thickness(0,10,0,0);
+        Children.Add(rows);
+        AllowDrop=true;
+        DragOver+=delegate(object sender,DragEventArgs e) {e.Effects=!busy&&ready&&e.Data.GetDataPresent(DataFormats.FileDrop)?DragDropEffects.Copy:DragDropEffects.None;e.Handled=true;};
+        Drop+=delegate(object sender,DragEventArgs e){e.Handled=true;if(!busy&&e.Data.GetDataPresent(DataFormats.FileDrop)) Select((string[])e.Data.GetData(DataFormats.FileDrop));};
+        Loaded+=delegate { if(!closed&&!busy) Refresh(""); };
+        Unloaded+=delegate {closed=true;remote.Cancelled=true;};
+        State(false,false);
+    }
+    void Select(string[] files)
+    {
+        if(busy||!ready||files==null||files.Length==0) return;
+        paths.Clear();
+        long size=0;
+        try
+        {
+            foreach(string path in files)
+            {
+                var item=new FileInfo(path);
+                if(!item.Exists||(item.Attributes&FileAttributes.ReparsePoint)!=0||files.Length>100) throw new IOException();
+                size+=item.Length;paths.Add(path);
+            }
+            selection.Text="В «Обмен» на "+recipient+" · "+Size(size)+"\n"+string.Join("\n",Array.ConvertAll(paths.ToArray(),Path.GetFileName));
+        }
+        catch {paths.Clear();selection.Text="Выбери до 100 обычных файлов без папок и ссылок.";}
+        State(false,false);
+    }
+    void State(bool running,bool moving)
+    {
+        busy=running;
+        choose.IsEnabled=!running&&ready;
+        rows.IsEnabled=!running&&ready&&paths.Count==0;
+        refresh.IsEnabled=!running;
+        refresh.SetText(paths.Count>0?"Снять выбор":"Обновить");
+        send.Visibility=paths.Count>0&&!running?Visibility.Visible:Visibility.Collapsed;
+        pause.Visibility=stop.Visibility=progress.Visibility=moving?Visibility.Visible:Visibility.Collapsed;
+        progress.Value=0; pause.SetText("Пауза");
+    }
+    void Job(string msg,bool move,Func<Action> task)
+    {
+        if(busy||closed)return;
+        remote.Cancelled=remote.Paused=false;State(true,move);status.Text=msg;
+        ThreadPool.QueueUserWorkItem(delegate{
+            Action done;
+            try {done=task();}
+            catch(Exception e)
+            {
+                string why=e is OperationCanceledException?"Передача отменена":e is FileRemote.Denied?e.Message:"Не удалось завершить передачу. Проверь сеть и место на диске.";
+                done=delegate {status.Text=why;rows.Children.Clear();};
+            }
+            if(!Dispatcher.HasShutdownStarted) Dispatcher.BeginInvoke(new Action(delegate{
+                if(closed)return;
+                State(false,false);done();
+            }));
+        });
+    }
+    void Meter(string name)
+    {
+        var clock=Stopwatch.StartNew();long previous=-100;
+        remote.Progress=delegate(long count,long total){
+            long elapsed=clock.ElapsedMilliseconds;
+            if(elapsed-previous<100&&count!=total)return;
+            previous=elapsed;
+            string s=name+" · "+Size(count)+" из "+Size(total)+" · "+Size((long)(count*1000.0/Math.Max(elapsed,1)))+"/с";
+            Dispatcher.BeginInvoke(new Action(delegate {if(!closed){status.Text=s;progress.Value=count*100.0/Math.Max(total,1);}}));
+        };
+    }
+    void Send()
+    {
+        var files=paths.ToArray();
+        Job("Отправляю на "+recipient+"…",true,delegate{
+            var result=new List<string>();
+            foreach(string path in files)
+            {
+                Meter(Path.GetFileName(path));
+                result.Add(remote.Send(path));
+                Dispatcher.BeginInvoke(new Action(delegate {paths.Remove(path);selection.Text=string.Join("\n",Array.ConvertAll(paths.ToArray(),Path.GetFileName));}));
+            }
+            return delegate{selection.Text="Можно выбрать или перетащить другие файлы.";Refresh("Отправлено · "+string.Join(", ",result.ToArray()));};
+        });
+    }
+    void Refresh(string msg)
+    {
+        if(busy||closed)return;
+        ready=false;
+        Job("Открываю папку…",false,delegate{
+            var files=remote.List();
+            return delegate {
+                ready=true;State(false,false);rows.Children.Clear();status.Text=msg.Length>0?msg:files.Count==0?"Папка пуста":"Выбери файл, чтобы скачать его на этот компьютер.";
+                foreach(var item in files)
+                {
+                    var entry=item;
+                    var row=new DockPanel{Margin=new Thickness(0,3,0,3)};
+                    var get=Button(row,"Скачать",false,delegate {Receive(entry);});
+                    DockPanel.SetDock(get,Dock.Right);
+                    var title=UI.Tx(item.Name+"  ·  "+Size(item.Size),T.Body,T.Text,false);
+                    title.TextTrimming=TextTrimming.CharacterEllipsis;title.ToolTip=item.Name;
+                    title.VerticalAlignment=VerticalAlignment.Center;
+                    row.Children.Add(title);rows.Children.Add(row);
+                }
+            };
+        });
+    }
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFile(string path,uint access,uint share,IntPtr sa,uint mode,uint flags,IntPtr t);
+    void Receive(FileRemote.Entry item)
+    {
+        if(busy)return;
+        var save=new Microsoft.Win32.SaveFileDialog{FileName=item.Name,Title="Сохранить копию под новым именем",OverwritePrompt=false,AddExtension=false};
+        if(save.ShowDialog(Window.GetWindow(this))!=true)return;
+        string target=save.FileName;
+        if(File.Exists(target)||Directory.Exists(target)){status.Text="Такой файл уже есть. Выбери другое имя.";return;}
+        Job("Скачиваю…",true,delegate{
+            Meter(item.Name);
+            string tmp=Path.Combine(Path.GetDirectoryName(target),".ryadom-"+Guid.NewGuid().ToString("N")+".part");
+            bool created=false;
+            try
+            {
+                using(var output=new FileStream(tmp,FileMode.CreateNew,FileAccess.Write,FileShare.None))
+                {
+                    created=true;
+                    remote.Receive(item,output);
+                    output.Flush(true);
+                }
+                using(var h=CreateFile(tmp+":Zone.Identifier",0x40000000,0,IntPtr.Zero,2,0x00200000,IntPtr.Zero))
+                using(var z=new FileStream(h,FileAccess.Write))
+                {
+                    byte[] mark=Encoding.ASCII.GetBytes("[ZoneTransfer]\r\nZoneId=3\r\n");
+                    z.Write(mark,0,mark.Length);
+                }
+                if(remote.Cancelled)throw new OperationCanceledException();
+                File.Move(tmp,target);
+                created=false;
+                return delegate {status.Text="Сохранено · "+Path.GetFileName(target);};
+            }
+            finally {if(created)try{File.Delete(tmp);}catch{}}
+        });
+    }
+}
+
 sealed class MainView : Grid
 {
     readonly Store store;
@@ -8540,6 +8933,19 @@ sealed class MainView : Grid
         line.Margin = new Thickness(0, 2, 0, 0);
         line.ToolTip = status;
         tx.Children.Add(line);
+        if(saved!=null&&!String.IsNullOrEmpty(saved.Token))
+        {
+            var files=UI.Link("Файлы",T.Body,delegate {
+                string lan=null;
+                foreach(Found hit in found.Values) if(saved.Mine(hit)){lan=hit.Lan;break;}
+                var routes=saved.Order(lan??saved.Lan);
+                if(Program.InHost) routes.RemoveAll(delegate(Url u){return EmbeddedViewer.IsSelf(u.Host);});
+                SetPage(new ExchangePanel(saved,routes,Back));
+            });
+            files.Margin=new Thickness(0,5,0,0);
+            files.HorizontalAlignment=HorizontalAlignment.Left;
+            tx.Children.Add(files);
+        }
         Grid.SetColumn(tx, 1); g.Children.Add(tx);
 
         // «Убрать» — значком в своей колонке перед кнопкой: словом в строке адреса
@@ -10282,7 +10688,7 @@ sealed class ViewUi : Grid, IFrameTarget
         Sep(row, new Thickness(4, 0, 4, 0));
         BCad = Add(row, new DBtn("Ctrl+Alt+Del", false), "Послать Ctrl+Alt+Del компьютеру", Tabler.ShieldLock, null);
         // Общий буфер текста (идея из TwinDesk, код свой): щелчок — меню из двух пунктов.
-        BClip = Add(row, new DBtn("Буфер", false), "Текст из буфера ноутбука — на компьютер и обратно", Tabler.Clipboard, null);
+        BClip = Add(row, new DBtn("Файлы и текст", false), "Папка обмена и буфер текста", Tabler.Clipboard, null);
         Sep(row, new Thickness(4, 0, 4, 0));
         BOff = Add(row, new DBtn("Отключиться", true), null, Tabler.PlugX, null);
         bar.Child = row;
@@ -11987,6 +12393,18 @@ sealed class ViewWin : Window, ISessionListener
                 }));
             });
         };
+        var files=new MenuItem{Header="Файлы · открыть папку обмена"};
+        files.Click+=delegate {
+            if(ses==null)return;
+            var window=new Window {Owner=this,WindowStartupLocation=WindowStartupLocation.CenterOwner,MinWidth=380,MinHeight=350};
+            UI.Setup(window,"Компьютер рядом · Файлы",570,570);
+            var addresses=new List<Url>(urls);
+            addresses.Remove(ses.Url);addresses.Insert(0,ses.Url);
+            var body=new ExchangePanel(pc,addresses,delegate{window.Close();});
+            window.Content=new ScrollViewer{Content=body,VerticalScrollBarVisibility=ScrollBarVisibility.Auto};
+            window.Show();
+        };
+        m.Items.Add(files);m.Items.Add(new Separator());
         m.Items.Add(to);
         m.Items.Add(from);
         m.PlacementTarget = ui.BClip;
@@ -12769,7 +13187,7 @@ static class Program
 {
     // Номер версии живёт только здесь: СОБРАТЬ.bat берёт его отсюда для
     // ryadom-pc.json, а по json программа на ноутбуке узнаёт, что пора обновиться.
-    public const int Version = 38;
+    public const int Version = 39;
     internal static bool InHost;
 
     /// Куда класть записку о подмене (Upd) и журнал окна просмотра. null — к настройкам.

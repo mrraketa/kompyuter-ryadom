@@ -483,7 +483,8 @@ public final class MainActivity extends Activity {
                     enter(t, null);
                 }
             }, sv == null ? null : () -> askRemove(sv),
-                    sv != null && !sv.token.isEmpty() ? () -> mirrorSpecific(sv) : null, sv == null ? 0 : sv.lastConnection);
+                    sv != null && !sv.token.isEmpty() ? () -> mirrorSpecific(sv) : null, sv == null ? 0 : sv.lastConnection,
+                    sv==null||sv.token.isEmpty()?null:()->openExchange(sv));
         }
 
         List<Pc> rest = new ArrayList<>();
@@ -502,7 +503,8 @@ public final class MainActivity extends Activity {
                 card(x.name.isEmpty() ? addr : x.name, addr, st, Ui.TEXT2, () -> {
                     if (x.token.isEmpty()) enter(Target.of(x), null);
                     else connect(x, null);
-                }, () -> askRemove(x), !x.training && !x.token.isEmpty() && far && wifiNow ? () -> showMine(x, null) : null, x.training ? 0 : x.lastConnection);
+                }, () -> askRemove(x), !x.training && !x.token.isEmpty() && far && wifiNow ? () -> showMine(x, null) : null, x.training ? 0 : x.lastConnection,
+                        x.token.isEmpty()?null:()->openExchange(x));
             }
         }
 
@@ -641,9 +643,9 @@ public final class MainActivity extends Activity {
     }
 
     private void card(String name,String addr,String status,int color,Runnable go,Runnable remove) {
-        card(name,addr,status,color,go,remove,null,0);
+        card(name,addr,status,color,go,remove,null,0,null);
     }
-    private void card(String name,String addr,String status,int color,Runnable go,Runnable remove,Runnable show,long connected) {
+    private void card(String name,String addr,String status,int color,Runnable go,Runnable remove,Runnable show,long connected,Runnable exchange) {
         MenuUi.divider(computers);
         LinearLayout row=MenuUi.line(this);
         int p=Ui.dp(this,14),sz=Ui.dp(this,44);
@@ -689,17 +691,38 @@ public final class MainActivity extends Activity {
             LinearLayout buttons=MenuUi.card(actions);
             MenuDialog dialog=actionsDialog(computerIcon(name),title.getText(),actions,"Закрыть");
             MenuUi.row(buttons,R.drawable.ic_desktop,"Подключиться",()->{dialog.dismiss(); open.run();});
+            if(exchange!=null)MenuUi.row(buttons,R.drawable.ic_folder,"Файлы",()->{dialog.dismiss();exchange.run();});
             if(show!=null)MenuUi.row(buttons,R.drawable.ic_phone,"Показать мой экран",()->{dialog.dismiss();show.run();});
             if(remove!=null)MenuUi.row(buttons,R.drawable.ic_disconnect,"Убрать из списка",()->{dialog.dismiss();remove.run();}).setTextColor(Ui.DANGER);
             dialog.open();
         };
         row.addView(MenuUi.iconButton(this,R.drawable.ic_dots_v,"О компьютере · "+name,details));
         item.setOnLongClickListener(v->{details.run();return true;});
+        if(exchange!=null) {
+            row.addView(MenuUi.iconButton(this,R.drawable.ic_folder,"Файлы · "+name,exchange),row.getChildCount()-1);
+        }
         computers.addView(row,MenuUi.lp(-1,-2));
     }
 
     private static String shortAddr(String a) {
         try { return Url.parse(a).shortText(); } catch (IOException e) { return a; }
+    }
+
+    private ExchangeSheet fileSheet;
+    private void openExchange(Pc p){
+        cancelMirror();
+        String lan=null;
+        for(Discovery.Found f:found.values())
+            if(p.mine(f)&&f.signed.contains(p.token)&&Net.now()-f.sigAt<FOUND_TTL){lan=f.lan();break;}
+        // Для сохранённого LAN-адреса сначала доказывается владение пропуском
+        // со стороны ПК, сам пропуск уходит только внутри закреплённого TLS.
+        if(lan==null&&!p.training&&!p.lan.isEmpty())lan=p.lan;
+        if(fileSheet!=null)fileSheet.close();
+        fileSheet=new ExchangeSheet(this,p.order(lan),p.token,p.name);
+    }
+    @Override protected void onDestroy(){
+        if(fileSheet!=null)fileSheet.close();
+        super.onDestroy();
     }
 
     private void askRemove(Pc p) {
@@ -1360,6 +1383,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
+        if(fileSheet!=null&&fileSheet.result(req,res,data))return;
         if (req == REQ_SCAN) {
             if (res == QrScanActivity.RESULT_MANUAL) askAddress();
             else if (res == RESULT_OK && data != null) confirmLink(QrScanActivity.result(data));
