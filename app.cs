@@ -17634,11 +17634,13 @@ static class Srv
             int t0 = Tk.Now, to = HeadMs;
             ns.ReadTimeout = to;
 
+            bool fileTunnel=false;
+        ReadRequest:
             StringBuilder head = new StringBuilder();
             bool done = false;
             // На одном домашнем порту оставляем прежний HTTP для просмотра,
             // для обмена принимаем только TLS с ключом устройства.
-            bool fileLink=false;
+            bool fileLink=fileTunnel;
             if(!c.Tls&&!c.Vps&&c.Tc!=null)
             {
                 byte[] start=new byte[1];
@@ -17920,7 +17922,26 @@ static class Srv
             }
             finally { if (dl != null) DlDone(dl); }
 
-            curSite = RequestSite(full, c.Tls, !c.Vps && !loop && Gate.IsGateway(ra.ToString()), Home.Url);
+            bool gateway=!c.Vps && !loop && Gate.IsGateway(ra.ToString());
+            string homeUrl=Home.Url;
+            curSite = RequestSite(full,c.Tls,gateway,homeUrl);
+            bool fileGateway=!c.Tls && c.Tc!=null && FileOrigin(gateway,curSite,homeUrl);
+            if(path=="/exchange-ws")
+            {
+                // Внешний HTTPS заканчивается на роутере. Внутренний TLS заканчивается
+                // только здесь. Пропуск, команда и файл идут внутри второго соединения.
+                if(!fileGateway || parts[0]!="GET" || !FileUpgrade(full) ||
+                   !Exchange.CheckProbe(S(q,"fx"),S(q,"k"),S(q,"mac"),"files-ws"))
+                { Empty(ns,"403 Forbidden"); c.Close(); return; }
+                ns.WriteTimeout=HeadMs;
+                SendUpgrade(ns,Hdr(full,"sec-websocket-key"));
+                t0=Tk.Now;to=HeadMs;ns.ReadTimeout=to;
+                ns=c.S=Tls.Accept(new FileFrames(ns));
+                c.Tls=true;fileTunnel=true;
+                // Читаем внутренний запрос с нуля. fileLink допускает только /exchange
+                // с доказательством ключа приложения. Внешние cookie не переносятся.
+                goto ReadRequest;
+            }
             // Браузер передаёт код и подтверждение одноразового входа в теле.
             // Для приложений оставляем прежний запрос с pin и старым пропуском.
             bool webLogin = path == "/web-login";
@@ -17940,7 +17961,7 @@ static class Srv
             else if (q.ContainsKey("pin") && !OwnPage(full))
             { Empty(ns, "403 Forbidden"); c.Close(); return; }
 
-            bool home = HomeOf(c, full);
+            bool home = !fileTunnel && HomeOf(c, full);
             // Как здесь входят — для приложений, до страницы кода: дома с
             // аутентификатором код не нужен, и страницу они тогда не показывают.
             // «Кабель сам»: приложение на телефоне получило через adb одноразовый
@@ -17952,7 +17973,7 @@ static class Srv
             // положены — иначе чужое приложение на телефоне переслало бы их сюда
             // через такой туннель (КА-1). Проверка здесь — на случай, если тот
             // отказ когда-нибудь ослабят.
-            bool viaCable = loop && !Proxied(full);
+            bool viaCable = !fileTunnel && loop && !Proxied(full);
             // Подтверждённый кабель (П-10): петля без заголовков посредника, и
             // телефон правда на USB. Для набора качества (athome) и свежести кода
             // это дом — по кабелю раньше стоял «В дороге», а пропуск с истёкшим
@@ -18001,7 +18022,7 @@ static class Srv
                 string proof = "";
                 if (home && !c.Vps && parts[0] == "GET" && q.ContainsKey("lan"))
                     proof = Ryadom.LocalProof(c, S(q, "lan"), S(q, "k"));
-                if((home||viaCable)&&!c.Vps&&parts[0]=="GET"&&q.ContainsKey("fx"))
+                if((home||viaCable||fileGateway)&&!c.Vps&&parts[0]=="GET"&&q.ContainsKey("fx"))
                     proof+=Exchange.Probe(S(q,"fx"),S(q,"k"),S(q,"mac"));
                 byte[] ab = Encoding.UTF8.GetBytes("{\"mode\":\"" + (Gate.On ? "totp" : "pin") + "\",\"home\":" + (home ? "true" : "false") + proof +
 #if RYADOM_HOSTING
@@ -18051,7 +18072,7 @@ static class Srv
                 if(!ok) Empty(ns,"401 Unauthorized");
                 else if(!c.Tls||c.AppKey==null||parts[0]!="POST"||qi>=0||
                     Hdr(full,"origin").Length!=0||Hdr(full,"sec-fetch-site").Length!=0||
-                    (!c.Vps&&(!fileLink||!(home||viaCable)))||!Gate.Tokens(full,false).Contains(curTok))
+                    (!c.Vps&&(!fileLink||!(home||viaCable||fileTunnel)))||!Gate.Tokens(full,false).Contains(curTok))
                     Empty(ns,"403 Forbidden");
                 else Exchange.Serve(c,ns,full,curTok);
                 c.Close();return;
@@ -19581,6 +19602,119 @@ f.addEventListener('input',chk);chk();
     // а ClientWebSocket/HttpListener сюда не годятся — им нужен админ.
     // mode: 0 — ввод, 1 — картинка кусками (jpeg), 2 — видеопоток H.264, 3 — звук,
     // 4 — видеопоток, а зритель умеет и AV1, 5 — микрофон с устройства (/wsm)
+// Только двоичные сообщения наших клиентов. Кадры несут записи TLS, а не HTTP роутера.
+    // Один upgrade обрабатывает ровно один запрос обмена.
+    sealed class FileFrames : Stream
+    {
+        readonly Stream wire;
+        readonly byte[] mask=new byte[4];
+        int left,pos;
+        readonly int started=Tk.Now;
+        public FileFrames(Stream stream) { wire=stream; }
+        void Deadline()
+        {
+            int rest=45000-(Tk.Now-started);
+            if(rest<=0) throw new IOException("Истекло время блока обмена");
+            if(wire.ReadTimeout<0||wire.ReadTimeout>rest) wire.ReadTimeout=rest;
+        }
+        int Octet()
+        {
+            Deadline();
+            int b=wire.ReadByte();
+            if(b<0) throw new EndOfStreamException();
+            return b;
+        }
+        public override int Read(byte[] bytes,int offset,int count)
+        {
+            if(count==0) return 0;
+            while(left==0)
+            {
+                int op=Octet(), size=Octet();
+                if((size&128)==0 || (op!=130 && op!=137 && op!=138 && op!=136)) throw new IOException();
+                if(op==136) return 0;
+                size&=127;
+                if(size==127 || (op!=130 && size>125)) throw new IOException();
+                if(size==126)
+                {
+                    size=Octet()*256+Octet();
+                    if(size<126) throw new IOException();
+                }
+                for(int i=0;i<4;++i) mask[i]=(byte)Octet();
+                if(op!=130)
+                {
+                    byte[] pong=new byte[size+2];
+                    pong[0]=138;pong[1]=(byte)size;
+                    for(int i=0;i<size;++i) pong[i+2]=(byte)(Octet()^mask[i&3]);
+                    if(op==137) wire.Write(pong,0,pong.Length);
+                    continue;
+                }
+                left=size;pos=0;
+            }
+            Deadline();
+            int n=wire.Read(bytes,offset,Math.Min(count,left));
+            if(n<=0) throw new EndOfStreamException();
+            for(int i=0;i<n;i++) bytes[offset+i]^=mask[pos++&3];
+            left-=n;
+            return n;
+        }
+        public override void Write(byte[] bytes,int offset,int count)
+        {
+            while(count>0)
+            {
+                int size=Math.Min(32768,count);
+                byte[] header=size<126 ? new byte[]{130,(byte)size} : new byte[]{130,126,(byte)(size>>8),(byte)size};
+                wire.Write(header,0,header.Length);
+                wire.Write(bytes,offset,size);
+                offset+=size;count-=size;
+            }
+        }
+        public override void Flush(){wire.Flush();}
+        protected override void Dispose(bool disposing){if(disposing) wire.Dispose();base.Dispose(disposing);}
+        public override bool CanTimeout{get{return true;}}
+        public override int ReadTimeout{get{return wire.ReadTimeout;}set{wire.ReadTimeout=value;}}
+        public override int WriteTimeout{get{return wire.WriteTimeout;}set{wire.WriteTimeout=value;}}
+        public override bool CanRead{get{return true;}}
+        public override bool CanWrite{get{return true;}}
+        public override bool CanSeek{get{return false;}}
+        public override long Length{get{throw new NotSupportedException();}}
+        public override long Position{get{throw new NotSupportedException();}set{throw new NotSupportedException();}}
+        public override void SetLength(long n){throw new NotSupportedException();}
+        public override long Seek(long n,SeekOrigin origin){throw new NotSupportedException();}
+    }
+
+    static bool FileOrigin(bool gateway, Uri site, string url)
+    {
+        return gateway && site!=null && site.Scheme=="https" && site.Equals(HomeSite(url));
+    }
+    static void SendUpgrade(Stream ns,string key)
+    {
+        string acc;
+        using (System.Security.Cryptography.SHA1 sha = System.Security.Cryptography.SHA1.Create())
+            acc = Convert.ToBase64String(sha.ComputeHash(
+                Encoding.ASCII.GetBytes(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")));
+
+        byte[] hs = Encoding.ASCII.GetBytes(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+            "Sec-WebSocket-Accept: " + acc + "\r\n\r\n");
+        ns.Write(hs, 0, hs.Length);
+        ns.Flush();
+    }
+
+    static bool FileUpgrade(string full)
+    {
+        if(!String.Equals(Hdr(full,"upgrade"),"websocket",StringComparison.OrdinalIgnoreCase) ||
+           Hdr(full,"sec-websocket-version")!="13" || Hdr(full,"origin")!="" ||
+           Hdr(full,"sec-fetch-site")!="" || Hdr(full,"transfer-encoding")!="" ||
+           (Hdr(full,"content-length")!="" && Hdr(full,"content-length")!="0") ||
+           Hdr(full,"sec-websocket-extensions")!="") return false;
+        string key=Hdr(full,"sec-websocket-key");
+        try { if(key.Length!=24 || Convert.FromBase64String(key).Length!=16) return false; }
+        catch(FormatException){return false;}
+        foreach(string t in Hdr(full,"connection").Split(','))
+            if(String.Equals(t.Trim(),"upgrade",StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
+    }
+
     static void WebSock(System.IO.Stream ns, string head, int mode)
     {
         bool video = mode != 0 && mode != 5;
@@ -19594,16 +19728,7 @@ f.addEventListener('input',chk);chk();
         }
         if (key.Length == 0) { Empty(ns, "400 Bad Request"); return; }
 
-        string acc;
-        using (System.Security.Cryptography.SHA1 sha = System.Security.Cryptography.SHA1.Create())
-            acc = Convert.ToBase64String(sha.ComputeHash(
-                Encoding.ASCII.GetBytes(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")));
-
-        byte[] hs = Encoding.ASCII.GetBytes(
-            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
-            "Sec-WebSocket-Accept: " + acc + "\r\n\r\n");
-        ns.Write(hs, 0, hs.Length);
-        ns.Flush();
+        SendUpgrade(ns,key);
 
         WsSess se = new WsSess();
         se.ns = ns;
@@ -22867,7 +22992,7 @@ static class Exchange
     }
     // До начала TLS клиент проверяет подпись одноразовой метки. Сам пропуск
     // при этом по HTTP не передаётся. Прямой TLS принимает только /exchange.
-    internal static string Probe(string nonce,string kid,string mac)
+    static string ProbeToken(string nonce,string kid,string mac,string purpose)
     {
         if(!Ryadom.IsHex(nonce,32,32)||!Ryadom.IsHex(kid,16,16)||!Ryadom.IsHex(mac,64,64)) return "";
         string token=null;
@@ -22877,7 +23002,17 @@ static class Exchange
             string t=Srv.SharedToken;
             if(!String.IsNullOrEmpty(t)&&Ryadom.TokId(t)==kid) token=t;
         }
-        if(token==null||!Srv.Same(mac,Ryadom.Hmac(token,"files-ask\n"+nonce))) return "";
+        if(token==null||!Srv.Same(mac,Ryadom.Hmac(token,purpose+"\n"+nonce))) return "";
+        return token;
+    }
+    internal static bool CheckProbe(string nonce,string kid,string mac,string purpose)
+    {
+        return ProbeToken(nonce,kid,mac,purpose).Length>0;
+    }
+    internal static string Probe(string nonce,string kid,string mac)
+    {
+        string token=ProbeToken(nonce,kid,mac,"files-ask");
+        if(token.Length==0) return "";
         if(Tls.Cert()==null||Tls.Pin.Length!=43) return "";
         return ",\"files\":\""+Tls.Pin+"\",\"fileSig\":\""+Ryadom.Hmac(token,"files-key\n"+nonce+"\n"+Tls.Pin)+"\"";
     }
@@ -33673,7 +33808,7 @@ static class Upd
 
     // Номер этой версии. Поднимать при каждой выкладке: tools\podpisat.ps1 берёт
     // его отсюда и номер не больше прошлого подписанного не подписывает.
-    public const int Version = 76;
+    public const int Version = 77;
 
     static bool Verify(byte[] data, byte[] sg, string pub)
     {

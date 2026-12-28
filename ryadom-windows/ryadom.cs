@@ -1121,7 +1121,7 @@ static class Net
     /// запроса (пропуска и кода там ещё нет), строка в журнал и KeyMismatchException.
     /// Через Net.Open идут и HTTP (Http, Api, Upd), и все каналы WebSocket (Ws).
     /// Версии заданы явно: без этого старый .NET предлагает только TLS 1.0.
-    static SslStream Tls(Stream ns, Url u)
+    internal static SslStream Tls(Stream ns, Url u)
     {
         if (u.Key.Length == 0)
         {
@@ -1432,11 +1432,75 @@ static class Http
         }
     }
 
-    internal static Resp FilePost(Url u,string token,byte[] body)
+// Роутер видит только запрос upgrade и записи TLS. Идентификация приложения
+    // и обычный POST выполняются внутри, на том же ключе ПК, что в домашней сети.
+    sealed class FileFrames : Stream
+    {
+        readonly Ws ws;
+        byte[] frame;
+        int offset;
+        FileFrames(Ws w){ws=w;}
+        public static Stream Open(Url router,Url pc,string token)
+        {
+            if(!router.Tls||router.Key.Length!=0||pc.Host!=router.Host||pc.Port!=router.Port)
+                throw new IOException("Неверный адрес обмена");
+            string nonce=Guid.NewGuid().ToString("N");
+            Ws w=Ws.Open(router,"/exchange-ws?fx="+nonce+"&k="+Discovery.TokId(token)+
+                "&mac="+Discovery.Hmac(token,"files-ws\n"+nonce),null,15000);
+            try
+            {
+                w.ReadTimeout=15000;w.WriteTimeout=15000;
+                SslStream inner=Net.Tls(new FileFrames(w),pc);
+                VpsProof.Send(inner,w.Transport,pc,15000);
+                return inner;
+            }
+            catch {w.Close();throw;}
+        }
+        public override int Read(byte[] bytes,int off,int count)
+        {
+            if(count==0) return 0;
+            if(frame==null||offset==frame.Length)
+            {
+                bool text;
+                frame=ws.Read(out text);offset=0;
+                if(frame==null) return 0;
+                if(text||frame.Length==0||frame.Length>65535) throw new IOException("Неверный кадр обмена");
+            }
+            int n=Math.Min(count,frame.Length-offset);
+            Buffer.BlockCopy(frame,offset,bytes,off,n);
+            offset+=n;
+            return n;
+        }
+        public override void Write(byte[] bytes,int off,int count)
+        {
+            while(count>0)
+            {
+                int n=Math.Min(count,32768);
+                byte[] part=new byte[n];
+                Buffer.BlockCopy(bytes,off,part,0,n);
+                ws.Send(Ws.BINARY,part);
+                off+=n;count-=n;
+            }
+        }
+        public override void Flush(){}
+        protected override void Dispose(bool disposing){if(disposing) ws.Close(); base.Dispose(disposing);}
+        public override bool CanTimeout{get{return true;}}
+        public override int ReadTimeout{get{return ws.Transport.ReceiveTimeout;}set{ws.ReadTimeout=value;}}
+        public override int WriteTimeout{get{return ws.Transport.SendTimeout;}set{ws.WriteTimeout=value;}}
+        public override bool CanRead{get{return true;}}
+        public override bool CanWrite{get{return true;}}
+        public override bool CanSeek{get{return false;}}
+        public override long Length{get{throw new NotSupportedException();}}
+        public override long Position{get{throw new NotSupportedException();}set{throw new NotSupportedException();}}
+        public override void SetLength(long n){throw new NotSupportedException();}
+        public override long Seek(long n,SeekOrigin origin){throw new NotSupportedException();}
+    }
+
+    internal static Resp FilePost(Url u,string token,byte[] body,Url router=null)
     {
         if(!u.Tls||u.Key.Length!=43) throw new IOException("Для обмена нужен защищённый канал");
         Socket socket;
-        using(Stream s=Net.Open(u,15000,out socket))
+        using(Stream s=router==null?Net.Open(u,15000,out socket):FileFrames.Open(router,u,token))
         {
             byte[] head=Encoding.ASCII.GetBytes("POST /exchange HTTP/1.1\r\nHost: "+u.HostHeader()+
                 "\r\nUser-Agent: RyadomWin/"+Program.Version+"\r\nContent-Type: application/octet-stream\r\nCookie: t="+token+
@@ -1903,6 +1967,7 @@ sealed class Ws
     long pingAt;
     public volatile int RttMs = -1;
 
+    internal Socket Transport { get { return sock; } }
     Ws(Socket s, Stream raw, InBuf inb) { sock = s; this.raw = raw; this.inb = inb; }
 
     /// Открыть канал. 401 от сервера — это AuthException: пропуск устарел или его нет.
@@ -8026,7 +8091,8 @@ sealed class FileRemote
     const int Block=512*1024;
     readonly List<Url> addresses;
     readonly string token;
-    Url selected;
+    Url selected,router;
+    int nextRoute;
     public volatile bool Cancelled,Paused;
     public Action<long,long> Progress;
     public sealed class Entry
@@ -8053,11 +8119,9 @@ sealed class FileRemote
     }
     Url Pin(Url address)
     {
-        if(address.Tls)
-        {
-            if(address.Key.Length==43) return address;
-            throw new IOException("Для обмена подключись по домашней сети или своему VPS");
-        }
+        router=null;
+        if(address.Tls && address.Key.Length==43) return address;
+        if(address.Key.Length!=0) throw new IOException("Проверь ключ компьютера");
         string nonce=Guid.NewGuid().ToString("N");
         string path="/auth?fx="+nonce+"&k="+Discovery.TokId(token)+"&mac="+Discovery.Hmac(token,"files-ask\n"+nonce);
         Resp resp=Http.Get(address,path,null,6000,8192);
@@ -8065,7 +8129,8 @@ sealed class FileRemote
         string pin=Js.Str(o,"files",""),sig=Js.Str(o,"fileSig","");
         if(resp.Code!=200||pin.Length!=43||Url.NormKey(pin)!=pin||
             sig!=Discovery.Hmac(token,"files-key\n"+nonce+"\n"+pin))
-            throw new IOException("Нет защищённого обмена. Проверь версию программы на ПК");
+            throw new IOException(address.Tls ? "Обнови программу на ПК до версии 77 или новее и проверь постоянный HTTPS-адрес" : "Нет защищённого обмена. Проверь версию программы на ПК");
+        if(address.Tls) router=address;
         return new Url(true,address.Host,address.Port,pin);
     }
     void Check()
@@ -8100,8 +8165,12 @@ sealed class FileRemote
             }
             if(selected==null)
             {
-                foreach(Url address in addresses)
+                // У VPS ключ уже известен, но соединение может не открыться.
+                // После сетевой ошибки начинаем со следующего сохранённого адреса.
+                for(int i=0;i<addresses.Count;i++)
                 {
+                    Url address=addresses[nextRoute];
+                    nextRoute=(nextRoute+1)%addresses.Count;
                     try {selected=Pin(address);break;}
                     catch(IOException e){reason=e.Message;}
                     catch(Exception){reason="Не удалось проверить защищённое соединение";}
@@ -8110,7 +8179,7 @@ sealed class FileRemote
             if(selected==null) {if(attempt==0||cancel)break;continue;}
             try
             {
-                Resp resp=Http.FilePost(selected,token,data);
+                Resp resp=Http.FilePost(selected,token,data,router);
                 if(resp.Code==401||resp.Code==403) throw new Denied("Доступ закрыт. Подключись к ПК заново");
                 if(resp.Code!=200) throw new Denied("Обнови программу на другом ПК");
                 byte[] b=resp.Body;
@@ -8125,7 +8194,7 @@ sealed class FileRemote
             catch(Exception e)
             {
                 if(!(e is IOException||e is SocketException||e is AuthenticationException)) throw;
-                if(attempt>0) selected=null;
+                if(attempt>0||addresses.Count>1) selected=null;
                 reason="Связь прервалась. Проверь подключение к ПК";
             }
         }
@@ -13187,7 +13256,7 @@ static class Program
 {
     // Номер версии живёт только здесь: СОБРАТЬ.bat берёт его отсюда для
     // ryadom-pc.json, а по json программа на ноутбуке узнаёт, что пора обновиться.
-    public const int Version = 39;
+    public const int Version = 40;
     internal static bool InHost;
 
     /// Куда класть записку о подмене (Upd) и журнал окна просмотра. null — к настройкам.

@@ -30,13 +30,14 @@ public final class VpsProof {
     }
 
     static void send(SSLSocket socket, String pin, long deadline) throws IOException {
+        send(socket,pin,deadline,socket.getInputStream(),socket.getOutputStream());
+    }
+    static void send(java.net.Socket socket,String pin,long deadline,InputStream in,OutputStream out) throws IOException {
         Keys keys = androidKeys;
         if (keys == null) {
             if (!localTest(socket)) throw new IOException("Ключ приложения недоступен");
             keys = TestKeys::forPc;
         }
-        InputStream in = socket.getInputStream();
-        OutputStream out = socket.getOutputStream();
         Net.timeLeft(deadline);
         out.write(new byte[] { 0, 82, 89, 65, 80, 80, 49, 10 });
         out.flush();
@@ -86,7 +87,7 @@ public final class VpsProof {
 
     // Только обычная JVM и фактический адрес соединения на петле. Даже до запуска
     // Application на Android отсутствие поставщика ключей должно приводить к отказу.
-    private static boolean localTest(SSLSocket socket) {
+    private static boolean localTest(java.net.Socket socket) {
         if (!Boolean.getBoolean("ryadom.test.ephemeral")
                 || !socket.getInetAddress().isLoopbackAddress() || !socket.getLocalAddress().isLoopbackAddress()
                 || "Dalvik".equals(System.getProperty("java.vm.name"))) return false;

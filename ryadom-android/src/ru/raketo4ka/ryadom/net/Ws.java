@@ -124,6 +124,7 @@ public final class Ws implements Closeable {
         }
     }
 
+    Socket transport() { return sock; }
     public void setReadTimeout(int ms) throws IOException { sock.setSoTimeout(ms); }
 
     public boolean isClosed() { return closed; }

@@ -1,6 +1,8 @@
 package ru.raketo4ka.ryadom.net;
 
 import java.io.*;
+import java.nio.ByteBuffer;
+import javax.net.ssl.*;
 import java.security.MessageDigest;
 import java.util.*;
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -11,7 +13,8 @@ public final class Exchange {
     private static final int BLOCK=512*1024;
     private final List<Url> routes;
     private final String token;
-    private Url route;
+    private Url route,router;
+    private int nextRoute;
     public volatile boolean cancelled, paused;
     public interface Meter { void update(long transferred,long total); }
     public Meter meter;
@@ -30,10 +33,9 @@ public final class Exchange {
         this.token=token;
     }
     private Url pin(Url u) throws IOException {
-        if(u.tls) {
-            if(u.key.length()==43) return u;
-            throw new Failure("Для обмена подключись по домашней сети или через свой VPS");
-        }
+        router=null;
+        if(u.tls&&u.key.length()==43)return u;
+        if(!u.key.isEmpty())throw new Failure("Проверь ключ компьютера");
         String nonce=Discovery.hex(16);
         String path="/auth?fx="+nonce+"&k="+Discovery.tokId(token)+"&mac="+Discovery.hmac(token,"files-ask\n"+nonce);
         Http.Resp r=Http.get(u,path,null,6000,null,null,8192);
@@ -41,8 +43,129 @@ public final class Exchange {
         String key=Json.str(m,"files",""),sig=Json.str(m,"fileSig","");
         if(r.code!=200||key.length()!=43||!key.equals(KeyPin.norm(key))||
                 !Discovery.same(sig,Discovery.hmac(token,"files-key\n"+nonce+"\n"+key)))
-            throw new Failure("Нет защищённого обмена. Проверь версию программы на ПК");
+            throw new Failure(u.tls?"Обнови программу на ПК до версии 77 или новее и проверь постоянный HTTPS-адрес":"Нет защищённого обмена. Проверь версию программы на ПК");
+        if(u.tls)router=u;
         return new Url(true,u.host,u.port,key);
+    }
+// HTTPS роутера несёт только WebSocket. SSLEngine работает с его кадрами,
+    // не требуя от Android доступа к системному дескриптору второго сокета.
+    private static final class Router {
+        final Ws ws;
+        final SSLEngine engine;
+        final ByteBuffer encrypted=ByteBuffer.allocate(98304), outgoing=ByteBuffer.allocate(32768);
+        final ByteBuffer plain=ByteBuffer.allocate(32768);
+        static final ByteBuffer EMPTY=ByteBuffer.allocate(0);
+        final long deadline=Net.now()+45000;
+
+        Router(Ws socket,Url target) throws IOException {
+            ws=socket;
+            KeyPin pin=new KeyPin(target.key);
+            try {
+                SSLContext ctx=SSLContext.getInstance("TLS");
+                ctx.init(null,new TrustManager[]{pin},null);
+                engine=ctx.createSSLEngine(target.host,target.port);
+                engine.setUseClientMode(true);
+                engine.setEnabledProtocols(new String[]{"TLSv1.2"});
+            } catch(java.security.GeneralSecurityException e) {throw new IOException("Не удалось запустить TLS",e);}
+            encrypted.flip();plain.flip();
+            long limit=Net.now()+15000;
+            engine.beginHandshake();
+            while(engine.getHandshakeStatus()!=SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING){
+                ws.setReadTimeout(Net.timeLeft(limit));
+                switch(engine.getHandshakeStatus()){
+                case NEED_TASK:
+                    Runnable task=engine.getDelegatedTask();
+                    if(task==null)throw bad();
+                    task.run();break;
+                case NEED_WRAP:
+                    wrap(EMPTY.duplicate());break;
+                case NEED_UNWRAP:
+                    if(!unwrap(limit)||plain.hasRemaining())throw bad();
+                    break;
+                default:throw bad();
+                }
+            }
+            if(pin.got==null||!KeyPin.same(pin.got,target.key)) throw new IOException("Не совпал ключ ПК");
+            VpsProof.send(ws.transport(),target.key,limit,in,out);
+            ws.setReadTimeout(15000);
+        }
+        static IOException bad(){return new IOException("Прерван защищённый обмен с ПК");}
+        void wrap(ByteBuffer src)throws IOException{
+            outgoing.clear();
+            SSLEngineResult r=engine.wrap(src,outgoing);
+            if(r.getStatus()!=SSLEngineResult.Status.OK||r.bytesProduced()+r.bytesConsumed()==0)throw bad();
+            if(outgoing.position()>0)ws.sendBinary(Arrays.copyOf(outgoing.array(),outgoing.position()));
+        }
+        boolean unwrap(long limit)throws IOException{
+            for(;;){
+                plain.clear();
+                SSLEngineResult r=engine.unwrap(encrypted,plain);
+                plain.flip();
+                if(r.getStatus()==SSLEngineResult.Status.CLOSED)return false;
+                if(r.getStatus()==SSLEngineResult.Status.OK){
+                    if(r.bytesConsumed()+r.bytesProduced()==0 &&
+                       r.getHandshakeStatus()==SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING)throw bad();
+                    return true;
+                }
+                if(r.getStatus()!=SSLEngineResult.Status.BUFFER_UNDERFLOW)throw bad();
+                ws.setReadTimeout(Math.min(15000,Net.timeLeft(limit)));
+                Ws.Msg m=ws.read();
+                encrypted.compact();
+                if(m==null||m.text||m.length<=0||m.length>65535||m.length>encrypted.remaining())throw bad();
+                encrypted.put(m.data,0,m.length).flip();
+            }
+        }
+        final InputStream in=new InputStream(){
+            @Override public int read() throws IOException{
+                byte[] b=new byte[1];return read(b,0,1)<0?-1:(b[0]&255);
+            }
+            @Override public int read(byte[] b,int offset,int length)throws IOException{
+                if(length==0)return 0;
+                while(!plain.hasRemaining()){
+                    if(!unwrap(deadline))return -1;
+                    if(engine.getHandshakeStatus()!=SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING)throw bad();
+                }
+                int n=Math.min(length,plain.remaining());plain.get(b,offset,n);return n;
+            }
+        };
+        final OutputStream out=new OutputStream(){
+            @Override public void write(int n)throws IOException{write(new byte[]{(byte)n});}
+            @Override public void write(byte[] b,int offset,int length)throws IOException{
+                ByteBuffer src=ByteBuffer.wrap(b,offset,length);
+                while(src.hasRemaining()){
+                    Net.timeLeft(deadline);
+                    wrap(src);
+                    if(engine.getHandshakeStatus()!=SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING)throw bad();
+                }
+            }
+        };
+    }
+
+    // SO_TIMEOUT ограничивает чтение. При зависшей записи прерываем только
+    // сокет текущего блока. Команду отмены всё равно даём передать.
+    private static final Timer watchdog=new Timer("ryadom-files",true);
+    private Http.Resp post(byte[] bytes,boolean stop)throws IOException{
+        Net.Dial dial=new Net.Dial();
+        long until=Net.now()+(stop?5000:45000);
+        TimerTask task=new TimerTask(){
+            @Override public void run(){
+                if((!stop&&cancelled)||Net.now()>=until){cancel();dial.cancel();}
+            }
+        };
+        watchdog.schedule(task,250,250);
+        try{return postBlock(bytes,dial);}
+        finally{task.cancel();}
+    }
+    private Http.Resp postBlock(byte[] bytes,Net.Dial dial)throws IOException{
+        if(router==null)return Http.postRead(route,"/exchange",token,bytes,15000,1024*1024,dial);
+        if(!router.tls||!router.key.isEmpty()||!router.host.equals(route.host)||router.port!=route.port)
+            throw new Failure("Неверный адрес обмена");
+        String nonce=Discovery.hex(16);
+        String path="/exchange-ws?fx="+nonce+"&k="+Discovery.tokId(token)+"&mac="+Discovery.hmac(token,"files-ws\n"+nonce);
+        try(Ws w=Ws.open(router,path,null,15000,dial)){
+            Router tunnel=new Router(w,route);
+            return Http.postStreams(route,"/exchange",token,bytes,1024*1024,tunnel.in,tunnel.out);
+        }
     }
     private void check() throws IOException {
         while(paused&&!cancelled) delay(80);
@@ -81,7 +204,11 @@ public final class Exchange {
                 for(int i=0;i<wait;i+=50){check();delay(50);}
                 check();
             }
-            if(route==null) for(Url candidate:routes) {
+            // Для VPS ключ известен до запроса. При сбое связи пробуем
+            // следующий сохранённый адрес, даже если ключ VPS остался в карточке.
+            if(route==null) for(int i=0;i<routes.size();i++) {
+                Url candidate=routes.get(nextRoute);
+                nextRoute=(nextRoute+1)%routes.size();
                 try {route=pin(candidate);break;}
                 catch(Failure e){message=e.getMessage();}
                 catch(IOException ignored){}
@@ -89,7 +216,7 @@ public final class Exchange {
             if(route==null){if(attempt==0||stop) break;continue;}
             try {
                 if(!route.tls||route.key.length()!=43) throw new Failure("Не удалось проверить ключ ПК");
-                Http.Resp r=Http.postRead(route,"/exchange",token,bytes,15000,1024*1024);
+                Http.Resp r=post(bytes,stop);
                 if(r.code==401||r.code==403) throw new Failure("Доступ закрыт. Подключись к ПК заново");
                 if(r.code!=200) throw new Failure("Обнови программу на ПК");
                 if(r.body.length>0&&r.body[0]==1) return r.body;
@@ -100,7 +227,7 @@ public final class Exchange {
                 return r.body;
             }
             catch(Failure e){throw e;}
-            catch(IOException e){if(attempt>0)route=null;message="Нет связи с ПК. Проверь подключение";}
+            catch(IOException e){if(attempt>0||routes.size()>1)route=null;message="Нет связи с ПК. Проверь подключение";}
         }
         throw new Failure(message);
     }

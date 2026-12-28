@@ -159,32 +159,37 @@ public final class Http {
 
     /** POST с коротким ответом на «Показать мой экран». */
     public static Resp postRead(Url u, String path, String token, byte[] body, int timeoutMs, int maxBody) throws IOException {
-        try (Socket s = Net.open(u, timeoutMs)) {
-            // Диалог могли закрыть, пока шло соединение. Сам запрос ещё можно отменить.
-            if (Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException();
-            StringBuilder rq = new StringBuilder();
-            rq.append("POST ").append(path).append(" HTTP/1.1\r\n");
-            rq.append("Host: ").append(u.hostHeader()).append("\r\n");
-            rq.append("User-Agent: Ryadom/1\r\n");
-            rq.append("Accept-Encoding: identity\r\n");
-            rq.append("Content-Type: text/plain; charset=utf-8\r\n");
-            rq.append("Content-Length: ").append(body.length).append("\r\n");
-            if (token != null && !token.isEmpty()) rq.append("Cookie: t=").append(token).append("\r\n");
-            rq.append("Connection: close\r\n\r\n");
-            OutputStream os = s.getOutputStream();
-            os.write(rq.toString().getBytes(StandardCharsets.UTF_8));
-            os.write(body);
-            os.flush();
-            InputStream in = new BufferedInputStream(s.getInputStream(), 4096);
-            Resp r = new Resp();
-            // Для /pokaz окончательный отказ известен из строки статуса.
-            // Даже оборванные после неё заголовки не повод повторять запрос.
-            readStatus(in, r);
-            if (r.code == 401) return r;
-            readHeaders(in, r);
-            readBody(in, r, null, null, maxBody);
-            return r;
+        return postRead(u,path,token,body,timeoutMs,maxBody,null);
+    }
+    static Resp postRead(Url u,String path,String token,byte[] body,int timeoutMs,int maxBody,Net.Dial dial) throws IOException {
+        try (Socket s = Net.open(u, timeoutMs,dial)) {
+            return postStreams(u,path,token,body,maxBody,s.getInputStream(),s.getOutputStream());
         }
+    }
+    static Resp postStreams(Url u,String path,String token,byte[] body,int maxBody,InputStream source,OutputStream os) throws IOException {
+        // Диалог могли закрыть, пока шло соединение. Сам запрос ещё можно отменить.
+        if (Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException();
+        StringBuilder rq = new StringBuilder();
+        rq.append("POST ").append(path).append(" HTTP/1.1\r\n");
+        rq.append("Host: ").append(u.hostHeader()).append("\r\n");
+        rq.append("User-Agent: Ryadom/1\r\n");
+        rq.append("Accept-Encoding: identity\r\n");
+        rq.append("Content-Type: text/plain; charset=utf-8\r\n");
+        rq.append("Content-Length: ").append(body.length).append("\r\n");
+        if (token != null && !token.isEmpty()) rq.append("Cookie: t=").append(token).append("\r\n");
+        rq.append("Connection: close\r\n\r\n");
+        os.write(rq.toString().getBytes(StandardCharsets.UTF_8));
+        os.write(body);
+        os.flush();
+        InputStream in = new BufferedInputStream(source, 4096);
+        Resp r = new Resp();
+        // Для /pokaz окончательный отказ известен из строки статуса.
+        // Даже оборванные после неё заголовки не повод повторять запрос.
+        readStatus(in, r);
+        if (r.code == 401) return r;
+        readHeaders(in, r);
+        readBody(in, r, null, null, maxBody);
+        return r;
     }
 
     /**
