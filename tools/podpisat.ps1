@@ -3,7 +3,7 @@
 #               ПК и ноутбука, поэтому только основным ключом 1.
 #   <exe>.man — манифест: строка «программа|номер|размер|sha256|ключ» и под ней её подпись.
 #               Новые версии без него не ставят, а номер не больше своего не примут.
-# Запуск: powershell -ExecutionPolicy Bypass -File podpisat.ps1 "путь\к.exe" pc|laptop [номер] [-Klyuch 2]
+# Запуск: powershell -ExecutionPolicy Bypass -File podpisat.ps1 "путь\к.exe" pc|laptop|setup [номер] [-Klyuch 2]
 #   pc — программа ПК («Телефон на экране.exe» в update\), laptop — программа ноутбука (app\ryadom-pc.exe).
 #   Номер можно не писать — возьмётся из исходника (Upd.Version в app.cs, Program.Version в ryadom.cs);
 #   указанный не совпал с исходником — отказ: значит, exe собран не из того, что думаешь.
@@ -15,13 +15,14 @@
 #   -Klyuchi — другая папка ключей (для проверки на стенде), -Iskhodnik — другой исходник.
 param(
     [Parameter(Mandatory = $true)][string]$Exe,
-    [Parameter(Mandatory = $true)][ValidateSet('pc', 'laptop')][string]$Programma,
+    [Parameter(Mandatory = $true)][ValidateSet('pc', 'laptop', 'setup')][string]$Programma,
     [int]$Versiya = 0,
     [ValidateSet(1, 2)][int]$Klyuch = 1,
     [string]$Klyuchi = (Join-Path $PSScriptRoot '..\.keys'),
     [string]$Iskhodnik = ''
 )
 $ErrorActionPreference = 'Stop'
+$Programma = $Programma.ToLowerInvariant()
 Add-Type -AssemblyName System.Security
 if (-not (Test-Path -LiteralPath $Exe)) { throw "нет файла: $Exe" }
 $Exe = (Resolve-Path -LiteralPath $Exe).Path
@@ -34,13 +35,30 @@ $data = [IO.File]::ReadAllBytes($Exe)
 $u = [Text.Encoding]::Unicode
 $text = $u.GetString($data) + "`n" + $u.GetString($data, 1, $data.Length - 1)
 $estPc = $text.Contains('TelefonNaEkrane.Agent')
+# Установщик содержит и сам ПК, и клиент. Не позволяем подписать его как один из них.
+$setup = [Text.Encoding]::ASCII.GetString($data).Contains("setup.pc" + [char]0)
+if ($setup -ne ($Programma -eq 'setup')) { throw 'Назначение установщика и файла обновления не совпало' }
+if ($setup) {
+    $assembly = [Reflection.Assembly]::Load($data)
+    if ($assembly.EntryPoint.DeclaringType.Name -ne 'SetupWindow') { throw 'Нет точки входа установщика' }
+    $pc = Join-Path (Split-Path -Parent $Exe) 'Телефон на экране.exe'
+    foreach ($item in @{'setup.pc'=$pc; 'setup.man'="$pc.man"; 'setup.sig'="$pc.sig"}.GetEnumerator()) {
+        $stream = $assembly.GetManifestResourceStream($item.Key)
+        if (!$stream) {throw "Нет ресурса $($item.Key)"}
+        try {
+            if ((Get-FileHash -InputStream $stream).Hash -ne (Get-FileHash -LiteralPath $item.Value).Hash) {
+                throw 'ПК в установщике не совпал со сборкой'
+            }
+        } finally { $stream.Dispose() }
+    }
+}
 if ($Programma -eq 'pc' -and -not $estPc) { throw "это не программа ПК (в exe нет службы TelefonNaEkrane): $Exe" }
 if ($Programma -eq 'laptop' -and ($estPc -or -not $text.Contains('RyadomWin/'))) { throw "это не программа ноутбука: $Exe" }
 $text = $null
 
 # 2. Номер версии — из исходника.
 if ($Iskhodnik -eq '') {
-    $Iskhodnik = if ($Programma -eq 'pc') { Join-Path $PSScriptRoot '..\app.cs' } else { Join-Path $PSScriptRoot '..\ryadom-windows\ryadom.cs' }
+    $Iskhodnik = if ($Programma -ne 'laptop') { Join-Path $PSScriptRoot '..\app.cs' } else { Join-Path $PSScriptRoot '..\ryadom-windows\ryadom.cs' }
 }
 $m = [regex]::Match([IO.File]::ReadAllText($Iskhodnik), 'const int Version = (\d+);')
 if (-not $m.Success) { throw "не нашёл номер версии (const int Version) в $Iskhodnik" }
@@ -98,7 +116,10 @@ if (-not (Svoy $rsa)) { throw "ключ из $dp не от открытого $p
 # 5. Подписи. Манифест сверяем сразу — так же, как будет проверять программа.
 $h = [System.Security.Cryptography.HashAlgorithmName]::SHA256
 $pad = [System.Security.Cryptography.RSASignaturePadding]::Pkcs1
-if ($Klyuch -eq 1) {
+if ($Programma -eq 'setup') {
+    # Установщик нельзя применить как обновление, в том числе в старой версии.
+    if (Test-Path -LiteralPath "$Exe.sig") { throw 'У установщика не должно быть подписи старого формата' }
+} elseif ($Klyuch -eq 1) {
     $sig = $rsa.SignData($data, $h, $pad)
     [IO.File]::WriteAllText("$Exe.sig", [Convert]::ToBase64String($sig))
     "подписано: $Exe.sig"

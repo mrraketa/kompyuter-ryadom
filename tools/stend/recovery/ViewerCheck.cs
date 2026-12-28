@@ -175,6 +175,8 @@ class CheckPanel
             string list=Text(panel);
             Require(list.Contains("Домашний ПК") && list.Contains("Ввести адрес вручную") && list.Contains("Подключиться") && list.Contains("На главную"),"saved + address + home");
             Require(!list.Contains("Проверить обновления"),"no second update");
+            Require(list.Contains("Другой компьютер") && list.Contains("Настройки") &&
+                    !list.Contains("Полная программа для Windows"),"no redundant setup in host");
             object view=Get(panel,"view");
             var asm=view.GetType().Assembly;
             var type=asm.GetType("Found");

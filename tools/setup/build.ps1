@@ -85,9 +85,16 @@ $payload = @("/resource:$pc,setup.pc","/resource:$pc.sig,setup.sig","/resource:$
     "/resource:$root\LICENSE,setup.license","/resource:$root\THIRD-PARTY-NOTICES.md,setup.notices")
 $payload += $clients | ForEach-Object {"/resource:$App\$_,setup.$_"}
 $exe = if ($Release) {"$dest\Установить Компьютер рядом.exe"} else {"$dest\TestSetup.exe"}
+if ($Release -and $Reuse -and (Test-Path -LiteralPath "$exe.man")) {
+    throw 'Установщик этой версии уже подписан. Используй исходный файл.'
+}
 $manifest = '<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"><trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security><requestedPrivileges><requestedExecutionLevel level="asInvoker" uiAccess="false"/></requestedPrivileges></security></trustInfo></assembly>'
 [IO.File]::WriteAllText("$dest\setup.manifest",$manifest)
 & "$fw\csc.exe" @common @payload /r:Microsoft.CSharp.dll /main:SetupWindow "/win32manifest:$dest\setup.manifest" "/out:$exe" "$dest\app.cs" "$PSScriptRoot\Setup.cs"
 if ($LASTEXITCODE) {throw 'Сборка установщика'}
+if ($Release) {
+    & "$root\tools\podpisat.ps1" -Exe $exe -Programma setup -Versiya $v -Iskhodnik "$dest\app.cs"
+    # Для выдачи файла в Телеграм опубликуй рядом с ним Kompyuter-Ryadom-Setup.exe.man.
+}
 "Готово $exe"
 

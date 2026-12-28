@@ -20223,7 +20223,10 @@ body.land .b.done{height:40px}
     <a class='b' id='bapp' href='/app.apk'>Приложение для Android</a>
   </div>
   <div class='grid' id='bpcrow' style='display:none'>
-    <a class='b' id='bpc' href='/pc.exe'>Программа для Windows</a>
+    <a class='b' href='https://github.com/mrraketa/kompyuter-ryadom/releases/latest/download/Kompyuter-Ryadom-Setup.exe' rel='noreferrer noopener' target='_blank'>Установить на Windows</a>
+  </div>
+  <div class='grid' id='bviewerrow' style='display:none;margin-top:7px'>
+    <a class='b' id='bpc' href='/pc.exe'>Только подключение без установки</a>
   </div>
   <div class='grid' id='bopenrow' style='display:none;margin-top:7px'>
     <a class='b' id='bopen' href='#'>Открыть в приложении</a>
@@ -21401,19 +21404,21 @@ function pollStat(){
        apk на ноутбуке ни к чему, а exe на телефоне не запустить. */
     var onAnd=/Android/i.test(navigator.userAgent);
     var aps=document.getElementById('appsec');
-    if(aps) aps.style.display = (onAnd ? j.app : j.pc) ? 'block' : 'none';
+    if(aps) aps.style.display = (!onAnd || j.app) ? 'block' : 'none';
     var bar=document.getElementById('bapprow'), bpr=document.getElementById('bpcrow');
     if(bar) bar.style.display = onAnd ? 'flex' : 'none';
     if(bpr) bpr.style.display = onAnd ? 'none' : 'flex';
+    var brv=document.getElementById('bviewerrow');
+    if(brv) brv.style.display = !onAnd && j.pc ? 'flex' : 'none';
     var at=document.getElementById('apptxt');
-    if(at && !onAnd) at.textContent='Тот же экран отдельной программой: компьютер в домашней сети она находит сама. Скачай и запусти — установка не нужна.';
+    if(at && !onAnd) at.textContent='В программе для Windows можно подключаться к другим ПК и открывать доступ к своему. Установщик скачивается с GitHub.';
     var ba=document.getElementById('bapp');
     if(ba && j.appsize){
       var mb=j.appsize/1048576;
       ba.textContent='Приложение для Android · '+(mb<10?mb.toFixed(1).replace('.',','):Math.round(mb))+' МБ';
     }
     var bp=document.getElementById('bpc');
-    if(bp && j.pc) bp.textContent='Программа для Windows · '+Math.max(1,Math.round(j.pc/1024))+' КБ';
+    if(bp && j.pc) bp.textContent='Только подключение без установки · '+Math.max(1,Math.round(j.pc/1024))+' КБ';
     /* В запасном режиме кроп не работает — обещать его нечестно. */
     var rv=document.getElementById('rsview');
     if(rv) rv.textContent = j.h264
@@ -27252,35 +27257,54 @@ static class Bot
         if (!Gate.PerDev) DoOnce();   // постоянный код — самому владельцу сразу вход обратно
     }
 
-    // Установщик приложения — прямо в чат. На телефоне его открывают из
-    // Телеграма, и скачивать его браузером с адреса компьютера не нужно —
-    // это работает, даже когда компьютер из этой сети не виден.
-    // Оба файла подряд: установщик для телефона и программу для ноутбука.
-    // Кнопки — под последним, чтобы они остались внизу переписки.
-    static string SendApp()
+    // Отправляем только в тот личный чат, который запросил файлы.
+    // Если GitHub недоступен, не подменяем установщик переносным клиентом.
+    static int appSending;
+    static bool AppOwner(int my, string dest, string key)
     {
-        bool apk = Ryadom.Ready, pc = File.Exists(Ryadom.Pc);
-        if (!apk && !pc) return "Приложения ещё не собраны.";
-        string e = "";
-        if (apk)
-            e = SendDoc(Ryadom.Apk, "ryadom.apk", "application/vnd.android.package-archive",
-                        "Компьютер рядом, версия " + Ryadom.Name + ". Открой файл на телефоне — установится.",
-                        !pc, "Установщик", "установщик", "Приложение для Android");
-        if (pc)
+        return gen == my && chat == dest && token == key && dest.Length > 0 && key.Length > 0;
+    }
+
+    static void SendApp(int my, string dest, string key)
+    {
+        if (!AppOwner(my, dest, key)) return;
+        const string apkLink = Upd.Releases + "latest/download/ryadom.apk";
+        bool missing = !Ryadom.Ready;
+        if (!missing)
         {
-            string e2 = SendDoc(Ryadom.Pc, "Kompyuter-ryadom.exe", "application/octet-stream",
-                        "Компьютер рядом для Windows. Скачай на ноутбук и запусти — установка не нужна. " +
-                        "Windows может спросить «Запустить всё равно?» — это потому что у программы нет платной подписи.",
-                        true, "Программа для Windows", "программу для Windows", "Программа для Windows");
-            if (e2.Length > 0) e = e.Length > 0 ? e + "\n" + e2 : e2;
+            string e = SendDoc(Ryadom.Apk, "ryadom.apk", "application/vnd.android.package-archive",
+                        "Компьютер рядом для Android, версия " + Ryadom.Name + ". Открой файл на телефоне.",
+                        false, "Установщик", "установщик", "Приложение для Android", dest, key);
+            missing = e.Length > 0;
         }
-        return e;
+        if (!AppOwner(my, dest, key)) return;
+        if (missing) Say("Скачать приложение для Android с GitHub\n" + apkLink, false);
+        bool offline = false;
+        byte[] setup = null;
+        try { setup = Upd.VerifiedSetup(Upd.Fetch); }
+        catch (InvalidDataException) { }
+        catch (WebException) { offline = true; }
+        catch (IOException) { offline = true; }
+        catch { }
+        if (!AppOwner(my, dest, key)) return;
+        if (setup == null)
+        {
+            if (offline) Say("Не удалось загрузить установщик Windows.\nСкачать полную программу с GitHub\n" + Upd.SetupLink);
+            else Say("Установщик Windows не прошёл проверку. Я не отправил файл. Попробуй позднее.");
+            return;
+        }
+        string result = SendBytes(setup, Upd.SetupFile, "application/octet-stream",
+            "Компьютер рядом для Windows. Подключайся к другим ПК и открывай доступ к своему. " +
+            "Сразу выбери обычную установку или полный доступ с правами администратора.",
+            true, "установщик Windows", dest, key);
+        if (result.Length > 0 && AppOwner(my, dest, key))
+            Say("Telegram не принял установщик Windows.\nСкачать полную программу с GitHub\n" + Upd.SetupLink);
     }
 
     // Один файл в чат. who — кто это в начале фразы, whom — он же после
     // «отправить», where — строка в «Ещё» на странице, откуда его скачать.
     static string SendDoc(string path, string fileName, string fileType, string caption,
-                          bool keys, string who, string whom, string where)
+                          bool keys, string who, string whom, string where, string dest, string key)
     {
         byte[] data;
         try
@@ -27299,21 +27323,26 @@ static class Bot
         if (data.Length > 50L * 1024 * 1024)
             return who + " больше 50 МБ, а Телеграм от бота такие не берёт. " +
                    "Скачай со страницы: «Ещё» → «" + where + "».";
-        return SendBytes(data, fileName, fileType, caption, keys, whom);
+        return SendBytes(data, fileName, fileType, caption, keys, whom, dest, key);
     }
 
     // Байты файлом в чат владельца: "" — ушло, иначе — что сказать.
     static string SendBytes(byte[] data, string fileName, string fileType, string caption, bool keys, string whom)
     {
+        return SendBytes(data, fileName, fileType, caption, keys, whom, chat, token);
+    }
+
+    static string SendBytes(byte[] data, string fileName, string fileType, string caption, bool keys, string whom, string dest, string key)
+    {
         string boundary = "----ryadom" + Guid.NewGuid().ToString("N");
         string[] fields = keys
-            ? new string[] { "chat_id", chat, "caption", caption, "reply_markup", Keyboard() }
-            : new string[] { "chat_id", chat, "caption", caption };
+            ? new string[] { "chat_id", dest, "caption", caption, "reply_markup", Keyboard() }
+            : new string[] { "chat_id", dest, "caption", caption };
         byte[] body = Multipart(boundary, fields, "document", fileName, fileType, data);
         try
         {
             HttpWebRequest r = (HttpWebRequest)WebRequest.Create(
-                "https://api.telegram.org/bot" + token + "/sendDocument");
+                "https://api.telegram.org/bot" + key + "/sendDocument");
                 Svc.Internet(r);
             r.Method = "POST";
             r.ContentType = "multipart/form-data; boundary=" + boundary;
@@ -27375,8 +27404,21 @@ static class Bot
 
     static void DoApp()
     {
-        string e = SendApp();
-        if (e.Length > 0) Say(e);
+        int my = gen;
+        string dest = chat, key = token;
+        if (!AppOwner(my, dest, key)) return;
+        if (Interlocked.CompareExchange(ref appSending, 1, 0) != 0)
+        {
+            Say("Уже отправляю приложения.");
+            return;
+        }
+        Say("Готовлю приложение для Android и установщик Windows.", false);
+        ThreadPool.QueueUserWorkItem(delegate
+        {
+            try { SendApp(my, dest, key); }
+            catch { if (AppOwner(my, dest, key)) Say("Не удалось отправить приложения. Попробуй ещё раз."); }
+            finally { Interlocked.Exchange(ref appSending, 0); }
+        });
     }
 
     // Журнал программы файлом — только в чат владельца, как всё остальное:
@@ -32926,7 +32968,7 @@ static class Upd
 
     // Номер этой версии. Поднимать при каждой выкладке: tools\podpisat.ps1 берёт
     // его отсюда и номер не больше прошлого подписанного не подписывает.
-    public const int Version = 73;
+    public const int Version = 74;
 
     static bool Verify(byte[] data, byte[] sg, string pub)
     {
@@ -33047,6 +33089,11 @@ static class Upd
 
     internal static string DecodeManifest(string text, out int ver, out long size, out string hash, out int key)
     {
+        return DecodeFor(text, "pc", out ver, out size, out hash, out key);
+    }
+
+    static string DecodeFor(string text, string purpose, out int ver, out long size, out string hash, out int key)
+    {
         ver = key = 0;
         size = 0;
         hash = "";
@@ -33058,7 +33105,7 @@ static class Upd
         try { ok = Verify(Encoding.UTF8.GetBytes(ln[0].Trim()), Convert.FromBase64String(ln[1].Trim()), key == 1 ? UpdPub : UpdPub2); }
         catch { ok = false; }
         if (!ok) return "подпись манифеста чужая — не ставлю";
-        if (p[0] != "pc") return "манифест не от этой программы (" + p[0] + ") — не ставлю";
+        if (p[0] != purpose) return "манифест не от этой программы (" + p[0] + ") — не ставлю";
         if (!int.TryParse(p[1], out ver) || !long.TryParse(p[2], out size)) return "манифест обновления испорчен — не ставлю";
         hash = p[3];
         return "";
@@ -33068,6 +33115,25 @@ static class Upd
     // манифест. Остальные файлы берутся из конкретного выпуска, даже если
     // в момент загрузки на GitHub уже появилась следующая версия.
     internal const string Releases = "https://github.com/mrraketa/kompyuter-ryadom/releases/";
+    internal const string SetupFile = "Kompyuter-Ryadom-Setup.exe";
+    internal const string SetupLink = Releases + "latest/download/" + SetupFile;
+
+    // Только для выдачи установщика в личный чат. Не сохраняем и не запускаем его.
+    // Подпись установщика отделена от обновления ПК и от переносного клиента.
+    internal static byte[] VerifiedSetup(Func<string, int, byte[]> get)
+    {
+        string text = Encoding.UTF8.GetString(get(SetupLink + ".man", 4096));
+        int ver, key; long size; string hash;
+        if (DecodeFor(text, "setup", out ver, out size, out hash, out key).Length != 0 ||
+            ver < Version || size <= 0 || size > (16 << 20) || hash.Length != 64)
+            throw new InvalidDataException();
+        string url = Releases + "download/pc-" + ver.ToString(System.Globalization.CultureInfo.InvariantCulture) + "/" + SetupFile;
+        byte[] bytes = get(url, (int)size);
+        if (bytes.LongLength != size || Sha(new MemoryStream(bytes, false)) != hash)
+            throw new InvalidDataException();
+        return bytes;
+    }
+
     internal static bool ReleaseUrl(Uri url)
     {
         if (url == null || !url.IsAbsoluteUri || url.Scheme != Uri.UriSchemeHttps || !url.IsDefaultPort ||

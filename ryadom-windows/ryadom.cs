@@ -1658,10 +1658,11 @@ static class Q
     // «Без ограничений» (20.10.2026): кадров — сколько даёт монитор (240 сервер урежет).
     public static readonly int[][] Vals = { new int[] { 1200, 20, 29 }, new int[] { 6000, 30, 25 }, new int[] { 25000, 60, 19 }, new int[] { 50000, 240, 17 } };
     public static readonly string[] Notes = {
-        "Мобильный интернет: 20 кадров/с, до 1,2 Мбит/с",
-        "Большинство сетей: 30 кадров/с, до 6 Мбит/с",
-        "Домашний Wi-Fi: 60 кадров/с, до 25 Мбит/с",
-        "Всё, что тянет компьютер: родное разрешение, кадров — сколько даёт монитор, до 50 Мбит/с" };
+        "20 кадров/с · до 1,2 Мбит/с",
+        "30 кадров/с · до 6 Мбит/с",
+        "60 кадров/с · до 25 Мбит/с",
+        "Частота монитора · до 50 Мбит/с" };
+
     public static int Clamp(int i) { return Math.Max(0, Math.Min(Vals.Length - 1, i)); }
 }
 
@@ -8062,7 +8063,9 @@ sealed class MainView : Grid
         TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
         scroll.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
         scroll.Content = list;
-        list.Margin = new Thickness(28, 24, 28, 20);
+        list.Margin = new Thickness(24, 18, 24, 22);
+        list.MaxWidth = 720;
+        scroll.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
         Children.Add(scroll);
         Render();
     }
@@ -8122,6 +8125,62 @@ sealed class MainView : Grid
 
     // ---------- список ----------
 
+    const string FullSetup = "https://github.com/mrraketa/kompyuter-ryadom/releases/latest/download/Kompyuter-Ryadom-Setup.exe";
+
+    void GetFullApp()
+    {
+        try
+        {
+            using (Process.Start(new ProcessStartInfo(FullSetup) { UseShellExecute = true })) { }
+        }
+        catch { ShowNote("Не удалось открыть браузер: скачай установщик с github.com/mrraketa/kompyuter-ryadom", true); }
+    }
+
+    static Grid Heading(string title, FrameworkElement action)
+    {
+        Grid g = new Grid();
+        g.ColumnDefinitions.Add(new ColumnDefinition());
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        TextBlock h = UI.Tx(title, T.Title, T.Text, true);
+        h.VerticalAlignment = VerticalAlignment.Center;
+        h.Margin = new Thickness(0, 0, 8, 0);
+        h.TextWrapping = TextWrapping.Wrap;
+        g.Children.Add(h);
+        Grid.SetColumn(action, 1); g.Children.Add(action);
+        return g;
+    }
+
+    static Border Glyph(string path)
+    {
+        var ic = UI.Ico(path, 21, T.Link);
+        ic.HorizontalAlignment = HorizontalAlignment.Center;
+        ic.VerticalAlignment = VerticalAlignment.Center;
+        return new Border { Child = ic, Width = 42, Height = 42, Background = T.Sel,
+            VerticalAlignment = VerticalAlignment.Center, CornerRadius = new CornerRadius(11) };
+    }
+
+    static Grid Option(string icon, string title, string subtitle, string label, bool primary, Action action)
+    {
+        var g = new Grid();
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        g.ColumnDefinitions.Add(new ColumnDefinition());
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        g.Children.Add(Glyph(icon));
+        var tx = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(12, 0, 10, 0) };
+        var h = UI.Tx(title, T.Value, T.Text, true);
+        h.TextWrapping = TextWrapping.Wrap;
+        tx.Children.Add(h);
+        var sub = UI.Tx(subtitle, T.Cap + 1, T.SubText, false);
+        sub.Margin = new Thickness(0, 2, 0, 0);
+        sub.TextWrapping = TextWrapping.Wrap; sub.TextTrimming = TextTrimming.None;
+        tx.Children.Add(sub);
+        Grid.SetColumn(tx, 1); g.Children.Add(tx);
+        var btn = new Btn(label, primary) { VerticalAlignment = VerticalAlignment.Center, MinWidth = 100 };
+        btn.Clicked += delegate { action(); };
+        Grid.SetColumn(btn, 2); g.Children.Add(btn);
+        return g;
+    }
+
     public void Render()
     {
         list.Children.Clear();
@@ -8129,18 +8188,14 @@ sealed class MainView : Grid
         {
             TextBlock home = UI.Link("‹  На главную", T.Body, ReturnHome);
             home.HorizontalAlignment = HorizontalAlignment.Left;
-            home.Margin = new Thickness(0, 0, 0, 14);
+            home.Margin = new Thickness(0, 0, 0, 10);
             list.Children.Add(home);
         }
-        list.Children.Add(UI.Tx(Program.InHost ? "Другой компьютер" : "Компьютер рядом", T.Title, T.Text, true));
-        // Короткое второе предложение — неразрывными пробелами одним куском: иначе
-        // строка рвалась на «Выбери, к» и «какому подключиться».
-        TextBlock sub = UI.Tx(Program.InHost ? "Выбери компьютер, чтобы видеть его экран и управлять мышью и клавиатурой." :
-                              "Экран домашнего компьютера на этом ноутбуке — с его звуком, мышью и клавиатурой. " +
-                              "Выбери,\u00A0к\u00A0какому\u00A0подключиться.",
-                              T.Cap, T.SubText, false);
-        sub.TextWrapping = TextWrapping.Wrap;
-        sub.Margin = new Thickness(1, 3, 0, 18);
+        var about = new Btn("Настройки", false) { VerticalAlignment = VerticalAlignment.Center };
+        about.Clicked += delegate { ShowAbout(); };
+        list.Children.Add(Heading(Program.InHost ? "Другой компьютер" : "Компьютер рядом", about));
+        TextBlock sub = UI.Tx(Program.InHost ? "Выбери ПК для подключения." : "Подключение к другому компьютеру", T.Body, T.SubText, false);
+        sub.Margin = new Thickness(0, 2, 0, 16);
         list.Children.Add(sub);
         if (note != null) list.Children.Add(NoteCard());
 
@@ -8159,7 +8214,7 @@ sealed class MainView : Grid
             // заголовок «В этой сети», повторять его в ней — читалось как сбой.
             StackPanel hr = new StackPanel();
             hr.Orientation = Orientation.Horizontal;
-            hr.Margin = new Thickness(0, 0, 0, 14);
+            hr.Margin = new Thickness(0);
             if (!searchLong)
             {
                 Viewbox spin = UI.Spinner(14, T.SubText);
@@ -8167,10 +8222,22 @@ sealed class MainView : Grid
                 spin.VerticalAlignment = VerticalAlignment.Center;
                 hr.Children.Add(spin);
             }
-            TextBlock h = UI.Tx(searchLong ? "Компьютеров не видно — продолжаю искать" : "Ищу компьютеры в этой сети…", T.Cap, T.SubText, false);
+            TextBlock h = UI.Tx(searchLong ? "Пока никого нет. Поиск продолжается" : "Ищу компьютеры…", T.Body, T.SubText, false);
             h.VerticalAlignment = VerticalAlignment.Center;
             hr.Children.Add(h);
-            list.Children.Add(hr);
+            StackPanel state = new StackPanel();
+            state.Children.Add(hr);
+            if (saved.Count == 0)
+            {
+                var tip = UI.Tx("На другом ПК включи «Доступ к этому ПК» и подключи оба устройства к одному роутеру.", T.Cap + 1, T.SubText, false);
+                tip.TextWrapping = TextWrapping.Wrap; tip.TextTrimming = TextTrimming.None;
+                tip.Margin = new Thickness(0, 6, 0, 0);
+                state.Children.Add(tip);
+            }
+            var intro = UI.Card(state);
+            intro.Padding = new Thickness(16, 14, 16, 14);
+            intro.Margin = new Thickness(0, 0, 0, 10);
+            list.Children.Add(intro);
         }
         foreach (Found f in found.Values)
         {
@@ -8227,63 +8294,28 @@ sealed class MainView : Grid
         // Пустой список: ввести адрес — главное, что тут можно сделать вне дома.
         // Поэтому кнопкой в самой карточке (так у Material 3 и Moonlight), а
         // ссылка под списком в этом случае не нужна.
-        bool empty = found.Count == 0 && saved.Count == 0;
-        if (empty)
-        {
-            StackPanel ec = new StackPanel();
-            TextBlock e = UI.Tx("На другом компьютере открой «Компьютер рядом» и включи «Доступ к этому компьютеру». " +
-                                "В одной домашней сети он появится здесь сам.\n\n" +
-                                "Для подключения через интернет введи постоянный адрес из окна программы на другом компьютере.",
-                                T.Body, T.SubText, false);
-            e.TextWrapping = TextWrapping.Wrap;
-            e.TextTrimming = TextTrimming.None;
-            e.LineHeight = 20;
-            ec.Children.Add(e);
-            Btn addr = new Btn("Ввести адрес", true);
-            addr.HorizontalAlignment = HorizontalAlignment.Left;
-            addr.Margin = new Thickness(0, 14, 0, 0);
-            addr.Clicked += delegate { ShowAddr(); };
-            ec.Children.Add(addr);
-            Border c = UI.Card(ec);
-            c.Margin = new Thickness(0, 4, 0, 0);
-            list.Children.Add(c);
-        }
-
-        // Подвал по одной линии с карточками: слева ручной ввод, справа настройки,
-        // строкой ниже — версия. «Настройки» ссылкой, а не серым «О программе»:
-        // внутри лежат обновление и микрофон, а под тем названием их не искали.
-        Grid foot = new Grid();
-        foot.Margin = new Thickness(0, 22, 0, 0);
-        TextBlock about = UI.Link("Настройки", T.Body, ShowAbout);
-        about.HorizontalAlignment = HorizontalAlignment.Right;
-        about.VerticalAlignment = VerticalAlignment.Center;
-        foot.Children.Add(about);
-        list.Children.Add(foot);
-
-        // Версия и ручная проверка — как в приложении для Android: обновление
-        // берётся с компьютера, к которому подключались последним.
-        StackPanel vr = new StackPanel();
-        vr.Orientation = Orientation.Horizontal;
-        vr.HorizontalAlignment = HorizontalAlignment.Left;
-        vr.VerticalAlignment = VerticalAlignment.Center;
+        var options = new StackPanel();
+        options.Children.Add(Option(Tabler.Keyboard, "Ввести адрес вручную", "Адрес ПК в сети или постоянная ссылка", "Ввести", first, ShowAddr));
         if (!Program.InHost)
         {
-            vr.Children.Add(UI.Tx("Версия " + Program.Version + "  ·  ", T.Cap, T.SubText, false));
-            verAct = UI.Link("", T.Cap, CheckNow);
-            vr.Children.Add(verAct);
-            vr.Children.Add(UI.Tx("  ·  ", T.Cap, T.SubText, false));
+            options.Children.Add(new Border { Background = T.Line, Height = 1, Margin = new Thickness(54, 12, 0, 12) });
+            options.Children.Add(Option(Tabler.Download, "Полная программа для Windows",
+                "Можно подключаться в обе стороны", "Скачать", false, GetFullApp));
         }
-        vr.Children.Add(UI.Link("Журнал", T.Cap, OpenLog));
-        if (empty) foot.Children.Add(vr);   // ссылки слева нет — версия встаёт на её место
-        else
+        Border ways = UI.Card(options);
+        ways.Padding = new Thickness(16, 14, 16, 14);
+        ways.Margin = new Thickness(0, 6, 0, 0);
+        list.Children.Add(ways);
+        WrapPanel vr = new WrapPanel { Margin = new Thickness(1, 18, 0, 0) };
+        if (!Program.InHost)
         {
-            TextBlock manual = UI.Link("Ввести адрес вручную", T.Body, ShowAddr);
-            manual.HorizontalAlignment = HorizontalAlignment.Left;
-            manual.VerticalAlignment = VerticalAlignment.Center;
-            foot.Children.Add(manual);
-            vr.Margin = new Thickness(0, 14, 0, 0);
-            list.Children.Add(vr);
+            vr.Children.Add(UI.Tx("Просмотр " + Program.Version + "  ·  ", T.Cap + 1, T.SubText, false));
+            verAct = UI.Link("", T.Cap + 1, CheckNow);
+            vr.Children.Add(verAct);
+            vr.Children.Add(UI.Tx("  ·  ", T.Cap + 1, T.SubText, false));
         }
+        vr.Children.Add(UI.Link("Журнал", T.Cap + 1, OpenLog));
+        list.Children.Add(vr);
         verTip = UpdTipBlock();
         verTip.HorizontalAlignment = HorizontalAlignment.Left;
         verTip.TextAlignment = TextAlignment.Left;
@@ -8477,8 +8509,8 @@ sealed class MainView : Grid
     // Windows 11 и Телеграме. Прописные 11,5 без разрядки (WPF её не умеет) слипались.
     void Section(string s)
     {
-        TextBlock t = UI.Tx(s, T.Cap, T.SubText, true);
-        t.Margin = new Thickness(0, 6, 0, 6);
+        TextBlock t = UI.Tx(s, T.Large, T.Text, true);
+        t.Margin = new Thickness(0, 6, 0, 9);
         list.Children.Add(t);
     }
 
@@ -8492,27 +8524,21 @@ sealed class MainView : Grid
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        Border ic = new Border();
-        ic.Width = 44; ic.Height = 44;
-        ic.CornerRadius = new CornerRadius(11);
-        ic.Background = T.Sel;
-        ic.VerticalAlignment = VerticalAlignment.Center;
-        // Монитор — «device-desktop» из Tabler, как все значки программы. Глиф
-        // Segoe Fluent рисовался другой линией, а на Windows 10 — другим шрифтом.
-        Viewbox gl = UI.Ico(Tabler.DeviceDesktop, 22, T.Accent);
-        gl.HorizontalAlignment = HorizontalAlignment.Center; gl.VerticalAlignment = VerticalAlignment.Center;
-        ic.Child = gl;
-        Grid.SetColumn(ic, 0); g.Children.Add(ic);
-
-        StackPanel tx = new StackPanel();
-        tx.Margin = new Thickness(14, 0, 12, 0);
-        tx.VerticalAlignment = VerticalAlignment.Center;
-        tx.Children.Add(UI.Tx(name, T.Value, T.Text, true));
-        StackPanel line = new StackPanel();
-        line.Orientation = Orientation.Horizontal;
+        g.Children.Add(Glyph(Tabler.DeviceDesktop));
+        StackPanel tx = new StackPanel { Margin = new Thickness(12, 0, 10, 0), VerticalAlignment = VerticalAlignment.Center };
+        var title = UI.Tx(name, T.Value, T.Text, true);
+        title.ToolTip = name;
+        tx.Children.Add(title);
+        if (!string.IsNullOrEmpty(addr) && name != addr)
+        {
+            var endpoint = UI.Tx(addr, T.Cap + 1, T.SubText, false);
+            endpoint.ToolTip = addr;
+            endpoint.Margin = new Thickness(0, 2, 0, 0);
+            tx.Children.Add(endpoint);
+        }
+        var line = UI.Tx(status == "в этой сети" ? "В сети" : status == "через интернет" ? "Через интернет" : "Не найден в сети", T.Cap, stColor, false);
         line.Margin = new Thickness(0, 2, 0, 0);
-        line.Children.Add(UI.Tx(addr + "  ·  ", T.Cap, T.SubText, false));
-        line.Children.Add(UI.Tx(status, T.Cap, stColor, false));
+        line.ToolTip = status;
         tx.Children.Add(line);
         Grid.SetColumn(tx, 1); g.Children.Add(tx);
 
@@ -8648,7 +8674,8 @@ sealed class MainView : Grid
     StackPanel PageBody(string title, string sub)
     {
         StackPanel v = new StackPanel();
-        v.Margin = new Thickness(32, 20, 32, 24);
+        v.Margin = new Thickness(24, 18, 24, 24);
+        v.MaxWidth = 720;
         // «Назад» — шеврон Tabler и слово. Угловая кавычка «‹» сидела ниже середины
         // заглавных и рисовалась шрифтом, а не тем набором, что остальные значки.
         // Подложка при наведении — как у крестика записки: видно, что это кнопка.
@@ -8678,7 +8705,7 @@ sealed class MainView : Grid
         back.MouseLeftButtonUp += delegate { Back(); };
         v.Children.Add(back);
         TextBlock h = UI.Tx(title, T.Title, T.Text, true);
-        h.Margin = new Thickness(0, 20, 0, 6);
+        h.Margin = new Thickness(0, 12, 0, 6);
         v.Children.Add(h);
         if (sub != null)
         {
@@ -8880,9 +8907,8 @@ sealed class MainView : Grid
                 "Открой на телефоне приложение-аутентификатор (Google\u00A0Authenticator или другое) — " +
                 "шесть цифр у «Telefon\u00A0na\u00A0ekrane». Код меняется каждые 30\u00A0секунд.")
             : PageBody("Код доступа",
-            "Шесть цифр. Он написан в окне программы «Компьютер рядом» на компьютере" +
-            (t.Name.Length > 0 ? " «" + t.Name + "»" : "") + " — там же, где адрес. Вводится один раз — потом устройство его\u00A0помнит.");
-
+            "Введи шесть цифр из окна «Компьютер рядом» на ПК" +
+            (t.Name.Length > 0 ? " «" + t.Name + "»" : "") + ". Код рядом с адресом.");
         Grid row = new Grid();
         row.Margin = new Thickness(0, 26, 0, 0);
         row.HorizontalAlignment = HorizontalAlignment.Left;
@@ -9250,8 +9276,7 @@ sealed class MainView : Grid
     public void ShowAddr()
     {
         StackPanel v = PageBody("Адрес компьютера",
-            "Его показывает программа «Компьютер рядом» в окне, рядом с кодом. " +
-            "В домашней сети это вроде 192.168.1.5:8787, из интернета — постоянный адрес https://…");
+            "Скопируй адрес с другого ПК из раздела «Доступ к этому ПК». Для входа через интернет используй постоянную ссылку.");
         Border box = new Border();
         box.Background = T.Card; box.BorderBrush = T.Line; box.BorderThickness = new Thickness(1);
         box.CornerRadius = new CornerRadius(10);
@@ -9364,16 +9389,9 @@ sealed class MainView : Grid
     public void ShowAbout()
     {
         StackPanel v = PageBody("Настройки", null);
-        TextBlock ver = UI.Tx(Program.InHost ? "Управление другим компьютером" :
-                              "Компьютер рядом для Windows · версия " + Program.Version, T.Body, T.Text, true);
-        ver.Margin = new Thickness(0, 2, 0, 6);
+        var ver = UI.Tx(Program.InHost ? "Управление другим компьютером" :
+                       "Просмотр с этого ПК · версия " + Program.Version, T.Body, T.SubText, false);
         v.Children.Add(ver);
-        TextBlock d = UI.Tx("Показывает экран домашнего компьютера, на котором тоже работает «Компьютер рядом», играет его звук " +
-                            "и передаёт туда мышь и клавиатуру. Пара к приложению «Компьютер рядом» для Android.", T.Body, T.SubText, false);
-        d.TextWrapping = TextWrapping.Wrap; d.TextTrimming = TextTrimming.None; d.LineHeight = 20;
-        if (!Program.InHost) v.Children.Add(d);
-
-        // Обновления — как в приложении для Android: переключатель и ручная проверка.
         StackPanel up = new StackPanel();
         Grid ar = new Grid();
         ar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -9425,7 +9443,7 @@ sealed class MainView : Grid
             { "Ctrl+Alt+Shift+Q", "выйти из полного экрана" },
             { "Ctrl+Alt+Shift+Z", "отпустить мышь из захвата" },
             { "Ctrl+Alt+Shift+S", "статистика" },
-            { KeyName.Of(store.MicVk), "микрофон на компьютер (клавиша и режим — ниже)" },
+            { KeyName.Of(store.MicVk), "микрофон на удалённом ПК" },
             { EdgeHint(store.BarSide), "панель: качество, звук, захват мыши, Ctrl+Alt+Del и другое" } };
         // Клавиша микрофона и край панели меняются прямо на этой странице —
         // колпачок и строка про край пересобираются.
@@ -9464,7 +9482,7 @@ sealed class MainView : Grid
         keys.Children.Add(note);
         Border c = UI.Card(keys);
         c.Margin = new Thickness(0, 18, 0, 0);
-        v.Children.Add(c);
+        // Справка по сочетаниям клавиш идёт после параметров.
 
         // Микрофон на компьютер. Кнопки на экране у ноутбука нет (так решил
         // хозяин: здесь есть клавиатура) — только клавиша, поэтому все три
@@ -9473,10 +9491,8 @@ sealed class MainView : Grid
         // браузера на компьютере (его слово 03.10.2026), снизу — панель задач,
         // кому что важнее.
         StackPanel bc = new StackPanel();
-        bc.Children.Add(UI.Tx("Панель в окне просмотра", T.Body, T.Text, true));
-        TextBlock bi = UI.Tx("Выезжает, когда мышь подходит к этому краю окна. Сверху она мешает щёлкать по вкладкам " +
-                             "браузера на компьютере — тогда её можно убрать вниз или вбок. Слева и справа панель стоит столбиком значков.",
-                             T.Cap, T.SubText, false);
+        bc.Children.Add(UI.Tx("Расположение панели", T.Body, T.Text, true));
+        TextBlock bi = UI.Tx("Подведи указатель к выбранному краю окна. Слева и справа панель показывается значками.", T.Cap, T.SubText, false);
         bi.TextWrapping = TextWrapping.Wrap; bi.TextTrimming = TextTrimming.None; bi.LineHeight = 18;
         bi.Margin = new Thickness(0, 3, 0, 0);
         bc.Children.Add(bi);
@@ -9497,8 +9513,7 @@ sealed class MainView : Grid
 
         StackPanel mc = new StackPanel();
         mc.Children.Add(UI.Tx("Микрофон на компьютер", T.Body, T.Text, true));
-        TextBlock mi = UI.Tx("В окне просмотра клавиша включает микрофон этого ноутбука, и голос уходит в виртуальный " +
-                             "микрофон компьютера — его слышит любая программа там. Саму клавишу компьютер не получает.", T.Cap, T.SubText, false);
+        TextBlock mi = UI.Tx("Голос с этого устройства услышат приложения на удалённом ПК. Клавиша останется на этом устройстве.", T.Cap, T.SubText, false);
         mi.TextWrapping = TextWrapping.Wrap; mi.TextTrimming = TextTrimming.None; mi.LineHeight = 18;
         mi.Margin = new Thickness(0, 3, 0, 0);
         mc.Children.Add(mi);
@@ -9540,7 +9555,7 @@ sealed class MainView : Grid
         kb.LostKeyboardFocus += delegate { if (waiting) keyShown(); };
         mc.Children.Add(SetRow("Клавиша микрофона", "Нажми кнопку справа, потом нужную клавишу. Esc — отмена.", kb, 14));
 
-        Seg mode = new Seg(new string[] { "toggle", "hold" }, new string[] { "Нажал — вкл/выкл", "Держи, чтобы говорить" });
+        Seg mode = new Seg(new string[] { "toggle", "hold" }, new string[] { "По нажатию", "При удержании" });
         mode.Set(store.MicHold ? "hold" : "toggle");
         mode.Margin = new Thickness(0, 8, 0, 0);
         mode.Picked += delegate(string m)
@@ -9557,9 +9572,8 @@ sealed class MainView : Grid
         Toggle echo = new Toggle();
         echo.On = store.MicEcho;
         echo.Changed += delegate { store.MicEcho = echo.On; store.Save(); };
-        mc.Children.Add(SetRow("Подавлять эхо (глушит звук компьютера, пока говоришь)",
-                               "Иначе звук компьютера из колонок ноутбука попадает обратно в микрофон. " +
-                               "В наушниках можно выключить.", echo, 14));
+        mc.Children.Add(SetRow("Подавлять эхо",
+                               "Приглушать звук удалённого ПК, пока говоришь. В наушниках можно отключить.", echo, 14));
         Border mcc = UI.Card(mc);
         mcc.Margin = new Thickness(0, 18, 0, 0);
         v.Children.Add(mcc);
@@ -9569,8 +9583,7 @@ sealed class MainView : Grid
         ac.On = store.AutoCapture;
         ac.Changed += delegate { store.AutoCapture = ac.On; store.Save(); };
         gc.Children.Add(SetRow("Захватывать мышь в играх",
-                               "Когда игра прячет курсор (вид от первого лица), мышь захватывается сама и уходит в игру сдвигами; " +
-                               "в меню игры — отпускается. Отпустить вручную: Ctrl+Alt+Shift+Z.", ac, 0));
+                               "Включать захват, когда игра скрывает указатель. Чтобы отпустить его, нажми Ctrl+Alt+Shift+Z.", ac, 0));
         Toggle sm = new Toggle();
         sm.On = store.SmoothMouse;
         // Действует со следующего захвата мыши.
@@ -9594,14 +9607,11 @@ sealed class MainView : Grid
         dgcc.Margin = new Thickness(0, 18, 0, 0);
         v.Children.Add(dgcc);
 
-        TextBlock where = UI.Tx("Список компьютеров, настройки и журнал: " + Store.DefaultDir(), T.Cap, T.SubText, false);
-        where.TextWrapping = TextWrapping.Wrap;
-        where.Margin = new Thickness(0, 14, 0, 0);
-        v.Children.Add(where);
+        v.Children.Add(c);
         TextBlock log = UI.Link("Открыть журнал", T.Cap, OpenLog);
         log.HorizontalAlignment = HorizontalAlignment.Left;
-        log.ToolTip = "Что программа делала: поиск, вход, связь, обновления, сбои. Кодов и пропусков в нём нет — можно пересылать";
-        log.Margin = new Thickness(0, 6, 0, 0);
+        log.ToolTip = "Поиск, вход и связь. Проверь личные данные перед отправкой журнала.";
+        log.Margin = new Thickness(0, 16, 0, 0);
         v.Children.Add(log);
         SetPage(v);
     }
@@ -9925,7 +9935,7 @@ sealed class DBtn : Border
         Padding = Wide();
         Margin = new Thickness(3, 0, 3, 0);
         Cursor = Cursors.Hand;
-        tb = UI.Tx(text, T.Cap, D.Text, false);
+        tb = UI.Tx(text, T.Cap + 1, D.Text, false);
         tb.VerticalAlignment = VerticalAlignment.Center;
         // По центру: у кнопок с запасом ширины («Качество», «Весь экран») подпись
         // не липнет к левому краю.
@@ -9938,13 +9948,13 @@ sealed class DBtn : Border
         lab.Orientation = Orientation.Horizontal;
         lab.HorizontalAlignment = HorizontalAlignment.Center;
         lab.VerticalAlignment = VerticalAlignment.Center;
+        lab.Children.Add(ico);
         lab.Children.Add(tb);
         Grid box = new Grid();
         // Не ниже значка: строка кегля Cap — 15,96 точки, и кнопка с подписью
         // выходила на точку ниже язычков со значком рядом с панелью.
         box.MinHeight = 16;
         box.Children.Add(lab);
-        box.Children.Add(ico);
         Child = box;
         Paint();
         MouseEnter += delegate { hover = true; Paint(); };
@@ -9966,6 +9976,8 @@ sealed class DBtn : Border
     public void SetIcon(string off, string onIcon)
     {
         icoOff = UI.Geo(off);
+        ico.Visibility = Visibility.Visible;
+        ico.Margin = new Thickness(0, 0, 6, 0);
         icoOn = onIcon != null ? UI.Geo(onIcon) : icoOff;
         Paint();
     }
@@ -9988,7 +10000,7 @@ sealed class DBtn : Border
     // на 3 точки меньше, чтобы видимый край стоял от рамки так же, как подпись слева.
     // Сверху и снизу по 6, как у значка: содержимое не ниже 16 (box.MinHeight),
     // и кнопка с подписью той же высоты, что со значком.
-    Thickness Wide() { return new Thickness(11, 6, dropPath != null ? 8 : 11, 6); }
+    Thickness Wide() { return new Thickness(9, 7, dropPath != null ? 7 : 9, 7); }
 
     /// Ширина под самую длинную из подписей: смена «Обычно» на «Максимум» или
     /// «Весь экран» на «Окно» не должна сдвигать соседние кнопки.
@@ -10002,6 +10014,7 @@ sealed class DBtn : Border
                                                  D.Text, null, TextFormattingMode.Display, 1.0);
             w = Math.Max(w, ft.WidthIncludingTrailingWhitespace);
         }
+        if (icoOff != null) w += 22;
         if (dropPath != null) w += 6 + 14;   // шеврон с отступом
         // +2 — запас на округление глифов в Display при другом масштабе экрана.
         wideMin = Math.Ceiling(w) + 2 + Padding.Left + Padding.Right + BorderThickness.Left + BorderThickness.Right;
@@ -10014,10 +10027,10 @@ sealed class DBtn : Border
         {
             if (icoOff == null || compact == value) return;
             compact = value;
-            lab.Visibility = value ? Visibility.Collapsed : Visibility.Visible;
-            ico.Visibility = value ? Visibility.Visible : Visibility.Collapsed;
-            // Высота та же, что у подписи: 6 + значок 16 + 6 против 6 + строка 16 + 6.
-            Padding = value ? new Thickness(8, 6, 8, 6) : Wide();
+            tb.Visibility = value ? Visibility.Collapsed : Visibility.Visible;
+            if (dropPath != null) lab.Children[lab.Children.Count - 1].Visibility = tb.Visibility;
+            ico.Margin = value ? new Thickness(0) : new Thickness(0, 0, 6, 0);
+            Padding = value ? new Thickness(7) : Wide();
             MinWidth = value ? 0 : wideMin;
             ShowTip();
         }
@@ -10032,13 +10045,14 @@ sealed class DBtn : Border
     // Голубой текст — отметка вроде «Обновление готово»: заметна, но не выглядит
     // включённым режимом, как залитые синим кнопки.
     static readonly Brush NoteTx = T.Rgb(0x8CC2F7);
+    static readonly Brush ActiveBg = T.Rgb(0x184675), ActiveLine = T.Rgb(0x498CD0);
     bool note;
     public bool Note { set { note = value; Paint(); } }
 
     void Paint()
     {
         if (icoOff != null) icoPath.Data = on ? icoOn : icoOff;
-        if (on) { Background = T.Accent; BorderBrush = T.Accent; Ink(Brushes.White); return; }
+        if (on) { Background = ActiveBg; BorderBrush = ActiveLine; Ink(Brushes.White); return; }
         if (danger)
         {
             Background = hover ? T.Rgb(0x5C3A3D) : T.Rgb(0x42292B);
@@ -10087,7 +10101,7 @@ sealed class ViewUi : Grid, IFrameTarget
     public readonly DBtn BPlaqueOff;
     readonly Border updMenu = new Border(), qMenu = new Border();
     readonly Border[] qItems = new Border[4];
-    readonly TextBlock[] qNames = new TextBlock[4], qNotes = new TextBlock[4];
+    readonly TextBlock[] qNames = new TextBlock[4], qNotes = new TextBlock[4], qChecks = new TextBlock[4];
     int qSel = 1;
     /// Выбран уровень качества в выпадающем списке (номер в Q).
     public event Action<int> QualityPicked;
@@ -10250,7 +10264,7 @@ sealed class ViewUi : Grid, IFrameTarget
         nameTx.Margin = new Thickness(6, 0, 10, 0);
         row.Children.Add(nameTx);
         nameSep = Sep(row, new Thickness(2, 0, 6, 0));
-        BQuality = Add(row, new DBtn("Качество: Обычно", false), "Кадры в секунду и толщина потока", Tabler.Adjustments, null);
+        BQuality = Add(row, new DBtn("Качество: Обычно", false), "Качество видео, частота кадров и битрейт", Tabler.Adjustments, null);
         BQuality.SetDrop();
         string[] ql = new string[Q.Names.Length + 1];
         for (int i = 0; i < Q.Names.Length; i++) ql[i] = "Качество: " + Q.Names[i];
@@ -10353,6 +10367,9 @@ sealed class ViewUi : Grid, IFrameTarget
 
         // Выпадающий выбор качества — так же частью окна, как меню обновления.
         StackPanel qm = new StackPanel();
+        var qTitle = UI.Tx("Качество видео", T.Value, D.Text, true);
+        qTitle.Margin = new Thickness(11, 6, 0, 9);
+        qm.Children.Add(qTitle);
         for (int i = 0; i < Q.Names.Length; i++)
         {
             int k = i;
@@ -10364,7 +10381,15 @@ sealed class ViewUi : Grid, IFrameTarget
             it.Children.Add(qNames[i]);
             it.Children.Add(qNotes[i]);
             Border b = new Border();
-            b.Child = it;
+            var item = new Grid();
+            item.ColumnDefinitions.Add(new ColumnDefinition());
+            item.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(25) });
+            qChecks[i] = UI.Tx("✓", T.Large, Brushes.White, true);
+            qChecks[i].HorizontalAlignment = HorizontalAlignment.Right;
+            qChecks[i].VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(qChecks[i], 1);
+            item.Children.Add(it); item.Children.Add(qChecks[i]);
+            b.Child = item;
             b.CornerRadius = new CornerRadius(8);
             b.Padding = new Thickness(11, 6, 11, 7);
             b.Margin = new Thickness(0, i == 0 ? 0 : 3, 0, 0);
@@ -10387,7 +10412,7 @@ sealed class ViewUi : Grid, IFrameTarget
         adv.Margin = new Thickness(0, 4, 0, 0);
         adv.Cursor = Cursors.Hand;
         adv.Background = Brushes.Transparent;
-        adv.Child = UI.Tx("Расширенные…", T.Body, D.Text, false);
+        adv.Child = UI.Tx("Настроить вручную…", T.Body, T.Rgb(0xA0D0FF), true);
         adv.MouseEnter += delegate { adv.Background = D.BtnHover; };
         adv.MouseLeave += delegate { adv.Background = Brushes.Transparent; };
         adv.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e) { e.Handled = true; };
@@ -10400,13 +10425,14 @@ sealed class ViewUi : Grid, IFrameTarget
         sepA.Height = 1; sepA.Background = D.BtnLine; sepA.Margin = new Thickness(6, 4, 6, 0);
         qm.Children.Add(sepA);
         qm.Children.Add(adv);
-        qMenu.Child = qm;
+        qMenu.Child = new ScrollViewer { Content = qm, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Focusable = false };
         qMenu.Background = D.Bar;
         qMenu.BorderBrush = D.BtnLine;
         qMenu.BorderThickness = new Thickness(1);
         qMenu.CornerRadius = new CornerRadius(10);
         qMenu.Padding = new Thickness(5);
-        qMenu.Width = 330;
+        qMenu.Width = 304;
         qMenu.HorizontalAlignment = HorizontalAlignment.Left;
         qMenu.VerticalAlignment = VerticalAlignment.Top;
         qMenu.Effect = T.Shadow(12, 2, 0.35);
@@ -10420,7 +10446,8 @@ sealed class ViewUi : Grid, IFrameTarget
     void PaintQ(int i, bool hover)
     {
         bool on = i == qSel;
-        qItems[i].Background = on ? T.Accent : hover ? D.BtnHover : Brushes.Transparent;
+        qChecks[i].Visibility = on ? Visibility.Visible : Visibility.Hidden;
+        qItems[i].Background = on ? T.Rgb(0x184675) : hover ? D.BtnHover : Brushes.Transparent;
         qNames[i].Foreground = on ? Brushes.White : D.Text;
         // Голубоватый #DCEBFB на синем давал 2,7:1 — пояснение выбранного таяло.
         qNotes[i].Foreground = on ? Brushes.White : D.Sub;
@@ -10472,6 +10499,11 @@ sealed class ViewUi : Grid, IFrameTarget
     void PlaceMenu(Border menu, FrameworkElement anchor, bool rightEdge)
     {
         menu.Margin = new Thickness(0);
+        if (menu == qMenu)
+        {
+            menu.Width = Math.Min(304, Math.Max(80, ActualWidth - (Vertical ? 76 : 16)));
+            menu.MaxHeight = Math.Max(60, ActualHeight - (Vertical ? 16 : 76));
+        }
         menu.Visibility = Visibility.Visible;
         menu.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
         double w = menu.DesiredSize.Width, h = menu.DesiredSize.Height;
@@ -10549,25 +10581,27 @@ sealed class ViewUi : Grid, IFrameTarget
     {
         // Столбик слева или справа — всегда значками: подписи в столбик заняли бы
         // четверть окна, а имена кнопок остаются в подсказках.
-        if (Vertical) { BarLevel(4); return; }
-        double room = ActualWidth - 24;
+        double room = (Vertical ? ActualHeight : ActualWidth) - 20;
         if (room <= 0) return;
         bool marks = BMic.Visibility == Visibility.Visible || BUpd.Visibility == Visibility.Visible;
         Size free = new Size(double.PositiveInfinity, double.PositiveInfinity);
-        int lvl;
-        for (lvl = 0; lvl < 4; lvl++)
+        double need = 0;
+        for (int lvl = Vertical ? 4 : 0; lvl <= 4; lvl++)
         {
             BarLevel(lvl);
             Dirty(bar); Dirty(extras);
             bar.Measure(free);
             extras.Measure(free);
-            if (bar.DesiredSize.Width + (marks ? 2 * extras.DesiredSize.Width : 0) <= room) break;
+            need = Vertical ? bar.DesiredSize.Height + (marks ? 2 * extras.DesiredSize.Height : 0)
+                            : bar.DesiredSize.Width + (marks ? 2 * extras.DesiredSize.Width : 0);
+            if (need <= room) break;
         }
-        BarLevel(lvl);
+        // В совсем маленьком окне сохраняем доступ к краям панели.
+        double scale = need > room ? room / need : 1;
+        if (Math.Abs(barHost.LayoutTransform.Value.M11 - scale) > 0.0001)
+            barHost.LayoutTransform = scale == 1 ? Transform.Identity : new ScaleTransform(scale, scale);
     }
 
-    // Measure отдаёт прежний размер, пока сама панель числится чистой, а смена
-    // подписи на значок пачкает только кнопки внутри неё. Пачкаем всё поддерево.
     static void Dirty(DependencyObject o)
     {
         UIElement u = o as UIElement;
@@ -10584,13 +10618,18 @@ sealed class ViewUi : Grid, IFrameTarget
     // Одна отметка проходит те же ступени: подпись, пока помещается.
     void BarLevel(int lvl)
     {
-        foreach (DBtn b in new DBtn[] { BQuality, BSound, BCapture, BKeys, BPad, BStats, BFull, BCad, BOff }) b.Compact = lvl >= 4;
+        BCad.Compact = BClip.Compact = BStats.Compact = BFull.Compact = lvl >= 1;
+        BKeys.Compact = BCapture.Compact = BPad.Compact = lvl >= 2;
+        BSound.Compact = BOff.Compact = lvl >= 3;
+        BQuality.Compact = lvl >= 4;
         bool shortUpd = lvl >= 1 && lvl < 3;
         BUpd.Text = shortUpd ? "Обновление" : "Обновление готово";
         BUpd.Tip = shortUpd ? "Обновление готово" : null;
         BUpd.Compact = lvl >= 3;
         BMic.Compact = lvl >= 2;
-        nameTx.MaxWidth = lvl >= 4 ? 140 : 220;
+        nameTx.MaxWidth = lvl >= 1 ? 140 : 220;
+        nameTx.Visibility = lvl >= 3 ? Visibility.Collapsed : Visibility.Visible;
+        nameSep.Visibility = nameTx.Visibility;
     }
 
     public void SetName(string s) { nameTx.Text = s; }
@@ -11632,7 +11671,7 @@ sealed class ViewWin : Window, ISessionListener
         if (advWin != null) { advWin.Activate(); return; }
         Window w = new Window();
         w.Owner = this;
-        w.Title = "Качество — расширенные";
+        w.Title = "Качество видео";
         // На небольшом экране при крупном масштабе все параметры должны оставаться доступны.
         Rect work = SystemParameters.WorkArea;
         w.Width = Math.Min(500, Math.Max(240, work.Width - 16));
@@ -11648,11 +11687,15 @@ sealed class ViewWin : Window, ISessionListener
 
         TextBlock where = UI.Tx("", T.Cap, T.SubText, false);
         where.TextWrapping = TextWrapping.Wrap; where.TextTrimming = TextTrimming.None;
-        v.Children.Add(where);
-        TextBlock now = UI.Tx("Сейчас: …", T.Body, T.Text, false);
+        StackPanel summary = new StackPanel();
+        summary.Children.Add(where);
+        TextBlock now = UI.Tx("Сейчас: …", T.Body, T.Text, true);
         now.TextWrapping = TextWrapping.Wrap; now.TextTrimming = TextTrimming.None;
         now.Margin = new Thickness(0, 4, 0, 4);
-        v.Children.Add(now);
+        summary.Children.Add(now);
+        var card = UI.Card(summary);
+        card.Padding = new Thickness(14, 10, 14, 8);
+        v.Children.Add(card);
 
         bool sync = false;
         Func<string, TextBlock> head = delegate(string t)
@@ -11754,7 +11797,7 @@ sealed class ViewWin : Window, ISessionListener
             fps.Maximum = mf; fps.Value = f;
             fpsT.Text = "Кадров в секунду: " + f + (f >= mf ? " (столько даёт монитор)" : "");
             kb.Value = QSet.PosOf(q.Kbps);
-            kbT.Text = "Потолок потока: " + QSet.Mbit(q.Kbps);
+            kbT.Text = "Максимальный битрейт: " + QSet.Mbit(q.Kbps);
             cq.Value = 35 - q.Cq;
             cqT.Text = "Чёткость сжатия: " + (35 - q.Cq) + " из 20 (больше — чище и толще поток)";
             codec.Set(q.Codec.ToString());
@@ -12741,7 +12784,7 @@ static class Program
 {
     // Номер версии живёт только здесь: СОБРАТЬ.bat берёт его отсюда для
     // ryadom-pc.json, а по json программа на ноутбуке узнаёт, что пора обновиться.
-    public const int Version = 36;
+    public const int Version = 37;
     internal static bool InHost;
 
     /// Куда класть записку о подмене (Upd) и журнал окна просмотра. null — к настройкам.

@@ -46,8 +46,8 @@ function Test-WindowsPackage([string]$Exe, [string]$Manifest, [string]$Product) 
         if ($data.Length -ne [long]$p[2] -or [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($data)) -ne $p[3]) {
             throw 'Файл Windows не совпадает с подписанным манифестом'
         }
-        if ($Product -eq 'laptop' -and ($p[4] -ne '1' -or !$rsa.VerifyData($data,[Convert]::FromBase64String([IO.File]::ReadAllText("$Exe.sig")),$alg,$pad))) {
-            throw 'Подпись для прежних версий ноутбука не подтверждена'
+        if (($Product -eq 'laptop' -or (Test-Path -LiteralPath "$Exe.sig")) -and ($p[4] -ne '1' -or !$rsa.VerifyData($data,[Convert]::FromBase64String([IO.File]::ReadAllText("$Exe.sig")),$alg,$pad))) {
+            throw 'Подпись для прежних версий Windows не подтверждена'
         }
     } finally { $rsa.Dispose() }
     return [int]$p[1]

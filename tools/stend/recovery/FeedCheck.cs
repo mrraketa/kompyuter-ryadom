@@ -20,6 +20,39 @@ class FeedCheck
         Directory.CreateDirectory(Core.TxtDir);
         string expected = args[0];
         int next = int.Parse(args[1]);
+        // Публикация не должна смешивать назначение даже двух правильно подписанных файлов.
+        string setup = Path.Combine(Path.GetDirectoryName(expected), "Установить Компьютер рядом.exe");
+        byte[] original = File.ReadAllBytes(setup);
+        if (args.Length > 2)
+        {
+            ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;
+            Check(Upd.VerifiedSetup(Upd.Fetch).SequenceEqual(original), "GitHub Windows setup for Telegram");
+        }
+        else
+        {
+            foreach (string mode in new[] { "valid", "manifest", "setup", "truncated", "pc" })
+            {
+                int calls = 0;
+                Func<string,int,byte[]> read = delegate(string url, int max)
+                {
+                    bool first = ++calls == 1;
+                    string link = first ? Upd.SetupLink + ".man" : Upd.Releases + "download/pc-" + next + "/" + Upd.SetupFile;
+                    if (calls > 2 || url != link || max != (first ? 4096 : original.Length))
+                        throw new Exception("wrong Windows installer link or size");
+                    byte[] bytes = first ? File.ReadAllBytes((mode == "pc" ? expected : setup) + ".man") : (byte[])original.Clone();
+                    if (mode == (first ? "manifest" : "setup")) bytes[1] ^= 1;
+                    if (mode == "truncated" && !first) Array.Resize(ref bytes, bytes.Length - 1);
+                    return bytes;
+                };
+                bool refused = false;
+                try { Check(Upd.VerifiedSetup(read).SequenceEqual(original), "signed setup bytes"); }
+                catch (InvalidDataException) { refused = true; }
+                Check(refused == (mode != "valid") && calls == ((mode == "manifest" || mode == "pc") ? 1 : 2), "setup " + mode);
+            }
+            int version, key; long length; string digest;
+            Check(Upd.DecodeManifest(File.ReadAllText(setup+".man"),out version,out length,out digest,out key).Length != 0,
+                  "setup rejected as PC update");
+        }
         int n = 0;
         string damage = "";
         Func<string,int,byte[]> fake = delegate(string url, int max)
