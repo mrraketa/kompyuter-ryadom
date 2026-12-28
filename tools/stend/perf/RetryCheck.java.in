@@ -19,6 +19,9 @@ final class RetryCheck {
         Runnable take() { Runnable r = task; task = null; return r; }
     }
     final Queue ui = new Queue();
+    long upSince;
+    int profileResets;
+    void resetProfile() { profileResets++; }
     volatile Session session = new Session();
     volatile VideoLink video = new VideoLink();
     /*DELAY*/
@@ -37,7 +40,10 @@ final class RetryCheck {
         onNeedKey(retryWait(n));
         check(tag + "deadline", ui.delay == ms && ui.task != null && video.ws.closed == 0);
         Runnable stale = ui.task;
+        int previousResets = profileResets;
+        upSince = 123;
         disconnect();
+        check(tag + "reset stream state on disconnect", upSince == 0 && profileResets == previousResets + 1);
         check(tag + "cancel on disconnect", ui.task == null);
         session = new Session();
         video = new VideoLink();

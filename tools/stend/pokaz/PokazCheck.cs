@@ -156,6 +156,61 @@ static class PokazCheck
         Core.SelectVideo("FPS","94");
         string partial=Core.MirrorFlags("-s "+Ip+":5555",true);
         Check(partial.Contains("--video-bit-rate=16M") && partial.Contains("--max-fps=94"),"own fps keeps auto bitrate limit");
+        string chosen = "-s " + Ip + ":5555";
+        Check(Core.GuardWifi, "guard enabled for old settings");
+        Check(WifiVideo.Channel(chosen) && !WifiVideo.Channel("-d") && !WifiVideo.Channel(chosen + " shell x"), "only selected adb endpoint");
+        Check(WifiVideo.Budget(524288,76,82)==24 && WifiVideo.Budget(524288,15,120)==16 &&
+            WifiVideo.Budget(524288,20,25)==32 && WifiVideo.Budget(0,50,50)==0, "headroom, slower half and absolute ceiling");
+        Core.SelectVideo("BITRATE","80M");
+        Check(Core.VideoRate(chosen)==16 && Core.VideoRate("-d")==80, "no measurement, USB unaffected");
+        WifiVideo.Set(chosen,24);
+        Check(Core.MirrorFlags(chosen,true).Contains("--video-bit-rate=24M") &&
+            Core.MirrorFlags(chosen,true).Contains("--max-fps=94") && Core.S["BITRATE"]=="80M", "manual peak without queue or mutation");
+        Check(Core.VideoRate("-s "+Ip+":5556")==16,"wifi phones have separate ceilings");
+        Core.SelectVideo("BITRATE","9M");
+        Check(Core.VideoRate(chosen)==9,"never raise low bitrate");
+        Core.SelectVideo("BITRATE","80M");
+        Core.S["MODE"]="CAMERA";
+        Check(Core.VideoRate(chosen)==80,"camera unchanged");
+        Core.S["MODE"]="SCREEN";
+        Core.S["VIDEOEXACT"]="ON";
+        WifiVideo.Set(chosen, 8);
+        Check(Core.VideoRate(chosen)==8 && Core.VideoRate("-d")==80 && Core.S["FPS"]=="94", "saved exact pair safe on slow Wi-Fi");
+        var control = new WifiVideo.Watch();
+        Check(!control.Check(1,199) && !control.Check(2,15) && !control.Check(3,40) &&
+            !control.Check(4,20) && !control.Check(5,11), "single jitter ignored");
+        for (int i=0;i<15;i++) Check(!control.Check(10+i,-1),"unanswered ping ignored");
+        for (int i=0;i<4;i++) Check(!control.Check(30+i,160),"require sustained congestion");
+        Check(control.Check(34,30) && !control.Reduce(24,0) && !control.Reduce(24,20) &&
+            control.Reduce(24,12),"second measurement required");
+        for (int i=0;i<10;i++) Check(!control.Check(40+i,300),"no restart loop");
+        Check(control.Reduce(12,8) && !control.Reduce(8,4), "at most two reductions");
+        Check(WifiVideo.SameTarget(chosen,"one",chosen,"one") &&
+            !WifiVideo.SameTarget(chosen,"one",chosen,"two") &&
+            WifiVideo.SameTarget(chosen,"one","-s "+Ip+":5556","one") &&
+            !WifiVideo.SameTarget("-d","one",chosen,"one"), "repeat, replacement and dual Wi-Fi");
+        WifiVideo.Set(chosen,0);
+        Core.S["WIFIGUARD"]="OFF";
+        using (var pipe = new System.IO.Pipes.AnonymousPipeServerStream(System.IO.Pipes.PipeDirection.In))
+        {
+            var readTime = System.Diagnostics.Stopwatch.StartNew();
+            Check(WifiVideo.ReadProbe(pipe.SafePipeHandle, 65536, 70) == 0 && readTime.ElapsedMilliseconds < 2000,
+                "inherited open pipe has a deadline");
+        }
+        using (var pipe = new System.IO.Pipes.AnonymousPipeServerStream(System.IO.Pipes.PipeDirection.In))
+        using (var producer = new System.IO.Pipes.AnonymousPipeClientStream(System.IO.Pipes.PipeDirection.Out, pipe.ClientSafePipeHandle))
+        {
+            var sendProbe = new System.Threading.Thread(delegate()
+            {
+                try { producer.Write(new byte[65536], 0, 65536); } catch (System.IO.IOException) { }
+                finally { producer.Close(); }
+            });
+            sendProbe.IsBackground = true;
+            sendProbe.Start();
+            Check(WifiVideo.ReadProbe(pipe.SafePipeHandle, 65536, 1200) == 0 && sendProbe.Join(500),
+                "interrupted probe is not evidence for downshift");
+        }
+
         Core.SelectVideo("BITRATE","23M");
         string exact=Core.MirrorFlags("-s "+Ip+":5555",true);
         Check(exact.Contains("--video-bit-rate=23M") && exact.Contains("--max-fps=94"),"manual video settings over Wi-Fi");

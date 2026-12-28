@@ -346,7 +346,7 @@ static class Core
 {
     public static string Root, ProgDir, TxtDir, CfgFile, StFile, WfFile, Adb, Scr;
     public static Dictionary<string, string> S = new Dictionary<string, string>();
-    public static readonly string[] Order = { "MODE","APP","APPNAME","RES","BITRATE","CODEC","FPS","SOUND","MOUSE","KEYBOARD","AWAKE","SCREENOFF","ONTOP","FULLSCR","TOUCHES","CONN","BACKDROP","SND","SNDQ","MICBOTH","PADLOCAL","PADSPEED","PADSCROLL","PADFINE","PADDZ","VDD","CODECV","BTNHIDE","VIDEOEXACT" };
+    public static readonly string[] Order = { "MODE","APP","APPNAME","RES","BITRATE","CODEC","FPS","SOUND","MOUSE","KEYBOARD","AWAKE","SCREENOFF","ONTOP","FULLSCR","TOUCHES","CONN","BACKDROP","SND","SNDQ","MICBOTH","PADLOCAL","PADSPEED","PADSCROLL","PADFINE","PADDZ","VDD","CODECV","BTNHIDE","VIDEOEXACT","WIFIGUARD" };
 
     public static void Init()
     {
@@ -481,6 +481,7 @@ static class Core
 
     public static void Defaults()
     {
+        S["WIFIGUARD"]="ON";
         S["VIDEOEXACT"]="OFF"; S["MODE"]="SCREEN"; S["APP"]=""; S["APPNAME"]=""; S["RES"]="NATIVE"; S["BITRATE"]="32M";
         S["CODEC"]="h264"; S["FPS"]="120"; S["SOUND"]="ON"; S["MOUSE"]="NORMAL"; S["AWAKE"]="ON";
         S["SCREENOFF"]="OFF"; S["ONTOP"]="OFF"; S["FULLSCR"]="OFF"; S["TOUCHES"]="OFF";
@@ -747,16 +748,29 @@ static class Core
     // Ключи scrcpy для этого канала. Окно с фоном (host) — своё: scrcpy в нём без
     // рамки, поверх всех и весь экран умеет наше окно, а сам scrcpy открывается за
     // краем экрана, чтобы не мелькнуть до переезда. Старые настройки и готовые
-    // профили сохраняют защиту от очереди по Wi-Fi. Ручные значения передаём как есть.
+    // профили сохраняют прежний предел 16. Ручное значение — верхняя
+    // граница, пока пользователь не отключит защиту в тонкой настройке.
+    internal static bool GuardWifi
+    {
+        get { return S["WIFIGUARD"] != "OFF" && S["MODE"] == "SCREEN"; }
+    }
+    internal static int VideoRate(string sel)
+    {
+        int selected = Mbit(S["BITRATE"]);
+        if (sel == "-d") return selected;
+        int rate = ExactVideo("BITRATE") ? selected : Math.Min(selected, 16);
+        return GuardWifi ? Math.Min(rate, WifiVideo.Limit(sel)) : rate;
+    }
     public static bool LimitWifi(bool wifi)
     {
-        return wifi && !ExactVideo("BITRATE") && Mbit(S["BITRATE"]) > 16;
+        return wifi && VideoRate(null) < Mbit(S["BITRATE"]);
     }
     public static string MirrorFlags(string sel, bool host)
     {
         string flags = BuildFlags();
-        if (LimitWifi(sel != "-d"))
-            flags = flags.Replace("--video-bit-rate=" + S["BITRATE"], "--video-bit-rate=16M");
+        int rate = VideoRate(sel);
+        if (rate > 0 && rate < Mbit(S["BITRATE"]))
+            flags = flags.Replace("--video-bit-rate=" + S["BITRATE"], "--video-bit-rate=" + rate + "M");
         if (host) flags = flags.Replace(" --always-on-top", "").Replace(" --fullscreen", "") +
                           " --window-borderless --window-x=-30000 --window-y=-30000";
         return flags;
@@ -769,6 +783,7 @@ static class Core
         public readonly Process Child;
         public readonly string Requested;
         public readonly string KeyTarget;
+        public string VerifiedTag;
         public Mirror(Process child, string requested, string keyTarget = null)
         { Child = child; Requested = requested; KeyTarget = keyTarget; }
         public bool Running
@@ -777,6 +792,16 @@ static class Core
         }
     }
     public static volatile Mirror LastMirror;
+    // Доступ из диспетчера окон. Для отдельного scrcpy оболочки PhoneFrame нет.
+    static readonly List<Mirror> SeparateMirrors = new List<Mirror>();
+    internal static bool HasSeparateMirror(string channel, string tag)
+    {
+        SeparateMirrors.RemoveAll(delegate(Mirror m) { return !m.Running; });
+        return SeparateMirrors.Exists(delegate(Mirror m)
+        {
+            return WifiVideo.SameTarget("-s " + m.Requested, m.VerifiedTag, channel, tag);
+        });
+    }
 
     // Проверяем только выбранный телефон и только при запуске. Не меняем
     // сохранённый режим или ключ перезапуска окна, если старый Android без UHID.
@@ -832,7 +857,7 @@ static class Core
         return p;
     }
 
-    public static bool StartMirror(string requested = null, bool cable = false)
+    public static bool StartMirror(string requested = null, bool cable = false, string tag = "")
     {
         // Сначала о том, чего не хватает у нас, и только потом — о телефоне.
         // Раньше на любую беду был один ответ «телефон не найден», и человек
@@ -872,13 +897,162 @@ static class Core
             bool host = mode != "OFF" || (S["KEYBOARD"] != "SDK" && S["MODE"] == "SCREEN");
             string flags = MirrorFlags(sel, host);
             Process p = LaunchScrcpy(flags, sel, requested);
-            if (host && p != null) new PhoneFrame(p, mode, sel, flags, requested);
+            if (p == null) return false;
+            Mirror launched = LastMirror;
+            if (launched != null && launched.Child == p)
+            {
+                launched.VerifiedTag = tag ?? "";
+                if (!host)
+                {
+                    SeparateMirrors.RemoveAll(delegate(Mirror m) { return !m.Running; });
+                    SeparateMirrors.Add(launched);
+                }
+            }
+            if (host) new PhoneFrame(p, mode, sel, flags, requested) { VerifiedTag = tag };
             return true;
         }
         catch (Exception ex)
         {
             PcDialog.Info(null, "Не удалось запустить: " + ex.Message, "Ошибка");
             return false;
+        }
+    }
+}
+
+// Бюджет только текущего канала показа. Выбор владельца остаётся в настройках.
+static class WifiVideo
+{
+    const int Fallback = 16;
+    static readonly Dictionary<string, int> limits = new Dictionary<string, int>();
+    static readonly int[] steps = { 4, 6, 8, 12, 16, 20, 24, 32 };
+
+    internal static bool Channel(string sel)
+    {
+        return sel != null && sel.StartsWith("-s ", StringComparison.Ordinal) &&
+            PhoneCast.Pokaz.Endpoint(sel.Substring(3), null);
+    }
+
+    internal static int Limit(string sel)
+    {
+        int value;
+        lock (limits) return sel != null && limits.TryGetValue(sel, out value) ? value : Fallback;
+    }
+
+    internal static void Set(string sel, int cap)
+    {
+        if (!Channel(sel)) return;
+        lock (limits)
+        {
+            if (limits.Count >= 16 && !limits.ContainsKey(sel)) limits.Clear();
+            limits[sel] = cap > 0 ? Math.Min(32, cap) : Fallback;
+        }
+    }
+
+    // Медленная половина пробы, 45% запаса под всплески кодера, звук и управление.
+    // Короткий удачный замер не повод поднимать поток во время сеанса.
+    internal static int Budget(int bytes, double firstMs, double secondMs)
+    {
+        if (bytes <= 0 || firstMs < 0 || secondMs < 0) return 0;
+        double available = 0.55 * bytes * 8 / (1000 * Math.Max(1, Math.Max(firstMs, secondMs)));
+        for (int i = steps.Length - 1; i > 0; --i)
+            if (available >= steps[i]) return steps[i];
+        return steps[0];
+    }
+
+    [DllImport("kernel32.dll")]
+    static extern bool PeekNamedPipe(SafeHandle pipe, IntPtr buf, int size, IntPtr read, out int avail, IntPtr left);
+    [DllImport("kernel32.dll")]
+    static extern bool ReadFile(SafeHandle pipe, byte[] buf, int size, out int read, IntPtr overlapped);
+
+    // Даже после выхода клиента adb сервер иногда держит дескриптор вывода.
+    // У канала один читатель. Читаем только уже доступные байты, без ожидания EOF.
+    internal static int ReadProbe(SafeHandle pipe, int half, int timeout)
+    {
+        const int warm = 65536;
+        var buf = new byte[warm];
+        var clock = Stopwatch.StartNew();
+        int done = 0;
+        double start = 0, first = 0;
+        foreach (int end in new int[] { warm, warm + half, warm + 2 * half })
+        {
+            while (done < end)
+            {
+                int available, read;
+                if (clock.ElapsedMilliseconds >= timeout ||
+                    !PeekNamedPipe(pipe, IntPtr.Zero, 0, IntPtr.Zero, out available, IntPtr.Zero)) return 0;
+                if (available == 0) { System.Threading.Thread.Sleep(1); continue; }
+                int count = Math.Min(available, Math.Min(buf.Length, end - done));
+                if (!ReadFile(pipe, buf, count, out read, IntPtr.Zero) || read <= 0 || buf[0] != 0) return 0;
+                done += read;
+            }
+            double now = clock.Elapsed.TotalMilliseconds;
+            if (end == warm) start = now;
+            else if (end == warm + half) first = now;
+            else return Budget(half, first - start, now - first);
+        }
+        return 0;
+    }
+
+    // С выбранного устройства получаем до 1088 КиБ нулей по тому же пути, что видео.
+    // В первые 64 КиБ попадает время запуска adb и shell, их не учитываем.
+    internal static int Measure(string sel, bool live)
+    {
+        if (!Channel(sel) || Core.Test || Core.Shot) return 0;
+        int half = live ? 131072 : 524288, total = 65536 + 2 * half;
+        try
+        {
+            var info = new ProcessStartInfo(Core.Adb, sel + " exec-out head -c " + total + " /dev/zero");
+            info.UseShellExecute = false;
+            info.CreateNoWindow = true;
+            info.RedirectStandardOutput = true;
+            info.RedirectStandardError = true;
+            using (Process child = PhoneCast.Kids.Start(info))
+            using (Stream output = child.StandardOutput.BaseStream)
+            using (Stream error = child.StandardError.BaseStream)
+            {
+                try
+                {
+                    var file = output as FileStream;
+                    int cap = file == null ? 0 : ReadProbe(file.SafeFileHandle, half, live ? 950 : 1600);
+                    return cap > 0 && child.WaitForExit(160) && child.ExitCode == 0 ? cap : 0;
+                }
+                finally { try { if (!child.HasExited) child.Kill(); } catch { } }
+            }
+        }
+        catch { return 0; } // Нет head или прервано соединение. Не меняем активный поток.
+    }
+
+    internal static bool SameTarget(string active, string tag, string next, string nextTag)
+    {
+        if (!Channel(active) || !Channel(next)) return false;
+        if (!string.IsNullOrEmpty(tag) && !string.IsNullOrEmpty(nextTag)) return tag == nextTag;
+        return active == next;
+    }
+
+    // Пропуски ICMP и единичные пики ничего не переключают. Даже при серии
+    // длинных ответов снижение возможно только после подтверждения через adb.
+    internal sealed class Watch
+    {
+        int samples, slow, drops;
+        long nextTry;
+        internal bool Finished { get { return drops >= 2; } }
+        internal bool Check(long now, long ms)
+        {
+            if (drops >= 2 || now < nextTry) return false;
+            if (ms < 0) { slow = samples = 0; return false; }
+            if (ms >= 150) ++slow;
+            if (++samples < 5) return false;
+            bool probe = slow >= 4;
+            slow = samples = 0;
+            if (probe) nextTry = now + 30000;
+            return probe;
+        }
+
+        internal bool Reduce(int current, int measured)
+        {
+            if (drops >= 2 || measured <= 0 || current <= 6 || measured * 4 > current * 3) return false;
+            ++drops;
+            return true;
         }
     }
 }
@@ -1449,6 +1623,7 @@ class PhoneFrame : Window
         if (demo) return;
         Hook(proc);
         StartFind();
+        WatchWifi();
     }
 
     readonly PhoneView view = new PhoneView();
@@ -1570,11 +1745,10 @@ class PhoneFrame : Window
     }
 
     // WPF учитывает окно в Application.Windows ещё до Show. Если scrcpy
-    // не удалось встроить, убираем оболочку, сохраняя отдельный процесс.
+    // не удалось встроить, окно закроется вместе со своим дочерним процессом.
     void FinishMirror()
     {
         if (closing || fired) return;
-        if (!shown) proc = null;
         Close();
     }
 
@@ -1616,7 +1790,9 @@ class PhoneFrame : Window
         }
         Dispatcher.BeginInvoke(new Action(delegate
         {
-            if (pr != proc) return;
+            if (closing || pr != proc) return;
+            PhoneCast.Jr.Line("окно телефона: не дождался кадра за 30 с, завершаю этот показ");
+            try { if (!pr.HasExited) pr.Kill(); } catch { }
             FinishMirror();
         }));
     }
@@ -2580,6 +2756,83 @@ class PhoneFrame : Window
         TextOptions.SetTextFormattingMode(panel, TextFormattingMode.Display);
         panel.UseLayoutRounding = true;
         panel.SnapsToDevicePixels = true;
+    }
+
+    internal string VideoChannel { get { return sel; } }
+    internal string VerifiedTag;
+
+    internal static bool TryReuse(string channel, string tag)
+    {
+        if (Application.Current == null || !WifiVideo.Channel(channel)) return false;
+        foreach (Window w in Application.Current.Windows)
+        {
+            PhoneFrame f = w as PhoneFrame;
+            if (f == null || f.demo || f.closing || !WifiVideo.SameTarget(f.sel, f.VerifiedTag, channel, tag)) continue;
+            try
+            {
+                if (!f.swapping && (f.proc == null || f.proc.HasExited)) continue;
+                if (f.IsVisible)
+                {
+                    if (f.WindowState == WindowState.Minimized) f.WindowState = WindowState.Normal;
+                    f.Activate();
+                }
+                return true;
+            }
+            catch { }
+        }
+        return false;
+    }
+
+    void WatchWifi()
+    {
+        // Только окно с закреплённым устройством. При пересоздании потока
+        // RestartStream в этом режиме не ищет другой телефон и не выбирает USB.
+        if (demo || requested == null || Core.Test || Core.Shot || !WifiVideo.Channel(sel)) return;
+        var guard = new WifiVideo.Watch();
+        var clock = Stopwatch.StartNew();
+        var watchWifi = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1.5) };
+        bool busy = false;
+        Closed += delegate { watchWifi.Stop(); };
+        watchWifi.Tick += delegate
+        {
+            if (busy || closing || swapping || !shown || kid == IntPtr.Zero || !Core.GuardWifi || guard.Finished ||
+                !WifiVideo.Channel(sel) || runKey != RunKeyNow()) return;
+            int rate = Core.VideoRate(sel);
+            if (rate <= 6) return;
+            string channel = sel;
+            Process session = proc;
+            busy = true;
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                int measured = 0;
+                try
+                {
+                    long ms = -1;
+                    using (var ping = new System.Net.NetworkInformation.Ping())
+                    {
+                        var ip = System.Net.IPAddress.Parse(channel.Substring(3).Split(':')[0]);
+                        var reply = ping.Send(ip, 800);
+                        if (reply.Status == System.Net.NetworkInformation.IPStatus.Success) ms = reply.RoundtripTime;
+                    }
+                    if (!closing && !swapping && guard.Check(clock.ElapsedMilliseconds, ms))
+                        measured = WifiVideo.Measure(channel, true);
+                }
+                catch { }
+                if (closing) return;
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    busy = false;
+                    if (measured == 0 || closing || swapping || proc != session || session == null || sel != channel ||
+                        !Core.GuardWifi || runKey != RunKeyNow() || rate != Core.VideoRate(sel)) return;
+                    try { if (session.HasExited) return; } catch { return; }
+                    if (!guard.Reduce(rate, measured)) return;
+                    WifiVideo.Set(channel, measured);
+                    PhoneCast.Jr.Line("экран телефона: Wi-Fi перегружен, снижаю поток с " + rate + " до " + measured + " Мбит/с");
+                    RestartStream();
+                }));
+            });
+        };
+        watchWifi.Start();
     }
 
     internal bool ByWifi { get { return sel != "-d"; } }
@@ -5600,6 +5853,8 @@ class SettingsWindow : MenuWindow
         fine.Children.Add(NumberRow("BITRATE", "Поток, Мбит/с", "Чем выше поток, тем чётче картинка в движении.",
             new[] { "8M", "16M", "24M", "32M", "48M", "64M", "80M", "OWN" },
             new[] { "8", "16", "24", "32", "48", "64", "80", "Своё" }, "1–200 Мбит/с"));
+        fine.Children.Add(SwRow("WIFIGUARD", "Защита от задержки по Wi-Fi",
+            "Для показа экрана подбираем поток по скорости связи. Выбранное значение сохраняется для USB.", false));
         fine.Children.Add(NumberRow("FPS", "Кадров в секунду", "Больше кадров — плавнее движение.",
             new[] { "30", "60", "90", "120", "OWN" },
             new[] { "30", "60", "90", "120", "Своё" }, "1–240 кадров/с"));
@@ -6070,7 +6325,8 @@ class SettingsWindow : MenuWindow
     string QualityState()
     {
         return Core.S["RES"] + "|" + Core.S["BITRATE"] + "|" + Core.S["FPS"] + "|" + Core.S["CODEC"] +
-            "|" + Core.S["VIDEOEXACT"] + "|" + (PhoneFrame.Last == null ? "" : PhoneFrame.Last.ByWifi.ToString());
+            "|" + Core.S["VIDEOEXACT"] + "|" + Core.S["WIFIGUARD"] + "|" +
+            (PhoneFrame.Last == null ? "" : PhoneFrame.Last.ByWifi + "/" + Core.VideoRate(PhoneFrame.Last.VideoChannel));
     }
     void Refresh()
     {
@@ -6088,16 +6344,23 @@ class SettingsWindow : MenuWindow
         SyncFields();
         PhoneFrame stream = host ?? (Embedded ? PhoneFrame.Last : null);
         bool wifi = stream != null ? stream.ByWifi : Core.S["CONN"] == "WIFI";
-        bool limited = Core.LimitWifi(wifi);
+        string selected = Core.S["BITRATE"].TrimEnd('M');
+        bool predict = wifi && stream == null && Core.GuardWifi;
+        int rateNow = Core.VideoRate(wifi ? (stream == null ? null : stream.VideoChannel) : "-d");
+        if (predict && Core.ExactVideo("BITRATE")) rateNow = Math.Min(32, Core.VideoRate("-d"));
+        bool limited = wifi && rateNow < Core.VideoRate("-d");
         string res = !videoFields["RES"].Input.IsEnabled ? "камера до 1920 пкс" :
             Core.S["RES"] == "NATIVE" ? "родное разрешение" : "до " + Core.S["RES"] + " пкс";
-        string rate = limited ? "16" : Core.S["BITRATE"].TrimEnd('M');
+        string rate = (predict ? "до " : "") + rateNow;
         string detail = res + " · " + rate + " Мбит/с · " + (Core.SlowDecode() ? "60" : Core.S["FPS"]) +
                         " кадров/с · " + (Core.S["CODEC"] == "h265" ? "H.265" : "H.264");
         presetNote.Text = (wifi ? "По Wi-Fi: " : "По USB: ") + detail;
-        if (limited || Core.SlowDecode())
-            presetNote.Text += "\n" + (limited ? "По Wi-Fi действует ограничение 16 Мбит/с. " : "") +
-                (Core.SlowDecode() ? "Для H.265 включён предел 60 кадров/с. " : "") + "Чтобы изменить предел, выбери значение в нужном ряду.";
+        rows["WIFIGUARD"].Visibility = Core.S["MODE"] == "SCREEN" ? Visibility.Visible : Visibility.Collapsed;
+        if (limited || predict)
+            presetNote.Text += "\nВыбрано " + selected + " Мбит/с. " + (predict ? "При запуске проверим скорость Wi-Fi."
+                : Core.GuardWifi && Core.ExactVideo("BITRATE") ? "Поток снижен для защиты от задержки."
+                : "Для профиля по Wi-Fi действует предел. Поток можно задать вручную.");
+        if (Core.SlowDecode()) presetNote.Text += "\nДля H.265 включён предел 60 кадров/с.";
         fine.Visibility = fineOpen ? Visibility.Visible : Visibility.Collapsed;
         fineBtn.SetText(fineOpen ? "Скрыть тонкую настройку" : "Тонкая настройка");
 
@@ -6142,7 +6405,7 @@ class SettingsWindow : MenuWindow
             }
         }
         catch { if (m.Running) { RefreshRun(); return; } }
-        if (m == Core.LastMirror) Core.StartMirror(m.Requested);
+        if (m == Core.LastMirror) Core.StartMirror(m.Requested, false, m.VerifiedTag ?? "");
         RefreshRun();
     }
 
@@ -24797,10 +25060,35 @@ static class Pokaz
         if (app == null) { Mark(r, "failed"); return; }
         if (!cable && !r.Forwarded && SameDevice(SavedTag(), tag)) a = PreferPrimary(a, tag);
         string service = cable ? "" : ServiceMark(AdbForShow("mdns services"), a);
+        string channel = cable ? "-d" : "-s " + a;
+        Core.Mirror previous = Core.LastMirror;
+        bool running = previous != null && previous.Requested == a && previous.Running;
+        int cap = !cable && !running && Core.GuardWifi ? WifiVideo.Measure(channel, false) : 0;
         app.Dispatcher.BeginInvoke(new Action(delegate
         {
             lock (lk) if (r != current) return;
-            if (!Core.StartMirror(a, cable)) { Mark(r, "failed"); Say("Не удалось открыть окно телефона."); return; }
+            // Между пробой и этой очередью мог завершиться либо начаться показ.
+            bool reused = !cable && (PhoneFrame.TryReuse(channel, tag) || Core.HasSeparateMirror(channel, tag));
+            string prior = Core.S["CONN"];
+            bool saveWifi = !cable && tag.Length > 0 && prior != "WIFI";
+            // Конструктор окна фиксирует текущий канал в ключе перезапуска.
+            if (saveWifi) Core.S["CONN"] = "WIFI";
+            if (!reused)
+            {
+                if (!cable && Core.GuardWifi)
+                {
+                    WifiVideo.Set(channel, cap);
+                    Jr.Line("экран телефона: " + (cap > 0 ? "проба Wi-Fi, предел " + cap : "проба недоступна, резерв 16") +
+                        " Мбит/с, выбрано " + Core.VideoRate("-d") + ", для показа " + Core.VideoRate(channel) + " Мбит/с");
+                }
+                if (!Core.StartMirror(a, cable, tag))
+                {
+                    if (saveWifi) Core.S["CONN"] = prior;
+                    Mark(r, "failed");
+                    Say("Не удалось открыть окно телефона.");
+                    return;
+                }
+            }
             if (!cable && tag.Length > 0)
             {
                 try
@@ -24809,11 +25097,11 @@ static class Pokaz
                     if (r.Keep) Trust(r.Id);
                     else if (!r.Manual && Trusted(r.Id))
                         File.WriteAllLines(TrustFile, Array.FindAll(File.ReadAllLines(TrustFile), delegate(string row) { return row.Trim() != r.Id; }), new UTF8Encoding(false));
-                    if (Core.S["CONN"] != "WIFI") { Core.S["CONN"] = "WIFI"; Core.Save(); }
+                    if (saveWifi) Core.Save();
                 }
                 catch { Jr.Line("показать мой экран: не сохранил адрес Wi-Fi"); }
             }
-            Jr.Line("показать мой экран: подключился, открываю окно");
+            Jr.Line(reused ? "показать мой экран: повтор, оставляю один поток" : "показать мой экран: подключился, открываю окно");
             Mark(r, "started");
             Say("");
         }));
@@ -34025,7 +34313,7 @@ static class Upd
 
     // Номер этой версии. Поднимать при каждой выкладке: tools\podpisat.ps1 берёт
     // его отсюда и номер не больше прошлого подписанного не подписывает.
-    public const int Version = 79;
+    public const int Version = 80;
 
     static bool Verify(byte[] data, byte[] sg, string pub)
     {
