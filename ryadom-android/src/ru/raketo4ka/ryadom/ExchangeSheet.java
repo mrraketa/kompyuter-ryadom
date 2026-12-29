@@ -25,7 +25,7 @@ final class ExchangeSheet {
     private final MenuDialog dialog;
     private final LinearLayout files,chooser,controls,library,recovery;
     private final TextView more,retry,originalRetry;
-    private boolean compress,retryCompact,imagesSelected;
+    private boolean compress,retryCompact;
     private final Panel panel;
     private List<Item> remaining=Collections.emptyList();
     private static final int PAGE=25, LIMIT=1000, BATCH=100;
@@ -45,6 +45,8 @@ final class ExchangeSheet {
         final Uri uri;
         volatile String name,status="В очереди",ticket;
         volatile long bytes=-1;
+        volatile String original;
+        int group(){String n=original;return n==null?-1:Groups.type(n);}
         Item(Uri uri,int index){this.uri=uri;name="Файл "+(index+1);}
         String detail(){return (bytes<0?"":size(bytes)+" · ")+status;}
     }
@@ -61,128 +63,455 @@ final class ExchangeSheet {
                 !lower.equals("desktop.ini")&&!lower.equals("thumbs.db")&&
                 !lower.matches(".*\\.(lnk|url|scf|library-ms|search-ms|searchconnector-ms|local|website|settingcontent-ms|theme|pif|desklink)");
     }
-    // Список живёт вместе с окном обмена. На экране только одна страница.
+    // Категории меняют только представление. Расширение не определяет разрешения,
+    // сжатие или порядок отправки. Файлы с ПК здесь никогда не исполняются.
+    private static final class Groups {
+        static final int PHOTO=0, OTHER=6, ALL=7;
+        static final String[] LABEL={"Фото","Видео","Документы","Приложения","Архивы","Аудио","Прочее","Все файлы"};
+        static final Map<String,Integer> types=new HashMap<>();
+        static {
+            String[] extensions={
+                "jpg jpeg png heic webp heif gif avif dng bmp tif tiff jpe",
+                "mp4 webm mkv mov avi m4v 3gp ts mpeg mpg wmv flv",
+                "pdf html htm txt doc docx xls xlsx ppt pptx odt ods odp csv md rtf epub fb2",
+                "apk apks xapk aab exe msi apkm msix",
+                "zip rar tar gz 7z bz2 xz tgz zst",
+                "mp3 m4a ogg wav flac opus aac wma amr aiff"
+            };
+            for(int i=0;i<extensions.length;i++)
+                for(String e:extensions[i].split(" "))types.put(e,i);
+        }
+        static int type(String name){
+            int dot=name.lastIndexOf('.');
+            if(dot<=0||dot==name.length()-1)return OTHER;
+            Integer index=types.get(name.substring(dot+1).toLowerCase(Locale.ROOT));
+            return index==null?OTHER:index;
+        }
+        static boolean matches(Item item,int group,String query){
+            if(group!=ALL&&group!=item.group())return false;
+            String original=item.original;
+            return query.isEmpty()||item.name.toLowerCase(Locale.ROOT).contains(query)||
+                    (original!=null&&original.toLowerCase(Locale.ROOT).contains(query));
+        }
+        final int[] count=new int[ALL+1],sent=new int[ALL+1];
+        final Item[] photos=new Item[2];
+        final StringBuilder other=new StringBuilder();
+        int pending;
+        Groups(List<Item> items){
+            count[ALL]=items.size();
+            for(Item file:items){
+                int kind=file.group();
+                boolean done="На ПК".equals(file.status);
+                if(done)sent[ALL]++;
+                if(kind<0){pending++;continue;}
+                if(kind==PHOTO&&count[kind]<photos.length)photos[count[kind]]=file;
+                if(kind==OTHER&&count[kind]<2){
+                    if(other.length()>0)other.append(", ");
+                    other.append(file.name);
+                }
+                count[kind]++;
+                if(done)sent[kind]++;
+            }
+            if(count[OTHER]>2)other.append(" и ещё ").append(count[OTHER]-2);
+        }
+    }
     private final class Panel {
-        private static final int ROWS=12;
-        final LinearLayout box,details,strip;
-        final TextView toggle,prev,next,range;
-        final List<TextView> rows=new ArrayList<>();
-        final List<TextView> badges=new ArrayList<>();
+        final LinearLayout box,grid;
+        final TextView all,reading;
+        final Tile[] tiles=new Tile[Groups.ALL];
+        final int[] icons={R.drawable.ic_quality,R.drawable.ic_desktop,R.drawable.ic_file_text,
+                R.drawable.ic_phone,R.drawable.ic_folder,R.drawable.ic_volume,R.drawable.ic_dots};
+        final int[] colors={Ui.ACCENT_TEXT,0xffbda6ff,0xff87caff,0xff76dbaf,0xffffc873,0xffffa5b7,Ui.TEXT2};
+        final java.util.concurrent.ExecutorService metadata=java.util.concurrent.Executors.newSingleThreadExecutor();
+        final java.util.concurrent.ThreadPoolExecutor pictures=new java.util.concurrent.ThreadPoolExecutor(
+                1,1,10,java.util.concurrent.TimeUnit.SECONDS,new java.util.concurrent.LinkedBlockingQueue<>());
+        final android.util.LruCache<Item,android.graphics.Bitmap> cache=new android.util.LruCache<Item,android.graphics.Bitmap>(4*1024*1024){
+            @Override protected int sizeOf(Item key,android.graphics.Bitmap value){return value.getAllocationByteCount();}
+        };
         List<Item> items=Collections.emptyList();
-        volatile int from;
-        boolean expanded;
         volatile int generation;
+        int visibleMask=-1;
+        Browser browser;
+        MenuDialog preview;
+        TextView detail,detailName;
+        Item selected;
+        int dp(int n){return Ui.dp(owner,n);}
+        LinearLayout.LayoutParams stretch(){return new LinearLayout.LayoutParams(0,-2,1);}
+        boolean wide(){
+            android.content.res.Configuration c=owner.getResources().getConfiguration();
+            return Math.min(c.screenWidthDp,480)>=360*c.fontScale;
+        }
         Panel(LinearLayout parent){
             box=MenuUi.column(owner);
             parent.addView(box,MenuUi.lp(-1,-2));
-            strip=MenuUi.line(owner);
-            box.addView(strip,MenuUi.lp(-1,-2));
-            MenuUi.gap(box,6);
-            toggle=Ui.button(owner,"Вся очередь",false);
-            toggle.setOnClickListener(v->expand(!expanded));
-            box.addView(toggle,MenuUi.lp(-1,-2));
-            details=MenuUi.column(owner);
-            box.addView(details,MenuUi.lp(-1,-2));
-            range=Ui.text(owner,"",14,Ui.TEXT2,false);
-            details.addView(range,MenuUi.lp(-1,-2));
-            LinearLayout pager=MenuUi.line(owner);
-            prev=Ui.button(owner,"Назад",false);
-            next=Ui.button(owner,"Дальше",false);
-            prev.setOnClickListener(v->page(from-ROWS));
-            next.setOnClickListener(v->page(from+ROWS));
-            pager.addView(prev,new LinearLayout.LayoutParams(0,-2,1));
-            pager.addView(next,new LinearLayout.LayoutParams(0,-2,1));
-            details.addView(pager,MenuUi.lp(-1,-2));
+            LinearLayout head=MenuUi.line(owner);
+            head.addView(Ui.text(owner,"Содержимое",17,Ui.TEXT,true),stretch());
+            all=Ui.text(owner,"",15,Ui.ACCENT_TEXT,true);
+            all.setGravity(android.view.Gravity.CENTER);
+            all.setMinHeight(dp(48));
+            all.setMinWidth(dp(72));
+            all.setBackground(Ui.press(Ui.round(0,dp(12)),dp(12)));
+            all.setOnClickListener(v->open(Groups.ALL));
+            head.addView(all);
+            box.addView(head,MenuUi.lp(-1,-2));
+            reading=Ui.text(owner,"",13,Ui.TEXT2,false);
+            box.addView(reading,MenuUi.lp(-1,-2));
+            grid=MenuUi.column(owner);
+            box.addView(grid,MenuUi.lp(-1,-2));
             box.setVisibility(View.GONE);
+            pictures.allowCoreThreadTimeOut(true);
         }
-        void set(List<Item> queue,boolean images){
+        void close(){
+            generation++;
+            dismissChildren();
+            metadata.shutdownNow();pictures.shutdownNow();activeThumbs.clear();cache.evictAll();
+        }
+        void dismissChildren(){
+            if(preview!=null)preview.dismiss();
+            if(browser!=null)browser.window.dismiss();
+            preview=null;browser=null;selected=null;detail=detailName=null;
+        }
+        void set(List<Item> queue){
+            final int id=++generation;
+            dismissChildren();
+            pictures.getQueue().clear();activeThumbs.clear();cache.evictAll();
             items=queue;
-            int id=++generation;
-            badges.clear();strip.removeAllViews();
-            from=0;
             box.setVisibility(items.isEmpty()?View.GONE:View.VISIBLE);
-            for(int i=0;i<Math.min(3,items.size());i++){
-                TextView badge=Ui.button(owner,images?"Фото":"Файл",false);
-                badge.setOnClickListener(v->expand(true));
-                badges.add(badge);
-                strip.addView(badge,new LinearLayout.LayoutParams(0,Ui.dp(owner,58),1));
-            }
-            if(items.size()>3){
-                TextView rest=Ui.button(owner,"+"+(items.size()-3),false);
-                rest.setContentDescription("Показать все файлы, ещё "+(items.size()-3));
-                rest.setOnClickListener(v->expand(true));
-                strip.addView(rest,new LinearLayout.LayoutParams(0,Ui.dp(owner,58),1));
-            }
-            expand(false);update();
-            if(images&&android.os.Build.VERSION.SDK_INT>=29&&!items.isEmpty()){
-                new Thread(()->{
-                    for(int i=0;i<Math.min(3,queue.size())&&!closed&&generation==id;i++){
-                        final int index=i;
-                        Uri u=queue.get(i).uri;
-                        if(u==null||!"content".equals(u.getScheme()))continue;
-                        try{
-                            android.graphics.Bitmap bmp=owner.getContentResolver().loadThumbnail(u,new android.util.Size(144,112),null);
-                            owner.runOnUiThread(()->{
-                                if(closed||id!=generation||bmp==null)return;
-                                TextView b=badges.get(index);
-                                b.setBackground(new android.graphics.drawable.BitmapDrawable(owner.getResources(),bmp));
-                                b.setText("");
-                            });
-                        }catch(IOException|RuntimeException|OutOfMemoryError ignored){}
-                    }
-                },"Ryadom-preview").start();
-            }
-        }
-        void expand(boolean open){
-            expanded=open;
-            details.setVisibility(open?View.VISIBLE:View.GONE);
-            toggle.setText(open?"Свернуть список":"Вся очередь · "+items.size());
-            if(open)page(from);
-        }
-        void page(int start){
-            if(start<0||start>=items.size())return;
-            from=start;
-            while(details.getChildCount()>2)details.removeViewAt(2);
-            int end=Math.min(items.size(),start+ROWS);
-            range.setText((start+1)+"–"+end+" из "+items.size());
-            prev.setEnabled(start>0);next.setEnabled(end<items.size());
-            rows.clear();
-            for(int i=start;i<end;i++){
-                TextView line=Ui.text(owner,"",14,Ui.TEXT,false);
-                line.setPadding(0,Ui.dp(owner,8),0,Ui.dp(owner,8));
-                details.addView(line,MenuUi.lp(-1,-2));
-                rows.add(line);
-            }
             update();
-            int id=generation;
-            List<Item> snapshot=items;
-            new Thread(()->{
-                for(int i=start;i<end&&!closed&&generation==id&&from==start;i++){
-                    Item item=snapshot.get(i);
-                    if(item.bytes>=0)continue;
-                    try{
-                        Source file=describe(item.uri);
-                        synchronized(item){if(item.bytes<0){item.name=file.name;item.bytes=file.size;}}
-                    }catch(IOException|RuntimeException ignored){}
+            if(queue.isEmpty())return;
+            // Провайдер может быть облачным. Начало отправки не ждёт чтения всей очереди.
+            metadata.execute(()->{
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                long last=0;
+                for(Item item:queue){
+                    if(closed||id!=generation)return;
+                    if(item.original==null){
+                        try{
+                            Source source=describe(item.uri,false);
+                            synchronized(item){
+                                if(item.original==null){
+                                    item.name=source.name;item.bytes=source.size;item.original=source.name;
+                                }
+                            }
+                        }catch(IOException|RuntimeException e){
+                            synchronized(item){if(item.original==null)item.original="";}
+                        }
+                    }
+                    long now=SystemClock.elapsedRealtime();
+                    if(now-last>=160){postUpdate(id);last=now;}
                 }
-                owner.runOnUiThread(()->{if(!closed&&id==generation)update();});
-            },"Ryadom-page").start();
+                postUpdate(id);
+            });
+        }
+        void postUpdate(int id){
+            owner.runOnUiThread(()->{if(!closed&&generation==id)update();});
         }
         void update(){
-            for(int i=0;i<badges.size();i++){
-                TextView b=badges.get(i);
-                String name=items.get(i).name;
-                int dot=name.lastIndexOf('.');
-                if(b.getText().length()>0&&dot>0&&dot<name.length()-1&&name.length()-dot<=6)
-                    b.setText(name.substring(dot+1).toUpperCase(Locale.ROOT));
-                b.setContentDescription(name+". Показать очередь");
+            Groups g=new Groups(items);
+            String label="Все "+items.size();
+            if(!label.contentEquals(all.getText()))all.setText(label);
+            all.setContentDescription("Все файлы, "+g.sent[Groups.ALL]+" из "+items.size()+" на ПК");
+            reading.setVisibility(g.pending>0?View.VISIBLE:View.GONE);
+            if(g.pending>0)reading.setText("Читаю имена файлов… "+(items.size()-g.pending)+" из "+items.size());
+            int mask=0;
+            for(int i=0;i<tiles.length;i++)if(g.count[i]>0)mask|=1<<i;
+            if(mask!=visibleMask){
+                visibleMask=mask;
+                discardImages(grid);grid.removeAllViews();
+                Arrays.fill(tiles,null);
+                LinearLayout line=null;
+                int n=Integer.bitCount(mask&((1<<Groups.OTHER)-1));
+                for(int k=0;k<tiles.length;k++){
+                    if(g.count[k]==0)continue;
+                    boolean single=k==Groups.OTHER||!wide()||(line==null&&n==1);
+                    if(line==null||single){
+                        line=MenuUi.line(owner);
+                        grid.addView(line,MenuUi.lp(-1,-2));
+                        MenuUi.gap(grid,8);
+                    }else line.addView(new View(owner),MenuUi.lp(dp(8),1));
+                    tiles[k]=new Tile(k);
+                    line.addView(tiles[k].card,stretch());
+                    if(single||line.getChildCount()>1)line=null;
+                    n--;
+                }
             }
-            if(!expanded)return;
-            for(int i=0;i<rows.size();i++){
-                Item item=items.get(from+i);
-                String text=(from+i+1)+". "+item.name+"\n"+item.detail();
-                if(!text.contentEquals(rows.get(i).getText()))rows.get(i).setText(text);
+            for(Tile tile:tiles)if(tile!=null)tile.bind(g);
+            if(browser!=null)browser.refresh();
+            if(detail!=null&&selected!=null){
+                detailName.setText(selected.name);
+                detail.setText(selected.detail());
             }
+        }
+        final class Tile {
+            final LinearLayout card=MenuUi.column(owner);
+            final TextView count=Ui.text(owner,"",15,Ui.TEXT,true);
+            final TextView status=Ui.text(owner,"",13,Ui.TEXT2,false);
+            final ProgressBar bar=new ProgressBar(owner,null,android.R.attr.progressBarStyleHorizontal);
+            final int kind;
+            final android.widget.ImageView[] thumbnails=new android.widget.ImageView[2];
+            Tile(int index){
+                kind=index;
+                int r=dp(15),p=dp(12);
+                card.setBackground(Ui.press(Ui.round(Ui.SURFACE2,r),r));
+                card.setPadding(p,p,p,dp(8));
+                card.setFocusable(true);
+                card.setOnClickListener(v->open(index));
+                LinearLayout top=MenuUi.line(owner);
+                if(kind==Groups.PHOTO){
+                    for(int i=0;i<2;i++){
+                        thumbnails[i]=image();
+                        LinearLayout.LayoutParams lp=MenuUi.lp(dp(31),dp(27));
+                        if(i>0)lp.leftMargin=dp(3);
+                        top.addView(thumbnails[i],lp);
+                    }
+                }else top.addView(MenuUi.icon(owner,icons[kind],colors[kind],23),MenuUi.lp(dp(27),dp(27)));
+                count.setGravity(android.view.Gravity.END);
+                top.addView(count,stretch());
+                card.addView(top,MenuUi.lp(-1,-2));
+                MenuUi.gap(card,5);
+                card.addView(Ui.text(owner,Groups.LABEL[kind],15,Ui.TEXT,true),MenuUi.lp(-1,-2));
+                status.setSingleLine(true);status.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                card.addView(status,MenuUi.lp(-1,-2));
+                bar.setProgressTintList(android.content.res.ColorStateList.valueOf(colors[kind]));
+                card.addView(bar,MenuUi.lp(-1,dp(11)));
+            }
+            void bind(Groups g){
+                int n=g.count[kind],done=g.sent[kind];
+                count.setText(String.valueOf(n));
+                String text=done+" из "+n+" на ПК";
+                status.setText(kind==Groups.OTHER?g.other.toString():text);
+                card.setContentDescription(Groups.LABEL[kind]+", "+text);
+                bar.setMax(n);bar.setProgress(done);
+                if(kind==Groups.PHOTO)for(int i=0;i<2;i++){
+                    thumbnails[i].setVisibility(g.photos[i]==null?View.GONE:View.VISIBLE);
+                    bindImage(thumbnails[i],g.photos[i],grid);
+                }
+            }
+        }
+        android.widget.ImageView image(){
+            android.widget.ImageView view=new android.widget.ImageView(owner);
+            view.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
+            view.setBackground(Ui.round(Ui.SURFACE,dp(7)));
+            view.setClipToOutline(true);
+            return view;
+        }
+        // При прокрутке удаляем устаревшие задачи, а готовые миниатюры храним только в памяти.
+        final class Thumb implements Runnable {
+            final Item item;
+            final android.widget.ImageView view;
+            final Object scope;
+            final boolean large;
+            final int id=generation;
+            Thumb(android.widget.ImageView v,Item f,boolean big,Object group){view=v;item=f;large=big;scope=group;}
+            @Override public void run(){
+                if(closed||id!=generation||!active)return;
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                try{
+                    android.graphics.Bitmap b=large?null:cache.get(item);
+                    final android.graphics.Bitmap bitmap=b!=null?b:decode(item.uri,large?960:256);
+                    if(bitmap==null)return;
+                    owner.runOnUiThread(()->{
+                        if(closed||id!=generation||!active||view.getTag()!=this)return;
+                        if(!large)cache.put(item,bitmap);
+                        view.setImageBitmap(bitmap);
+                    });
+                }catch(IOException|RuntimeException|OutOfMemoryError ignored){
+                    // Отказ в миниатюре не прерывает передачу исходного файла.
+                }finally{owner.runOnUiThread(()->activeThumbs.remove(this));}
+            }
+            volatile boolean active=true;
+        }
+        void discardImages(Object scope){
+            for(Thumb t:new ArrayList<>(activeThumbs)){
+                if(t.scope==scope){
+                    t.active=false;pictures.remove(t);activeThumbs.remove(t);
+                }
+            }
+        }
+        final Set<Thumb> activeThumbs=new HashSet<>();
+        void bindImage(android.widget.ImageView v,Item f,Object scope){
+            boolean large=scope instanceof MenuDialog;
+            Thumb old=(Thumb)v.getTag();
+            if(old!=null){
+                if(old.item==f&&old.id==generation&&old.active)return;
+                old.active=false;pictures.remove(old);activeThumbs.remove(old);
+            }
+            v.setTag(null);v.setImageDrawable(null);
+            if(f==null||closed)return;
+            Thumb next=new Thumb(v,f,large,scope);
+            v.setTag(next);
+            android.graphics.Bitmap b=cache.get(f);
+            if(b!=null)v.setImageBitmap(b);
+            else v.setImageDrawable(Ui.icon(owner,icons[0],colors[0],dp(22)));
+            if(b==null||large){activeThumbs.add(next);pictures.execute(next);}
+        }
+        android.graphics.Bitmap decode(Uri uri,int bound)throws IOException{
+            if(uri==null||!"content".equals(uri.getScheme()))return null;
+            android.content.ContentResolver resolver=owner.getContentResolver();
+            if(android.os.Build.VERSION.SDK_INT>=29){
+                try{
+                    android.graphics.Bitmap b=resolver.loadThumbnail(uri,new android.util.Size(bound,bound),null);
+                    if(b!=null&&b.getWidth()<=bound&&b.getHeight()<=bound)return b;
+                }catch(IOException|RuntimeException ignored){}
+            }
+            if(android.os.Build.VERSION.SDK_INT>=28){
+                try{return android.graphics.ImageDecoder.decodeBitmap(android.graphics.ImageDecoder.createSource(resolver,uri),
+                    (decoder,info,source)->{
+                        int w=info.getSize().getWidth(),h=info.getSize().getHeight(),side=Math.max(w,h);
+                        if(w<=0||h<=0||(long)w*h>120000000)throw new IllegalArgumentException();
+                        if(side>bound)decoder.setTargetSize(Math.max(1,(int)(w*(long)bound/side)),Math.max(1,(int)(h*(long)bound/side)));
+                    });}catch(IOException|RuntimeException ignored){ /* Провайдер может отдавать только поток. */ }
+            }
+            android.graphics.BitmapFactory.Options o=new android.graphics.BitmapFactory.Options();
+            o.inJustDecodeBounds=true;
+            try(InputStream in=resolver.openInputStream(uri)){android.graphics.BitmapFactory.decodeStream(in,null,o);}
+            if(o.outWidth<=0||o.outHeight<=0||(long)o.outWidth*o.outHeight>120000000)return null;
+            o.inJustDecodeBounds=false;
+            o.inSampleSize=1;
+            while(Math.max(o.outWidth,o.outHeight)/o.inSampleSize>bound)o.inSampleSize*=2;
+            try(InputStream in=resolver.openInputStream(uri)){return android.graphics.BitmapFactory.decodeStream(in,null,o);}
+        }
+        void open(int kind){
+            if(closed||browser!=null||owner.isFinishing()||owner.isDestroyed())return;
+            browser=new Browser(kind);
+            browser.show();
+        }
+        final class Browser extends android.widget.BaseAdapter {
+            final android.app.Dialog window=new android.app.Dialog(owner,R.style.Dialog_Ryadom);
+            final android.widget.GridView list=new android.widget.GridView(owner);
+            final TextView heading=Ui.text(owner,"",18,Ui.TEXT,true);
+            final TextView empty=Ui.text(owner,"Ничего не найдено",15,Ui.TEXT2,false);
+            final android.widget.EditText input=new android.widget.EditText(owner);
+            final ArrayList<Item> found=new ArrayList<>();
+            final int kind;
+            final boolean gallery;
+            String query="";
+            Browser(int index){
+                kind=index;gallery=index==Groups.PHOTO;
+                window.setOwnerActivity(owner);
+                window.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+                LinearLayout sheet=MenuUi.column(owner);
+                sheet.setPadding(dp(10),dp(8),dp(10),dp(12));
+                LinearLayout header=MenuUi.line(owner);
+                header.addView(MenuUi.iconButton(owner,R.drawable.ic_arrow_left,"Назад",window::dismiss));
+                header.addView(heading,stretch());
+                sheet.addView(header,MenuUi.lp(-1,-2));
+                sheet.setFocusableInTouchMode(true);sheet.requestFocus();
+                input.setHint("Имя или расширение");input.setSingleLine(true);
+                input.setTextSize(16);input.setTextColor(Ui.TEXT);input.setHintTextColor(Ui.TEXT2);
+                input.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+                input.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE|android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+                input.setBackground(Ui.round(Ui.SURFACE2,dp(12)));
+                input.setPadding(dp(14),dp(9),dp(14),dp(9));
+                input.setMinimumHeight(dp(48));
+                input.addTextChangedListener(new android.text.TextWatcher(){
+                    public void beforeTextChanged(CharSequence s,int start,int count,int after){}
+                    public void onTextChanged(CharSequence s,int start,int before,int count){}
+                    public void afterTextChanged(android.text.Editable text){
+                        query=text.toString().trim().toLowerCase(Locale.ROOT);refresh();list.setSelection(0);
+                    }
+                });
+                sheet.addView(input,MenuUi.lp(-1,-2));
+                MenuUi.gap(sheet,8);
+                list.setNumColumns(gallery&&wide()?2:1);
+                list.setVerticalSpacing(dp(6));list.setHorizontalSpacing(dp(6));
+                list.setAdapter(this);
+                list.setOnItemClickListener((parent,view,i,id)->{
+                    Object tag=view.getTag();
+                    if(tag instanceof Row)inspect(((Row)tag).bound);
+                });
+                sheet.addView(list,new LinearLayout.LayoutParams(-1,0,1));
+                empty.setGravity(android.view.Gravity.CENTER);
+                sheet.addView(empty,new LinearLayout.LayoutParams(-1,0,1));
+                list.setEmptyView(empty);
+                window.setContentView(sheet);
+                window.setOnDismissListener(d->{discardImages(this);if(browser==this)browser=null;});
+                window.getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE|
+                        android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
+            }
+            void show(){
+                refresh();
+                try{
+                    window.show();
+                    android.util.DisplayMetrics dm=owner.getResources().getDisplayMetrics();
+                    window.getWindow().setLayout(Math.min(dp(496),dm.widthPixels-dp(12)),Math.min(dp(680),dm.heightPixels-dp(24)));
+                }catch(android.view.WindowManager.BadTokenException e){browser=null;}
+            }
+            void refresh(){
+                found.clear();
+                int total=0;
+                for(Item item:items){
+                    if(kind!=Groups.ALL&&item.group()!=kind)continue;
+                    total++;
+                    if(Groups.matches(item,kind,query))found.add(item);
+                }
+                heading.setText(Groups.LABEL[kind]+" · "+(query.isEmpty()?"":found.size()+" из ")+total);
+                input.setVisibility(total>8||input.length()>0?View.VISIBLE:View.GONE);
+                notifyDataSetChanged();
+            }
+            public int getCount(){return found.size();}
+            public Item getItem(int i){return found.get(i);}
+            public long getItemId(int i){return i;}
+            public View getView(int i,View recycled,android.view.ViewGroup parent){
+                Row row=recycled==null?new Row():(Row)recycled.getTag();
+                row.bind(found.get(i));return row.view;
+            }
+            final class Row {
+                final LinearLayout view=gallery?MenuUi.column(owner):MenuUi.line(owner);
+                final android.widget.ImageView icon=image();
+                final TextView name=Ui.text(owner,"",15,Ui.TEXT,true);
+                final TextView status=Ui.text(owner,"",13,Ui.TEXT2,false);
+                Item bound;
+                Row(){
+                    view.setTag(this);int p=dp(9);
+                    view.setBackground(Ui.round(Ui.SURFACE2,dp(12)));
+                    view.setPadding(p,p,p,p);
+                    view.addView(icon,MenuUi.lp(gallery?-1:dp(42),dp(gallery?104:42)));
+                    LinearLayout labels=MenuUi.column(owner);
+                    labels.setPadding(gallery?0:dp(10),gallery?dp(6):0,0,0);
+                    name.setSingleLine(true);name.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+                    status.setSingleLine(true);status.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                    labels.addView(name,MenuUi.lp(-1,-2));labels.addView(status,MenuUi.lp(-1,-2));
+                    view.addView(labels,gallery?MenuUi.lp(-1,-2):stretch());
+                }
+                void bind(Item item){
+                    bound=item;
+                    name.setText(item.name);status.setText(item.detail());
+                    status.setTextColor("На ПК".equals(item.status)?Ui.OK:Ui.TEXT2);
+                    int k=item.group();
+                    if(k==Groups.PHOTO){
+                        icon.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
+                        bindImage(icon,item,Browser.this);
+                    }else{
+                        bindImage(icon,null,Browser.this);
+                        if(k<0)k=Groups.OTHER;
+                        icon.setScaleType(android.widget.ImageView.ScaleType.CENTER);
+                        icon.setImageDrawable(Ui.icon(owner,icons[k],colors[k],dp(24)));
+                    }
+                }
+            }
+        }
+        void inspect(Item file){
+            if(file==null||closed||preview!=null||browser==null)return;
+            int k=file.group();
+            if(k<0)k=Groups.OTHER;
+            MenuDialog info=new MenuDialog(owner,icons[k],"Сведения");
+            LinearLayout content=MenuUi.column(owner);
+            if(k==Groups.PHOTO){
+                android.widget.ImageView picture=image();
+                picture.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
+                content.addView(picture,MenuUi.lp(-1,dp(230)));
+                bindImage(picture,file,info);
+                MenuUi.gap(content,10);
+            }
+            detailName=Ui.text(owner,file.name,16,Ui.TEXT,true);
+            content.addView(detailName,MenuUi.lp(-1,-2));
+            detail=Ui.text(owner,file.detail(),15,Ui.TEXT2,false);
+            content.addView(detail,MenuUi.lp(-1,-2));
+            selected=file;
+            info.content(content).close("Назад");
+            info.setOnDismissListener(d->{discardImages(info);if(preview==info){preview=null;detail=detailName=null;selected=null;}});
+            preview=info.open();
         }
     }
     // Конец представления очереди.
@@ -219,7 +548,7 @@ final class ExchangeSheet {
         TextView discard=Ui.button(a,"Очистить очередь",false);
         discard.setOnClickListener(v->{
             if(busy)return;
-            remaining=Collections.emptyList();panel.set(remaining,false);
+            remaining=Collections.emptyList();panel.set(remaining);
             state.setText("Выбор снят. Отправленные файлы остались на ПК.");
             status(null);render(false,false);
         });
@@ -303,7 +632,7 @@ final class ExchangeSheet {
         if(closed)return;
         if(owner instanceof ViewActivity)((ViewActivity)owner).fileStatus(null);
         pendingSave=null;pendingPick=null;remaining=Collections.emptyList();
-        closed=true;client.cancelled=true;clearTemp();
+        closed=true;client.cancelled=true;panel.close();clearTemp();
         if(!busy)release();
     }
     private void release(){
@@ -421,15 +750,18 @@ final class ExchangeSheet {
         if(closed||picking!=0||pendingPick!=null||(!loading&&(!ready||busy)))return;
         Intent intent=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
                 .setType(images?"image/*":"*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true);
-        try {imagesSelected=images;compact=images&&compress;owner.startActivityForResult(intent,PICK);picking=PICK;}
+        try {compact=images&&compress;owner.startActivityForResult(intent,PICK);picking=PICK;}
         catch(RuntimeException e){state.setText("Не удалось открыть выбор файлов");}
     }
     private Source describe(Uri uri)throws IOException{
+        return describe(uri,true);
+    }
+    private Source describe(Uri uri,boolean requireSize)throws IOException{
         if(uri==null||!"content".equals(uri.getScheme()))throw new IOException();
         try(Cursor c=owner.getContentResolver().query(uri,new String[]{OpenableColumns.DISPLAY_NAME,OpenableColumns.SIZE},null,null,null)){
-            if(c==null||!c.moveToFirst()||c.isNull(0)||c.isNull(1)) throw new Exchange.Failure("Не удалось узнать размер. Сохрани файл на телефон и выбери ещё раз.");
-            String name=c.getString(0);long n=c.getLong(1);
-            if(n<0||n>(32L<<30)||name.length()>180||name.isEmpty()||name.contains("/")||name.contains("\\")||
+            if(c==null||!c.moveToFirst()||c.isNull(0)||(requireSize&&c.isNull(1))) throw new Exchange.Failure("Не удалось узнать размер. Сохрани файл на телефон и выбери ещё раз.");
+            String name=c.getString(0);long n=c.isNull(1)?-1:c.getLong(1);
+            if((requireSize&&(n<0||n>(32L<<30)))||name.length()>180||name.isEmpty()||name.contains("/")||name.contains("\\")||
                     name.contains("\r")||name.contains("\n"))throw new Exchange.Failure("Проверь имя и размер файла. Максимум 32 ГБ.");
             return new Source(uri,name,n);
         }
@@ -515,7 +847,7 @@ final class ExchangeSheet {
         }
         List<Item> selection=new ArrayList<>(n);
         for(int i=0;i<n;i++)selection.add(new Item(clip==null?data.getData():clip.getItemAt(i).getUri(),i));
-        panel.set(selection,imagesSelected);
+        panel.set(selection);
         sendQueue(selection,smaller);
     }
     private String retryLabel(){
@@ -576,7 +908,7 @@ final class ExchangeSheet {
                     try{
                         Source file=describe(uri);
                         name=file.name;
-                        synchronized(item){item.name=name;item.bytes=file.size;}
+                        synchronized(item){item.name=name;item.bytes=file.size;item.original=name;}
                         if(!validName(name))throw new Exchange.Failure("Переименуй файл для Windows и выбери его заново.");
                         if(smaller){
                             long start=SystemClock.elapsedRealtime();
@@ -646,7 +978,7 @@ final class ExchangeSheet {
     }
     private void receive(Exchange.Entry item){
         if(busy||closed)return;
-        if(remaining.isEmpty())panel.set(Collections.emptyList(),false);
+        if(remaining.isEmpty())panel.set(Collections.emptyList());
         job("Скачиваю с "+recipient+"…",true,()->{
             File dir=owner.getCacheDir();
             if(item.size>dir.getUsableSpace()-33554432L)throw new Exchange.Failure("Недостаточно места на телефоне");
