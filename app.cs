@@ -4351,7 +4351,7 @@ class MainWindow : Window
     }
 
     Window fileNotice;
-    int fileNoticeCount;
+    Action<int> addFileReceipts;
     void CheckReceipts()
     {
         if(Core.Shot||Core.Test)return;
@@ -4362,8 +4362,9 @@ class MainWindow : Window
         if(!PhoneCast.Exchange.HasReceipt)return;
         var receipt=PhoneCast.Exchange.TakeReceipt();
         if(receipt==null)return;
-        int count=fileNoticeCount+receipt.Count;
-        if(fileNotice!=null)fileNotice.Close();
+        // Одна плашка для серии файлов. Не пересоздаём окно под указателем.
+        if(addFileReceipts!=null){addFileReceipts(receipt.Count);return;}
+        int count=receipt.Count;
         Rect area=SystemParameters.WorkArea;
         var box=new Window {ShowActivated=false,ShowInTaskbar=false,Topmost=true,WindowStyle=WindowStyle.None,
             WindowStartupLocation=WindowStartupLocation.Manual,ResizeMode=ResizeMode.NoResize,
@@ -4371,7 +4372,8 @@ class MainWindow : Window
             Background=T.Bg,Width=Math.Min(390,area.Width),MaxHeight=area.Height};
         var body=new StackPanel{Margin=new Thickness(18,14,18,14)};
         box.Content=body;
-        body.Children.Add(UI.Tx(count==1?"Файл получен":"Получено файлов: "+count,T.Value,T.Text,true));
+        var title=UI.Tx(count==1?"Файл получен":"Получено файлов: "+count,T.Value,T.Text,true);
+        body.Children.Add(title);
         var text=PcMenu.Description(count==1?receipt.Name:"Файлы сохранены в папке «Обмен».");
         text.TextTrimming=TextTrimming.CharacterEllipsis;text.TextWrapping=TextWrapping.NoWrap;
         body.Children.Add(text);
@@ -4389,8 +4391,16 @@ class MainWindow : Window
             box.Left=Math.Max(area.Left,area.Right-box.ActualWidth-16);
             box.Top=Math.Max(area.Top,area.Bottom-box.ActualHeight-16);
         };
-        box.Closed+=delegate{timer.Stop();fileNotice=null;fileNoticeCount=0;};
-        fileNotice=box;fileNoticeCount=count;box.Show();timer.Start();
+        box.Closed+=delegate{timer.Stop();fileNotice=null;addFileReceipts=null;};
+        box.Show();
+        fileNotice=box;
+        addFileReceipts=delegate(int received){
+            count+=received;
+            title.Text="Получено файлов: "+count;
+            text.Text="Файлы сохранены в папке «Обмен».";
+            timer.Stop();timer.Start();
+        };
+        timer.Start();
     }
 
     void OpenExchange(){ExchangePage(OpenSettings);}
@@ -23528,14 +23538,18 @@ static class Exchange
                     {
                         File.Copy(path,temp,false);
                         created=true;
-                        for(int i=1;i<=1000;i++)
+                        using(new FolderWrite(sid))
                         {
-                            string result=i==1?name:Unique(name,i);
-                            string target=Path.Combine(root,result);
-                            try { File.Move(temp,target);return result; }
-                            catch(IOException){if(!File.Exists(target)&&!Directory.Exists(target))throw;}
+                            NeedRoom(root);
+                            for(int i=1;i<=1000;i++)
+                            {
+                                string result=i==1?name:Unique(name,i);
+                                string target=Path.Combine(root,result);
+                                try { File.Move(temp,target);return result; }
+                                catch(IOException){if(!File.Exists(target)&&!Directory.Exists(target))throw;}
+                            }
+                            throw new Problem("Слишком много одноимённых файлов");
                         }
-                        throw new Problem("Слишком много одноимённых файлов");
                     }
                     finally {if(created&&File.Exists(temp))try{File.Delete(temp);}catch{}}
                 }
@@ -23895,6 +23909,42 @@ static class Exchange
         catch(Exception) {result=Answer("err\tНе удалось выполнить обмен. Обнови приложение и повтори");}
         return result;
     }
+    // Проверяем внутри блокировки перед перемещением. У двух отправителей
+    // на момент выбора может быть одно и то же свободное место.
+    // В полном режиме импорт работает в другом процессе того же пользователя.
+    sealed class FolderWrite : IDisposable
+    {
+        readonly System.Threading.Mutex gate;
+        public FolderWrite(string sid)
+        {
+            gate=new System.Threading.Mutex(false,@"Global\Ryadom.Exchange."+sid);
+            try
+            {
+                try{Need(gate.WaitOne(5000),"Папка занята. Повтори отправку");}
+                catch(System.Threading.AbandonedMutexException){ /* Уже владеем. Снова проверим папку. */ }
+            }
+            catch{gate.Dispose();throw;}
+        }
+        public void Dispose(){try{gate.ReleaseMutex();}finally{gate.Dispose();}}
+    }
+    static void NeedRoom(string root)
+    {
+        int n=0, scanned=0;
+        foreach(string path in Directory.EnumerateFiles(root))
+        {
+            Need(++scanned<5000,"Слишком много файлов. Освободи место в папке «Обмен»");
+            // Не включаем служебные .part и другие скрытые имена.
+            string name=Path.GetFileName(path);
+            if(name[0]!='.'&&++n>=1000)
+            {
+                // Дорогая проверка имён нужна лишь у границы вместимости.
+                int visible=0;
+                foreach(string entry in Directory.EnumerateFiles(root))
+                    if(Safe(Path.GetFileName(entry))) Need(++visible<1000,"В папке «Обмен» уже 1000 файлов. Перенеси часть через Проводник");
+                return;
+            }
+        }
+    }
     static byte[] ListFiles(string root)
     {
         var rows=new List<string>();
@@ -24035,13 +24085,17 @@ static class Exchange
                                 z.Write(mark,0,mark.Length);
                             }
                         }
-                        for(int i=1;;i++)
+                        using(new FolderWrite(sid))
                         {
-                            Need(i<1000,"Слишком много одноимённых файлов");
-                            if(i>1) name=Unique(x.Name,i);
-                            string target=Path.Combine(root,name);
-                            try { File.Move(x.Tmp,target); x.Tmp=null; break; }
-                            catch(IOException){ if(!File.Exists(target)&&!Directory.Exists(target)) throw; }
+                            NeedRoom(root);
+                            for(int i=1;;i++)
+                            {
+                                Need(i<=1000,"Слишком много одноимённых файлов");
+                                if(i>1) name=Unique(x.Name,i);
+                                string target=Path.Combine(root,name);
+                                try { File.Move(x.Tmp,target); x.Tmp=null; break; }
+                                catch(IOException){ if(!File.Exists(target)&&!Directory.Exists(target)) throw; }
+                            }
                         }
                     }
                     x.Wire=null;
@@ -34483,7 +34537,7 @@ static class Upd
 
     // Номер этой версии. Поднимать при каждой выкладке: tools\podpisat.ps1 берёт
     // его отсюда и номер не больше прошлого подписанного не подписывает.
-    public const int Version = 81;
+    public const int Version = 83;
 
     static bool Verify(byte[] data, byte[] sg, string pub)
     {

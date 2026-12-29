@@ -28,7 +28,9 @@ public final class Exchange {
     }
     public static final class Failure extends IOException {
         private static final long serialVersionUID=1L;
-        public Failure(String message){super(message);}
+        final boolean refused;
+        public Failure(String message){this(message,false);}
+        private Failure(String message,boolean refused){super(message);this.refused=refused;}
     }
     public Exchange(List<Url> routes,String token) {
         this.routes=new ArrayList<>(routes);
@@ -327,7 +329,7 @@ public final class Exchange {
                 if(r.body.length>0&&r.body[0]==1) return r.body;
                 String answer=text(r.body);
                 if(answer.equals("busy")) {message="Компьютер занят передачей файлов";continue;}
-                if(answer.startsWith("err\t")) throw new Failure(answer.substring(4));
+                if(answer.startsWith("err\t")) throw new Failure(answer.substring(4),true);
                 if(answer.startsWith("wait\t")){
                     waiting=answer.substring(5);
                     throw new Failure("Сверь номер "+waiting+" и нажми «Доверять» на самом ПК. Запрос также есть в настройках обмена. Папка откроется сама.");
@@ -355,6 +357,19 @@ public final class Exchange {
         result.sort((a,b)->a.name.compareToIgnoreCase(b.name));
         return result;
     }
+    // Если ответ на done потерян, можно повторить только запрос квитанции.
+    // Не начинаем новую загрузку с другим номером для такого файла.
+    private String unconfirmed;
+    public String takeUnconfirmed(){
+        String value=unconfirmed;unconfirmed=null;return value;
+    }
+    public String confirm(String ticket)throws IOException{
+        if(ticket==null||!ticket.matches("done\\t[0-9a-fA-F]{32}\\t[0-9a-fA-F]{64}"))throw new IOException();
+        disconnect();
+        String ok=request(ticket);
+        if(!ok.startsWith("done\t"))throw new Failure("Проверь получение на ПК");
+        return name(ok.substring(5));
+    }
     public String send(InputStream in,String name,long size) throws IOException {
         return copy(in,null,name,size);
     }
@@ -369,7 +384,7 @@ private static final class Chunk {
     private static byte[] checkedReply(byte[] answer)throws IOException{
         if(answer.length>0&&answer[0]==1)return answer;
         String value=text(answer);
-        if(value.startsWith("err\t"))throw new Failure(value.substring(4));
+        if(value.startsWith("err\t"))throw new Failure(value.substring(4),true);
         return answer;
     }
     private byte[] control(String cmd)throws IOException{
@@ -439,6 +454,7 @@ private static final class Chunk {
     }
     private String copy(InputStream in,OutputStream out,String filename,long length) throws IOException {
         boolean send=in!=null;
+        unconfirmed=null;
         if(length<0||length>(32L<<30))throw new Failure("Размер файла неизвестен или больше 32 ГБ");
         String id=Discovery.hex(16);
         MessageDigest hash;
@@ -466,20 +482,29 @@ private static final class Chunk {
             if(send&&in.read()!=-1)throw new Failure("Файл изменился во время передачи");
             StringBuilder digest=new StringBuilder();
             for(byte b:hash.digest())digest.append(Integer.toHexString((b&255)+256).substring(1));
-            String ok=text(control("done\t"+id+"\t"+digest));
+            String ticket="done\t"+id+"\t"+digest;
+            if(send)unconfirmed=ticket;
+            String ok;
+            try{ok=text(control(ticket));}
+            catch(Failure error){
+                // Явный отказ записи отличается от обрыва с неизвестным результатом.
+                if(error.refused&&!error.getMessage().startsWith("Передача закончилась"))unconfirmed=null;
+                throw error;
+            }
             if(!ok.startsWith("done\t")) throw new Failure("Получение не подтверждено");
-            complete=true;
+            String saved=name(ok.substring(5));
+            complete=true;unconfirmed=null;
             Zhurnal.w("обмен: "+(send?"отправка":"получение")+", "+pathName()+
                     (stream?", поток":", совместимость")+(warm?", готовый канал":"")+
                     ", КБ "+((length+1023)/1024)+", старт "+(ready-started)+" мс, данные "+(copied-ready)+
                     " мс, подтверждение "+(Net.now()-copied)+" мс, повторы "+reconnects);
-            return name(ok.substring(5));
+            return saved;
         }finally{
             if(!complete)Zhurnal.w("обмен: "+(cancelled?"отмена":"прервано")+", "+(Net.now()-started)+" мс, повторы "+reconnects);
             if(complete&&remaining>0)remaining--;
             if(!complete||!send||remaining<1)disconnect();
             activeHeader=null;
-            if(opened&&!complete) try{request("cancel\t"+id);}catch(IOException ignored){}
+            if(opened&&!complete&&unconfirmed==null) try{request("cancel\t"+id);}catch(IOException ignored){}
         }
     }
 }
