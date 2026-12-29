@@ -24,7 +24,7 @@ public final class Exchange {
     public static final class Entry {
         public final String name;
         public final long size;
-        Entry(String name,long size){this.name=name;this.size=size;}
+        public Entry(String name,long size){this.name=name;this.size=size;}
     }
     public static final class Failure extends IOException {
         private static final long serialVersionUID=1L;
@@ -40,7 +40,9 @@ public final class Exchange {
         if(!u.key.isEmpty())throw new Failure("Проверь ключ компьютера");
         String nonce=Discovery.hex(16);
         String path="/auth?fx="+nonce+"&k="+Discovery.tokId(token)+"&mac="+Discovery.hmac(token,"files-ask\n"+nonce);
-        Http.Resp r=Http.get(u,path,null,6000,null,null,8192);
+        // Если есть резерв, не ждём шесть секунд ответа от старого адреса Wi-Fi.
+        int timeout=!u.tls&&u.privateV4()&&routes.size()>1?1000:6000;
+        Http.Resp r=Http.get(u,path,null,timeout,null,null,8192);
         Map<String,Object> m=Json.obj(r.text());
         String key=Json.str(m,"files",""),sig=Json.str(m,"fileSig","");
         if(r.code!=200||key.length()!=43||!key.equals(KeyPin.norm(key))||
@@ -202,15 +204,39 @@ public final class Exchange {
         }
     }
     private Pipe pipe;
+    private boolean opening;
+    private long prepared;
+    private int reconnects;
+    // Только для открытой панели. Старая версия ПК ответит обычным списком.
+    public List<Entry> openFolder() throws IOException {
+        disconnect();
+        opening=true;
+        long started=Net.now();
+        try {
+            List<Entry> entries=list();
+            if(pipe!=null)prepared=Net.now();
+            Zhurnal.w("обмен: открытие "+(Net.now()-started)+" мс, "+pathName()+
+                    (pipe==null?", обычное соединение":", канал готов"));
+            return entries;
+        } catch(IOException|RuntimeException e) { disconnect();throw e; }
+        finally {opening=false;}
+    }
+    public void releaseFolder(){ disconnect(); }
+    private String pathName(){
+        if(router!=null)return "HTTPS";
+        for(Url u:routes)if(route!=null&&u.host.equals(route.host)&&u.port==route.port&&!u.tls)return "локально";
+        return "закреплённый TLS";
+    }
     private int remaining;
     public void beginBatch(int count){remaining=Math.min(100,count);}
     public void endBatch(){remaining=0;disconnect();}
     private void disconnect(){
+        prepared=0;
         if(pipe!=null){pipe.close();pipe=null;}
     }
     private Http.Resp post(byte[] bytes,boolean stop,boolean offer)throws IOException{
         Pipe attempt=new Pipe();
-        attempt.files=Math.max(1,remaining);
+        attempt.files=opening?0:Math.max(1,remaining);
         attempt.start(stop,this);
         try{
             InputStream input;
@@ -278,6 +304,7 @@ public final class Exchange {
         for(int attempt=0;attempt<(stop?1:7);attempt++) {
             if(!stop) check();
             if(attempt>0) {
+                reconnects++;
                 int wait=Math.min(3000,250<<(attempt-1));
                 for(int i=0;i<wait;i+=50){check();delay(50);}
                 check();
@@ -294,7 +321,7 @@ public final class Exchange {
             if(route==null){if(attempt==0||stop) break;continue;}
             try {
                 if(!route.tls||route.key.length()!=43) throw new Failure("Не удалось проверить ключ ПК");
-                Http.Resp r=post(bytes,stop,!stop&&!checkingPause&&!cmd.equals("list")&&!cmd.startsWith("done\t"));
+                Http.Resp r=post(bytes,stop,!stop&&!checkingPause&&(opening||!cmd.equals("list"))&&!cmd.startsWith("done\t"));
                 if(r.code==401||r.code==403) throw new Failure("Доступ закрыт. Подключись к ПК заново");
                 if(r.code!=200) throw new Failure("Обнови программу на ПК");
                 if(r.body.length>0&&r.body[0]==1) return r.body;
@@ -349,7 +376,7 @@ private static final class Chunk {
         if(pipe!=null){
             try{pipe.write(cmd,null,0);return checkedReply(pipe.read());}
             catch(Failure denied){throw denied;}
-            catch(IOException broken){disconnect();}
+            catch(IOException broken){reconnects++;disconnect();}
         }
         return call(cmd,null,0);
     }
@@ -393,7 +420,7 @@ private static final class Chunk {
                 try{answer=pipe.read();issued--;}
                 catch(IOException e){lost=true;}
             }
-            if(lost){disconnect();issued=0;}
+            if(lost){reconnects++;disconnect();issued=0;}
             if(answer==null)answer=call(current.command,current.data,send?current.count:0);
             else checkedReply(answer);
             check();
@@ -421,11 +448,20 @@ private static final class Chunk {
         check();
         String header=(send?"send":"get")+"\t"+id+"\t"+field+"\t"+length;
         boolean opened=false,complete=false;
+        long started=Net.now();
+        reconnects=0;
+        // На ПК предел ожидания команды 20 с. Не тратим время на устаревший канал.
+        if(prepared!=0&&started-prepared>=15000)disconnect();
+        prepared=0;
+        boolean warm=pipe!=null;
         try {
             String start=text(control(header));
             if(!start.equals("at\t0")) throw new Failure("Не удалось начать передачу");
             opened=true;activeHeader=header;
+            long ready=Net.now();
+            boolean stream=pipe!=null;
             blocks(in,out,id,length,hash);
+            long copied=Net.now();
             check();
             if(send&&in.read()!=-1)throw new Failure("Файл изменился во время передачи");
             StringBuilder digest=new StringBuilder();
@@ -433,8 +469,13 @@ private static final class Chunk {
             String ok=text(control("done\t"+id+"\t"+digest));
             if(!ok.startsWith("done\t")) throw new Failure("Получение не подтверждено");
             complete=true;
+            Zhurnal.w("обмен: "+(send?"отправка":"получение")+", "+pathName()+
+                    (stream?", поток":", совместимость")+(warm?", готовый канал":"")+
+                    ", КБ "+((length+1023)/1024)+", старт "+(ready-started)+" мс, данные "+(copied-ready)+
+                    " мс, подтверждение "+(Net.now()-copied)+" мс, повторы "+reconnects);
             return name(ok.substring(5));
         }finally{
+            if(!complete)Zhurnal.w("обмен: "+(cancelled?"отмена":"прервано")+", "+(Net.now()-started)+" мс, повторы "+reconnects);
             if(complete&&remaining>0)remaining--;
             if(!complete||!send||remaining<1)disconnect();
             activeHeader=null;

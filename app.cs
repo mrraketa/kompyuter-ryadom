@@ -4350,19 +4350,68 @@ class MainWindow : Window
         box.Show();delay.Start();
     }
 
+    Window fileNotice;
+    int fileNoticeCount;
+    void CheckReceipts()
+    {
+        if(Core.Shot||Core.Test)return;
+        if(PhoneCast.Svc.DeskName!="Default"||PhoneCast.Svc.LocalPause||exchangePrompt!=null){
+            if(fileNotice!=null)fileNotice.Close();
+            return;
+        }
+        if(!PhoneCast.Exchange.HasReceipt)return;
+        var receipt=PhoneCast.Exchange.TakeReceipt();
+        if(receipt==null)return;
+        int count=fileNoticeCount+receipt.Count;
+        if(fileNotice!=null)fileNotice.Close();
+        Rect area=SystemParameters.WorkArea;
+        var box=new Window {ShowActivated=false,ShowInTaskbar=false,Topmost=true,WindowStyle=WindowStyle.None,
+            WindowStartupLocation=WindowStartupLocation.Manual,ResizeMode=ResizeMode.NoResize,
+            SizeToContent=SizeToContent.Height,Title="Компьютер рядом · Обмен",
+            Background=T.Bg,Width=Math.Min(390,area.Width),MaxHeight=area.Height};
+        var body=new StackPanel{Margin=new Thickness(18,14,18,14)};
+        box.Content=body;
+        body.Children.Add(UI.Tx(count==1?"Файл получен":"Получено файлов: "+count,T.Value,T.Text,true));
+        var text=PcMenu.Description(count==1?receipt.Name:"Файлы сохранены в папке «Обмен».");
+        text.TextTrimming=TextTrimming.CharacterEllipsis;text.TextWrapping=TextWrapping.NoWrap;
+        body.Children.Add(text);
+        var buttons=new WrapPanel{Margin=new Thickness(0,12,0,0)};
+        var open=PcMenu.Button("Открыть папку",true,delegate{
+            try{PhoneCast.Svc.ShowExchangeFolder();box.Close();}
+            catch{text.Text="Не удалось открыть папку «Обмен».";}
+        });
+        open.Margin=new Thickness(0,0,8,4);buttons.Children.Add(open);
+        buttons.Children.Add(PcMenu.Button("Закрыть",false,delegate{box.Close();}));
+        body.Children.Add(buttons);
+        var timer=new DispatcherTimer{Interval=TimeSpan.FromSeconds(9)};
+        timer.Tick+=delegate {if(!box.IsMouseOver)box.Close();};
+        box.SizeChanged+=delegate {
+            box.Left=Math.Max(area.Left,area.Right-box.ActualWidth-16);
+            box.Top=Math.Max(area.Top,area.Bottom-box.ActualHeight-16);
+        };
+        box.Closed+=delegate{timer.Stop();fileNotice=null;fileNoticeCount=0;};
+        fileNotice=box;fileNoticeCount=count;box.Show();timer.Start();
+    }
+
     void OpenExchange(){ExchangePage(OpenSettings);}
     void ExchangePage(Action back)
     {
         var page=PcMenu.Page("Обмен файлами",back);
         var info=new StackPanel();
-        info.Children.Add(PcMenu.Description("Положи сюда файлы для других устройств. Сюда же попадут отправленные на этот компьютер файлы. Остальные папки в приложении не видны."));
+        info.Children.Add(PcMenu.Description("Выбери файлы на ПК. Их копии появятся в «Файлах» на доверенных устройствах. Сюда же приходят файлы с телефона и ноутбука."));
         var status=PcMenu.Description("");
-        var open=PcMenu.Button("Открыть папку «Обмен»",true,delegate {
+        var actions=new WrapPanel{Margin=new Thickness(0,12,0,4)};
+        var add=PcMenu.Button("Добавить файлы",true,delegate {
+            try{PhoneCast.Svc.PickExchangeFiles();status.Text="На другом устройстве открой «Файлы» или нажми «Обновить».";}
+            catch{status.Text="Не удалось открыть выбор файлов. Войди в Windows и попробуй ещё раз.";}
+        });
+        add.Margin=new Thickness(0,0,8,4);actions.Children.Add(add);
+        var open=PcMenu.Button("Открыть папку",false,delegate {
             try { PhoneCast.Svc.ShowExchangeFolder(); }
             catch { status.Text="Не удалось открыть папку. Проверь, выполнен ли вход в Windows."; }
         });
-        open.HorizontalAlignment=HorizontalAlignment.Left;open.Margin=new Thickness(0,12,0,4);
-        info.Children.Add(open);info.Children.Add(status);
+        actions.Children.Add(open);
+        info.Children.Add(actions);info.Children.Add(status);
         PcMenu.Section(page,"На этом компьютере",Card(info));
         var requests=new StackPanel();
         var devices=new StackPanel();
@@ -4694,6 +4743,7 @@ class MainWindow : Window
         bool hidden = !IsVisible || WindowState == WindowState.Minimized;
         PhoneCast.Upd.Tick(hidden && IsEnabled, UpdateInUse);
         try{CheckFileRequests();}catch{ /* Список доступен из настроек. */ }
+        try{CheckReceipts();}catch{ /* Файлы уже в папке обмена. */ }
         if (!hidden && downloadPage != null && pages.Content == downloadPage) ShowInst();
         if (!hidden) RefreshUpdate();
         // Окно спрятано к часам или свёрнуто (П-30): перерисовывать некому.
@@ -9453,6 +9503,7 @@ static class Program
         // Режим askpass мастера «Свой сервер»: ssh.exe запустил программу, чтобы взять пароль
         // root. Только отдать его из канала главной копии — без журнала, окон и всего остального.
         if (PhoneCast.Master.IsAskpass(args)) { Environment.Exit(PhoneCast.Master.AskpassClient()); return; }
+        if(args.Length==1&&args[0]=="--exchange-add"){PhoneCast.Exchange.Pick();return;}
         PhoneCast.Jr.Args = string.Join(" ", args);
         if (args.Length > 0 && (args[0] == "--install-service" || args[0] == "--uninstall-service") &&
             PhoneCast.UserSetup.Ordinary(PhoneCast.Upd.ExePath))
@@ -23279,6 +23330,8 @@ static class Exchange
     // Длинные потоки не должны занимать места для возобновления, отмены
     // и клиентов предыдущих версий. При нагрузке остаётся обычный POST.
     static readonly Semaphore streamSlots = new Semaphore(3,3);
+    // Выбор файла не занимает места обычных передач и запросов отмены.
+    static readonly Semaphore folderSlots = new Semaphore(2,2);
     static readonly Semaphore slots = new Semaphore(3,3);
     static readonly Timer sweep = new Timer(delegate { Sweep(); },null,30000,30000);
     internal sealed class Request
@@ -23431,6 +23484,86 @@ static class Exchange
         {h.Dispose();throw new Problem("Файл занят, удалён или является ссылкой");}
         return new FileStream(h,FileAccess.Read,65536,false);
     }
+    internal sealed class Receipt
+    {
+        public string Name;
+        public int Count;
+    }
+    static readonly Dictionary<string,Receipt> received=new Dictionary<string,Receipt>();
+    internal static bool HasReceipt {get{lock(sync)return received.Count!=0;}}
+    // Вызывается под sync один раз, только после проверки хеша и переименования.
+    static void Received(string sid,string name)
+    {
+        Receipt item;
+        if(!received.TryGetValue(sid,out item))received[sid]=item=new Receipt();
+        item.Name=name;item.Count++;
+    }
+    internal static Receipt TakeReceipt()
+    {
+        return AsUser(delegate(string sid,string profile){
+            lock(sync){
+                Receipt item;
+                if(!received.TryGetValue(sid,out item))return null;
+                received.Remove(sid);
+                return item;
+            }
+        });
+    }
+    // Выбор и чтение источника всегда выполняет процесс пользователя.
+    internal static string ImportFile(string source)
+    {
+        return AsUser(delegate(string sid,string profile){
+            return InFolder(profile,delegate(string root){
+                string path=Path.GetFullPath(source), name=Path.GetFileName(path);
+                Need(Safe(name)&&!path.StartsWith(@"\\")&&
+                    !String.Equals(Path.GetDirectoryName(path),root,StringComparison.OrdinalIgnoreCase),
+                    "Выбери обычный локальный файл за пределами папки обмена");
+                using(var input=ReadFile(path))
+                {
+                    Need(input.Length<=MaxFile,"Максимальный размер файла — 32 ГБ");
+                    string temp=Path.Combine(root,".add-"+Guid.NewGuid().ToString("N")+".part");
+                    // Copy сохраняет метку зоны Windows, временное имя не попадает в список.
+                    bool created=false;
+                    try
+                    {
+                        File.Copy(path,temp,false);
+                        created=true;
+                        for(int i=1;i<=1000;i++)
+                        {
+                            string result=i==1?name:Unique(name,i);
+                            string target=Path.Combine(root,result);
+                            try { File.Move(temp,target);return result; }
+                            catch(IOException){if(!File.Exists(target)&&!Directory.Exists(target))throw;}
+                        }
+                        throw new Problem("Слишком много одноимённых файлов");
+                    }
+                    finally {if(created&&File.Exists(temp))try{File.Delete(temp);}catch{}}
+                }
+            });
+        });
+    }
+    internal static void Pick()
+    {
+        using(var me=System.Security.Principal.WindowsIdentity.GetCurrent())if(me.IsSystem)return;
+        int added=0;
+        try
+        {
+            var picker=new Microsoft.Win32.OpenFileDialog {
+                Title="Добавить копии в «Обмен» для доверенных устройств",
+                Multiselect=true,CheckFileExists=true,DereferenceLinks=false,RestoreDirectory=true
+            };
+            if(picker.ShowDialog()!=true)return;
+            string[] files=picker.FileNames;
+            if(files.Length>100)throw new Problem("Выбери до 100 файлов за раз");
+            foreach(string path in files){ImportFile(path);added++;}
+        }
+        catch(Exception e)
+        {
+            string why=e is Problem?e.Message:"Проверь имя, доступ к файлу и свободное место.";
+            System.Windows.MessageBox.Show("Добавлено файлов: "+added+". "+why,"Компьютер рядом · Обмен");
+        }
+    }
+
     internal static string Folder()
     {
         return AsUser(delegate(string sid,string path) { return InFolder(path,delegate(string root){return root;}); });
@@ -23597,7 +23730,8 @@ static class Exchange
     const string Protocol="ryadom-files/1";
     sealed class FilePipe
     {
-        public readonly string User,Device,Verb;
+        public readonly string User,Device;
+        public string Verb;
         public string Id;
         public int Remaining;
         public readonly List<string> Ticket;
@@ -23607,7 +23741,8 @@ static class Exchange
             User=user;Device=key;Id=id;Verb=put?"put":"read";
             Ticket=new List<string>{token};
             Input=new byte[put?Block+1024:1024];
-            if(!put) Output=new byte[Block+1];
+            if(!put || id==null) Output=new byte[Block+1];
+            if(id==null) Verb="choose";
         }
         public void Write(Stream wire,byte[] data)
         {
@@ -23635,7 +23770,8 @@ static class Exchange
     internal static void Serve(Conn conn,Stream stream,string head,string token,bool homeNear)
     {
         bool offer=Srv.Hdr(head,"upgrade")==Protocol&&String.Equals(Srv.Hdr(head,"connection"),"Upgrade",StringComparison.OrdinalIgnoreCase);
-        Semaphore held=streamSlots;
+        bool opening=offer&&Srv.Hdr(head,"x-ryadom-files")=="0";
+        Semaphore held=opening?folderSlots:streamSlots;
         if(!offer||!held.WaitOne(0))
         {
             offer=false;
@@ -23650,6 +23786,7 @@ static class Exchange
                 Srv.Hdr(head,"transfer-encoding")!=""){Reply(stream,Answer("err\tНеверный размер запроса"));return;}
             byte[] data=new byte[len];
             Fill(stream,data,len,Tk.Now);
+            if(opening && (len!=5 || Encoding.ASCII.GetString(data)!="list\n")) offer=false;
             FilePipe pipe;
             byte[] result=Step(conn,head,token,homeNear,data,len,null,offer,out pipe);
             if(pipe==null){Reply(stream,result);return;}
@@ -23689,7 +23826,13 @@ static class Exchange
             if(session!=null)
             {
                 if(session.Id==null){
-                    Need(cmd.Length==4&&cmd[0]=="send"&&session.Verb=="put","Выбери файл ещё раз");
+                    Need(cmd.Length==4,"Выбери файл ещё раз");
+                    if(session.Verb=="choose")
+                    {
+                        Need(cmd[0]=="send"||cmd[0]=="get","Выбери файл ещё раз");
+                        session.Verb=cmd[0]=="send"?"put":"read";
+                    }
+                    else Need(cmd[0]=="send"&&session.Verb=="put","Выбери файл ещё раз");
                     session.Id=cmd[1];
                 }
                 else Need(cmd.Length==3&&cmd[1]==session.Id&&(cmd[0]==session.Verb||cmd[0]=="done"),"Неверная команда передачи");
@@ -23735,7 +23878,10 @@ static class Exchange
                 });
                 // Путь и ключи не попадают в журнал даже при ошибке диска.
                 lock(sync) Need(Grants(sid).Exists(delegate(Request grant){return grant.Id==key;}),"Доступ к папке закрыт");
-                if(session==null&&offer&&cmd.Length>=2&&(cmd[0]=="send"||cmd[0]=="get"||cmd[0]=="put"||cmd[0]=="read"))
+                if(session==null&&offer&&cmd.Length==1&&cmd[0]=="list"&&
+                    Srv.Hdr(head,"x-ryadom-files")=="0"&&result.Length<=Block)
+                    next=new FilePipe(sid,key,token,null,true){Remaining=100};
+                else if(session==null&&offer&&cmd.Length>=2&&(cmd[0]=="send"||cmd[0]=="get"||cmd[0]=="put"||cmd[0]=="read"))
                 {
                     int count;
                     if(!int.TryParse(Srv.Hdr(head,"x-ryadom-files"),out count)||count<1||count>100)count=1;
@@ -23900,6 +24046,7 @@ static class Exchange
                     }
                     x.Wire=null;
                     x.Result="done\t"+B64(name);
+                    if(x.Sending)Received(sid,name);
                     x.Until=DateTime.UtcNow.AddMinutes(2);
                     return Answer(x.Result);
                 }
@@ -33778,19 +33925,23 @@ static class Svc
     }
 
     // В полной установке каталог программы закрыт даже для чтения.
-    // Только отдельная копия встроенного клиента доступна на чтение и запуск
-    // интерактивным пользователям. Ни настройки, ни каталог раздачи не открываем.
+    // Интерактивным пользователям доступны только отдельные копии для запуска
+    // клиента и выбора файлов. Настройки и каталог раздачи остаются закрытыми.
     internal static string PrepareViewer(string root, Stream source, string hash)
+    {
+        return PrepareUserTool(root,source,hash,false);
+    }
+    static string PrepareUserTool(string root, Stream source, string hash,bool picker)
     {
         if (source == null || source.Length == 0 || source.Length > (16 << 20) ||
             !System.Text.RegularExpressions.Regex.IsMatch(hash, @"\A[a-f0-9]{64}\z")) throw new InvalidDataException();
-        string dir = Path.Combine(root, "viewer-" + hash);
+        string dir = Path.Combine(root, (picker?"exchange-":"viewer-") + hash);
         UserSetup.NoLinks(dir);
         var acl = new System.Security.AccessControl.DirectorySecurity();
         acl.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;IU)");
         Directory.CreateDirectory(dir, acl);
         UserSetup.NoLinks(dir);
-        string exe = Path.Combine(dir, "ryadom-pc.exe");
+        string exe = Path.Combine(dir, picker?"exchange.exe":"ryadom-pc.exe");
         if (!File.Exists(exe))
         {
             string tmp = Path.Combine(dir, Guid.NewGuid().ToString("N") + ".tmp");
@@ -33811,11 +33962,19 @@ static class Svc
 
     // Просмотр работает с личным профилем того, кто сейчас за этим ПК.
     // Не передаём адреса и пропуска, не используем системный профиль как запасной.
-    internal static void ShowExchangeFolder()
+    internal static void ShowExchangeFolder(){OpenExchange(false);}
+    internal static void PickExchangeFiles(){OpenExchange(true);}
+    static void OpenExchange(bool add)
     {
-        string dir=Exchange.Folder();
         if(Core.Test||Core.Shot) return;
-        if(!Agent) { Process.Start(new ProcessStartInfo(dir){UseShellExecute=true});return; }
+        string dir=add?null:Exchange.Folder();
+        string exe=add?Upd.ExePath:Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),"explorer.exe");
+        string args=add?"--exchange-add":"\""+dir+"\"";
+        if(!Agent) {
+            if(add)Process.Start(new ProcessStartInfo(exe,args){UseShellExecute=false,WorkingDirectory=Path.GetDirectoryName(exe)});
+            else Process.Start(new ProcessStartInfo(dir){UseShellExecute=true});
+            return;
+        }
         uint session;
         using(Process me=Process.GetCurrentProcess()) session=(uint)me.SessionId;
         IntPtr user;
@@ -33824,7 +33983,18 @@ static class Svc
         try
         {
             if(!CreateEnvironmentBlock(out env,user,false)) throw new InvalidOperationException();
-            Launch(user,Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),"explorer.exe"),"\""+dir+"\"",env);
+            if(add&&String.Equals(exe,UserSetup.MachineExe,StringComparison.OrdinalIgnoreCase))
+            {
+                using(var source=File.OpenRead(exe)){
+                    string sha=Upd.Sha(source);
+                    string copy=PrepareUserTool(UserSetup.MachineDir,source,sha,true);
+                    using(var file=File.OpenRead(copy)){
+                        if(file.Length!=source.Length||Upd.Sha(file)!=sha)throw new InvalidDataException();
+                        Launch(user,copy,args,env);
+                    }
+                }
+            }
+            else Launch(user,exe,args,env);
         }
         finally {if(env!=IntPtr.Zero) DestroyEnvironmentBlock(env); CloseHandle(user);}
     }
@@ -34313,7 +34483,7 @@ static class Upd
 
     // Номер этой версии. Поднимать при каждой выкладке: tools\podpisat.ps1 берёт
     // его отсюда и номер не больше прошлого подписанного не подписывает.
-    public const int Version = 80;
+    public const int Version = 81;
 
     static bool Verify(byte[] data, byte[] sg, string pub)
     {
