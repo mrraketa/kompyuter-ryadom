@@ -37,6 +37,36 @@ class BotCheck
             Check(Bot.Access(close).Contains("устарела") && !Srv.Run, "stale keyboard");
             Check(!Bot.KeepAwake(true,true,false) && Bot.KeepAwake(true,true,true) &&
                 !Bot.KeepAwake(true,false,true) && !Bot.KeepAwake(false,true,true), "power");
+            // Для ночных задач доступ к компьютеру может быть полностью закрыт.
+            File.WriteAllText(Path.Combine(Core.TxtDir,"awake.on"), "1");
+            Check(Bot.ReadSleepMode()==Bot.SleepMode.Access &&
+                  !Bot.WantsPower(Bot.ReadSleepMode(),false,1), "legacy access only");
+            Check(Bot.SetSleepMode(Bot.SleepMode.Mains) && Bot.ReadSleepMode()==Bot.SleepMode.Mains, "save AC mode");
+            foreach (bool access in new[] {false,true})
+            {
+                foreach (int source in new[] {-1,0,1})
+                {
+                    Check(Bot.WantsPower(Bot.SleepMode.Mains,access,source)==(source==1) &&
+                          Bot.WantsPower(Bot.SleepMode.Access,access,source)==(access && source==1) &&
+                          !Bot.WantsPower(Bot.SleepMode.Windows,access,source), "AC mode matrix");
+                }
+            }
+            var flags = new System.Collections.Generic.List<uint>();
+            Func<uint,uint> record = delegate(uint f) { flags.Add(f); return 1U; };
+            Bot.ApplyPower(false,1,false,record);
+            Bot.ApplyPower(false,1,false,record);
+            Bot.ApplyPower(false,1,true,record);
+            Bot.ApplyPower(false,0,false,record);
+            Check(flags.Count==3 && flags[0]==0x80000001U && flags[1]==flags[0] &&
+                  flags[2]==0x80000000U && !Bot.Held,"display unaffected, resume and battery");
+            Bot.ApplyPower(false,1,false,record);
+            Bot.ApplyPower(false,1,true,delegate(uint f) { return 0U; });
+            Bot.ApplyPower(false,0,false,record);
+            Check(flags.Count==5 && flags[4]==0x80000000U && !Bot.Held, "release after failed resume");
+            File.WriteAllText(Path.Combine(Core.TxtDir,"awake.on"),"1");
+            Bot.ApplyPower(false,1,false,record);
+            Check(Bot.Mode==Bot.SleepMode.Access && !Bot.Held, "re-read mode from another window");
+            Check(Bot.SetSleepMode(Bot.SleepMode.Windows) && Bot.ReadSleepMode()==Bot.SleepMode.Windows, "clear AC mode");
             Check(Bot.Diagnose().Contains("закрыт") && Bot.Diagnose().Contains("не проверен") == false &&
                 Bot.Diagnose().Contains("отключён"), "offline diagnostics");
             Bot.Start();

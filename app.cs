@@ -4657,6 +4657,8 @@ class MainWindow : Window
         row.Children.Add(hint);
         parent.Children.Add(row);
     }
+    SleepOptions sleepOptions;
+
     void BuildSettings()
     {
         settingsPage = PcMenu.Page("Настройки", Home);
@@ -4666,6 +4668,8 @@ class MainWindow : Window
             PcMenu.Item(PcMenu.Icon.Folder, "Обмен файлами", "Папка «Обмен» и доверенные устройства", OpenExchange),
             PcMenu.Item(PcMenu.Icon.Lock, "Вход и устройства", "Пароль, аутентификатор и доверенные устройства", OpenGate),
             PcMenu.Item(PcMenu.Icon.Network, "Сеть и подключение", "Домашняя сеть, белый IP и свой VPS", delegate { Navigate(netPage); })));
+        sleepOptions = new SleepOptions();
+        PcMenu.Section(settingsPage, "Сон компьютера", Card(sleepOptions));
         PcMenu.Section(settingsPage, "Экран и управление", PcMenu.List(
             PcMenu.Item(PcMenu.Icon.Phone, "Экран телефона на ПК", "Качество видео, клавиатура и мышь", OpenPhoneSettings),
             PcMenu.Item(PcMenu.Icon.Audio, "Звук и микрофон", "Звук с ПК и микрофон с другого устройства", OpenSound),
@@ -4756,6 +4760,7 @@ class MainWindow : Window
         try{CheckReceipts();}catch{ /* Файлы уже в папке обмена. */ }
         if (!hidden && downloadPage != null && pages.Content == downloadPage) ShowInst();
         if (!hidden) RefreshUpdate();
+        if (!hidden && pages.Content == settingsPage && sleepOptions != null) sleepOptions.RefreshStatus();
         // Окно спрятано к часам или свёрнуто (П-30): перерисовывать некому.
         // Прежде и спрятанное окно каждую секунду перебирало процессы и
         // «спрашивало» кабель — а с ним поток Cable звал adb раз в 4 с весь
@@ -8824,8 +8829,55 @@ class LanWindow : MenuWindow
     }
 }
 
+// Одна настройка и один источник состояния для общего экрана и прежнего места в боте.
+sealed class SleepOptions : StackPanel
+{
+    readonly Seg choices;
+    readonly TextBlock status;
+    PhoneCast.Bot.SleepMode displayed = (PhoneCast.Bot.SleepMode)(-1);
+    public SleepOptions()
+    {
+        var title = UI.Tx("Не давать ПК засыпать при питании от сети", T.Value, T.Text, true);
+        title.TextWrapping = TextWrapping.Wrap;
+        Children.Add(title);
+        choices = new Seg(new string[] { "off", "access", "ac" },
+            new string[] { "Выкл.", "При открытом доступе", "Всегда" }, 10);
+        choices.Margin = new Thickness(0, 10, 0, 5);
+        choices.Picked += Pick;
+        Children.Add(choices);
+        status = SettingsWindow.Hint("");
+        Children.Add(status);
+        Children.Add(SettingsWindow.Hint("Экран может гаснуть. На батарее и при закрытии крышки действуют настройки Windows. Вручную усыпить ПК можно всегда."));
+        Loaded += delegate { RefreshStatus(); };
+        RefreshStatus();
+    }
+    void Pick(string value)
+    {
+        var mode = value == "ac" ? PhoneCast.Bot.SleepMode.Mains :
+                   value == "access" ? PhoneCast.Bot.SleepMode.Access : PhoneCast.Bot.SleepMode.Windows;
+        if (!Core.Shot && !PhoneCast.Bot.SetSleepMode(mode))
+        {
+            PcDialog.Info(Window.GetWindow(this), "Не удалось сохранить настройку сна. Прежний режим сохранён.", "Сон компьютера", true);
+        }
+        RefreshStatus();
+    }
+    internal void RefreshStatus()
+    {
+        var mode = PhoneCast.Bot.Mode;
+        if (mode != displayed)
+        {
+            choices.Set(mode == PhoneCast.Bot.SleepMode.Mains ? "ac" :
+                        mode == PhoneCast.Bot.SleepMode.Access ? "access" : "off");
+            displayed = mode;
+        }
+        string next = PhoneCast.Bot.SleepStatus();
+        if (status.Text != next) status.Text = next;
+    }
+}
+
 class BotWindow : MenuWindow
 {
+    SleepOptions sleepOptions;
     TextBox tokenBox;
     TextBlock state, pinTx, chatTx, keyErr, note, pairHead;
     StackPanel keyNew, keyDone, pairNew, pairDone;
@@ -9032,22 +9084,8 @@ class BotWindow : MenuWindow
         hosting.Children.Add(recoverLink);
         pairDone.Children.Add(new Border { Child = hosting });
         sp.Children.Add(steps);
-        var stay = new Toggle { On = PhoneCast.Bot.Awake };
-        const string sleepTitle = "Не давать ПК засыпать при открытом доступе";
-        stay.UseKeys(sleepTitle);
-        stay.Changed += delegate
-        {
-            if (!Core.Shot && !PhoneCast.Bot.SetAwake(stay.On))
-            { stay.On = PhoneCast.Bot.Awake; PcDialog.Info(DialogOwner, "Не удалось сохранить настройку сна.", "Режим сна", true); }
-        };
-        var sleep = new StackPanel { Margin = new Thickness(0, 0, 12, 0) };
-        var label = UI.Tx(sleepTitle, T.Body, T.Text, true);
-        label.TextWrapping = TextWrapping.Wrap;
-        sleep.Children.Add(label);
-        sleep.Children.Add(SettingsWindow.Hint("Только при питании от сети. Сон вручную и закрытие крышки по-прежнему настраиваются в Windows."));
-        var sleepRow = PcMenu.Pair(sleep, stay);
-        sleepRow.Margin = new Thickness(0, 16, 0, 12);
-        sp.Children.Add(sleepRow);
+        sleepOptions = new SleepOptions { Margin = new Thickness(0, 16, 0, 12) };
+        sp.Children.Add(sleepOptions);
         sp.Children.Add(UI.Link("Диагностика компьютера\u00A0›", T.Body, delegate {
             PcDialog.Info(DialogOwner, PhoneCast.Bot.Diagnose(), "Диагностика");
         }));
@@ -9138,6 +9176,7 @@ class BotWindow : MenuWindow
     void Refresh()
     {
 
+        if (sleepOptions != null) sleepOptions.RefreshStatus();
         bool remote = PhoneCast.Bot.Remote, busy = PhoneCast.Bot.Moving;
         change.SetEnabled(!remote && !busy);
         forget.SetEnabled(!remote && !busy);
@@ -27769,7 +27808,14 @@ static class Bot
     // передаёт чтение того же чата на ограниченное время непосредственно ПК.
     static string HostFile { get { return Path.Combine(Core.TxtDir, "bot-host.txt"); } }
     static string AwakeFile { get { return Path.Combine(Core.TxtDir, "awake.on"); } }
-    internal static volatile bool Remote, Moving, Awake, Held;
+    internal static volatile bool Remote, Moving, Held;
+    internal enum SleepMode { Windows, Access, Mains }
+    internal static volatile SleepMode Mode;
+    static readonly AutoResetEvent powerChanged = new AutoResetEvent(false);
+    static readonly object powerLock = new object();
+    static volatile int powerSource = -1;
+    static volatile bool powerError;
+    static int reapplyPower;
     internal static volatile string HostNote = "";
     static string ownerId = "", pinned = "";
     static volatile bool undo;
@@ -27782,13 +27828,79 @@ static class Bot
     internal static bool KeepAwake(bool wanted, bool access, bool plugged)
     { return wanted && access && plugged; }
 
+    internal static SleepMode ReadSleepMode(SleepMode fallback = SleepMode.Windows)
+    {
+        try
+        {
+            string f = AwakeFile;
+            var info = new FileInfo(f);
+            if (!info.Exists || (info.Attributes & FileAttributes.ReparsePoint) != 0 || info.Length > 16)
+                return SleepMode.Windows;
+            // Старый маркер "1" (или пустой файл) не расширяет разрешение.
+            string value;
+            using (var file = new FileStream(f, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
+            using (var text = new StreamReader(file))
+            {
+                if (file.Length > 16) return SleepMode.Windows;
+                value = text.ReadToEnd().Trim();
+            }
+            return value == "ac" ? SleepMode.Mains :
+                   value == "1" || value == "" ? SleepMode.Access : SleepMode.Windows;
+        }
+        catch (FileNotFoundException) { return SleepMode.Windows; }
+        catch (IOException) { return fallback; }
+        catch { return SleepMode.Windows; }
+    }
+
+    internal static bool WantsPower(SleepMode mode, bool access, int source)
+    {
+        return KeepAwake(mode == SleepMode.Mains || mode == SleepMode.Access,
+                         mode == SleepMode.Mains || access, source == 1);
+    }
+
+    // Оформление и снятие запроса должны выполняться на одном и том же потоке.
+    // Не запрашиваем ES_DISPLAY_REQUIRED и не меняем схему питания пользователя.
+    internal static void ApplyPower(bool access, int source, bool force, Func<uint, uint> request)
+    {
+        // Окно --bot может изменить общий параметр в другом процессе.
+        lock (powerLock) Mode = ReadSleepMode(Mode);
+        powerSource = source;
+        bool want = WantsPower(Mode, access, source);
+        // Неудачный вызов не доказывает, что Windows сняла прежний запрос.
+        // После ошибки повторяем и снятие, даже если значение Held совпало.
+        if (!powerError && Held == want && !(force && want)) return;
+        bool ok = false;
+        try { ok = request(want ? 0x80000001U : 0x80000000U) != 0; } catch { }
+        if (!ok && !powerError) Jr.Line("сон: Windows не подтвердила запрос, повторю проверку");
+        powerError = !ok;
+        if (ok) Held = want;
+        else if (force && want) Held = false;
+    }
+
+    internal static string SleepStatus()
+    {
+        if (powerError) return "Windows не подтвердила изменение режима сна. Повторяю запрос.";
+        var mode = Mode;
+        if (mode == SleepMode.Windows) return Held ? "Возвращаю настройки Windows…" : "Автосон по настройкам Windows.";
+        if (powerSource == 0) return "Сейчас ПК работает от батареи и может уснуть. Подключи питание.";
+        if (powerSource != 1) return "Пока не удалось определить источник питания. ПК может уснуть.";
+        if (mode == SleepMode.Access && !Srv.Run)
+            return "Доступ закрыт, поэтому ПК может уснуть. Для ночной работы выбери «Всегда».";
+        if (!Held) return "Запрашиваю запрет автосна у Windows…";
+        return mode == SleepMode.Mains ? "Автосон приостановлен, пока работает программа. Открывать доступ не нужно." :
+            "Автосон приостановлен, пока открыт доступ. Подключаться к ПК не нужно.";
+    }
+
     internal static void PowerStart()
     {
-        Awake = File.Exists(AwakeFile);
+        Mode = ReadSleepMode();
         try
         {
             Microsoft.Win32.SystemEvents.PowerModeChanged += delegate(object sender, Microsoft.Win32.PowerModeChangedEventArgs e)
             {
+                if (e.Mode == Microsoft.Win32.PowerModes.Resume)
+                    Interlocked.Exchange(ref reapplyPower, 1);
+                powerChanged.Set();
                 if (e.Mode == Microsoft.Win32.PowerModes.Resume)
                 {
                     pulse.Set();
@@ -27802,28 +27914,48 @@ static class Bot
         {
             for (;;)
             {
+                int source = -1;
                 try
                 {
-                    bool want = KeepAwake(Awake, Srv.Run, System.Windows.Forms.SystemInformation.PowerStatus.PowerLineStatus ==
-                                          System.Windows.Forms.PowerLineStatus.Online);
-                    if (Held != want && SetThreadExecutionState(want ? 0x80000001U : 0x80000000U) != 0) Held = want;
+                    var state = System.Windows.Forms.SystemInformation.PowerStatus.PowerLineStatus;
+                    if (state == System.Windows.Forms.PowerLineStatus.Online) source = 1;
+                    else if (state == System.Windows.Forms.PowerLineStatus.Offline) source = 0;
                 }
                 catch { }
-                Thread.Sleep(3000);
+                ApplyPower(Srv.Run, source, Interlocked.Exchange(ref reapplyPower, 0) != 0, SetThreadExecutionState);
+                powerChanged.WaitOne(3000);
             }
         });
         worker.IsBackground = true;
         worker.Start();
     }
-    internal static bool SetAwake(bool want)
+
+    internal static bool SetSleepMode(SleepMode mode)
     {
-        try
+        if (mode != SleepMode.Windows && mode != SleepMode.Access && mode != SleepMode.Mains) return false;
+        lock (powerLock)
         {
-            if (want) File.WriteAllText(AwakeFile, "1"); else File.Delete(AwakeFile);
-            Awake = want;
-            return true;
+            string tmp = null;
+            try
+            {
+                string f = AwakeFile;
+                UserSetup.NoLinks(Core.TxtDir);
+                if (File.Exists(f) && (File.GetAttributes(f) & FileAttributes.ReparsePoint) != 0) return false;
+                if (mode == SleepMode.Windows) File.Delete(f);
+                else
+                {
+                    tmp = f + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                    using (var output = new StreamWriter(new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None)))
+                        output.Write(mode == SleepMode.Mains ? "ac" : "1");
+                    if (File.Exists(f)) File.Replace(tmp, f, null); else File.Move(tmp, f);
+                }
+                Mode = mode;
+                powerChanged.Set();
+                return true;
+            }
+            catch { return false; }
+            finally { if (tmp != null) try { File.Delete(tmp); } catch { } }
         }
-        catch { return false; }
     }
 
     static void ReadHost()
@@ -28087,7 +28219,7 @@ static class Bot
         b.AppendLine(VideoSeen ? "Видео · " + (Enc.Clients > 0 ? Enc.CodecName : "JPEG") + " · " + Grab.SentFps + " кадров/с"
             : "Видео · нет свежих данных о кадрах");
         b.AppendLine(Inp.Dry ? "Ввод в стенде отключён." : Inp.DrivenRemotely ? "Недавно получен ввод." : "Ввод сейчас не проверен.");
-        b.Append(Held ? "Автосон при питании от сети приостановлен." : "Сон по настройкам Windows.");
+        b.Append(SleepStatus());
         return b.ToString();
     }
 
@@ -34645,7 +34777,7 @@ static class Upd
 
     // Номер этой версии. Поднимать при каждой выкладке: tools\podpisat.ps1 берёт
     // его отсюда и номер не больше прошлого подписанного не подписывает.
-    public const int Version = 87;
+    public const int Version = 88;
 
     static bool Verify(byte[] data, byte[] sg, string pub)
     {
