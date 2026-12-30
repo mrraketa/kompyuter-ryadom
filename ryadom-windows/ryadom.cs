@@ -346,7 +346,7 @@ class Seg : Border
     string cur = "";
     bool enabled = true;
 
-    public Seg(string[] values, string[] labels)
+    public Seg(string[] values, string[] labels, int pad = 14)
     {
         vals = values;
         Background = T.Press;
@@ -362,7 +362,7 @@ class Seg : Border
             Border b = new Border();
             b.CornerRadius = new CornerRadius(7);
             b.Height = 32;
-            b.Padding = new Thickness(14, 0, 14, 0);
+            b.Padding = new Thickness(pad, 0, pad, 0);
             b.Cursor = Cursors.Hand;
             TextBlock t = UI.Tx(labels[i], T.Body, T.Text, false);
             t.VerticalAlignment = VerticalAlignment.Center;
@@ -1760,7 +1760,7 @@ static class Api
     public static void Quality(Url u, string token, QSet q, int maxFps, bool pick)
     {
         Resp r = Http.Get(u, "/q?kbps=" + q.Kbps + "&fps=" + Math.Min(q.Fps, maxFps) + "&cq=" + q.Cq + "&res=" + q.Res
-                          + "&adapt=" + (q.Adapt ? 1 : 0) + (pick ? "&pick=1" : ""), token, Timeout);
+                          + "&adapt=" + (q.Adapt ? 1 : 0) + (q.GameAt(maxFps) ? "&game60=1" : "") + (pick ? "&pick=1" : ""), token, Timeout);
         if (r.Code == 401) throw new AuthException("нужен код доступа", false);
         if (r.Code != 204 && r.Code != 200) throw new IOException("компьютер ответил " + r.Code);
     }
@@ -1780,14 +1780,16 @@ static class Api
 /// «Максимум». Поток в кбит/с, кадры в секунду, бережность сжатия (cq).
 static class Q
 {
-    public static readonly string[] Names = { "Экономно", "Обычно", "Максимум", "Без ограничений" };
+    public const int Game = 4;
+    public static readonly string[] Names = { "Экономно", "Обычно", "Максимум", "Без ограничений", "Игры 60" };
     // «Без ограничений» (20.10.2026): кадров — сколько даёт монитор (240 сервер урежет).
-    public static readonly int[][] Vals = { new int[] { 1200, 20, 29 }, new int[] { 6000, 30, 25 }, new int[] { 25000, 60, 19 }, new int[] { 50000, 240, 17 } };
+    public static readonly int[][] Vals = { new int[] { 1200, 20, 29 }, new int[] { 6000, 30, 25 }, new int[] { 25000, 60, 19 }, new int[] { 50000, 240, 17 }, new int[] { 60000, 60, 19 } };
     public static readonly string[] Notes = {
         "20 кадров/с · до 1,2 Мбит/с",
         "30 кадров/с · до 6 Мбит/с",
         "60 кадров/с · до 25 Мбит/с",
-        "Частота монитора · до 50 Мбит/с" };
+        "Частота монитора · до 50 Мбит/с",
+        "До 1440p · 60 кадров/с · 60 Мбит/с" };
 
     public static int Clamp(int i) { return Math.Max(0, Math.Min(Vals.Length - 1, i)); }
 }
@@ -1801,16 +1803,23 @@ sealed class QSet
     public const int ResAuto = 0, ResNative = 1, HomeDefault = 3, RoadDefault = 1;
     public int Preset, Kbps, Fps, Cq, Res, Codec, Sound, Smooth;
     public bool Adapt = true;
+    public bool Game;
+    public bool GameAt(int maxFps)
+    {
+        int fps = Math.Min(Fps, maxFps);
+        return Game && Adapt && fps >= 50 && fps <= 60 && Kbps <= 60000;
+    }
 
     public static QSet Of(int i)
     {
         i = Q.Clamp(i);
         QSet q = new QSet();
         q.Preset = i;
+        q.Game = i == Q.Game;
         q.Kbps = Q.Vals[i][0]; q.Fps = Q.Vals[i][1]; q.Cq = Q.Vals[i][2];
         // Скромные уровни — для неровной сети: разрешение подстраивается, кадры выравниваются.
         bool low = i <= 1;
-        q.Res = low ? ResAuto : ResNative;
+        q.Res = i == Q.Game ? 1440 : low ? ResAuto : ResNative;
         q.Smooth = low ? 1 : 0;
         return q;
     }
@@ -1820,7 +1829,7 @@ sealed class QSet
         for (int i = 0; i < Q.Vals.Length; i++)
         {
             QSet p = Of(i);
-            if (p.Kbps == Kbps && p.Fps == Fps && p.Cq == Cq && p.Res == Res && p.Codec == Codec
+            if (p.Game == Game && p.Kbps == Kbps && p.Fps == Fps && p.Cq == Cq && p.Res == Res && p.Codec == Codec
                 && p.Adapt == Adapt && p.Sound == Sound && p.Smooth == Smooth) return i;
         }
         return -1;
@@ -1830,7 +1839,7 @@ sealed class QSet
 
     public string Save()
     {
-        return Preset + "," + Kbps + "," + Fps + "," + Cq + "," + Res + "," + Codec + "," + (Adapt ? 1 : 0) + "," + Sound + "," + Smooth;
+        return Preset + "," + Kbps + "," + Fps + "," + Cq + "," + Res + "," + Codec + "," + (Adapt ? 1 : 0) + "," + Sound + "," + Smooth + (Game ? ",1" : "");
     }
 
     public static QSet Load(string s, int def)
@@ -1850,6 +1859,8 @@ sealed class QSet
                 q.Adapt = p[6] != "0";
                 q.Sound = Math.Max(0, Math.Min(2, int.Parse(p[7])));
                 q.Smooth = Math.Max(0, Math.Min(2, int.Parse(p[8])));
+                q.Game = p.Length >= 10 && p[9] == "1" && q.Adapt && q.Fps == 60 && q.Kbps <= 60000;
+                if (q.Preset == Q.Game && !q.Game) q.Preset = -1;
                 return q;
             }
         }
@@ -1886,6 +1897,7 @@ sealed class QSet
 sealed class Pacer : IVideoSink
 {
     public static volatile int Mode;
+    public static volatile bool Game;
     public volatile int SmoothMs;
     readonly IVideoSink to;
     readonly object lk = new object();
@@ -1988,6 +2000,24 @@ sealed class Pacer : IVideoSink
         int bs = sorted[0], p95 = sorted[Math.Min(roadN - 1, roadN * 95 / 100)];
         int lo = m == 1 ? 40 : 0, hi = m == 1 ? 300 : 150;
         int sh = Math.Max(lo, Math.Min(hi, p95 - bs + 4));
+        if (Game && m == 0 && roadN >= 12 && sorted[roadN - 1] - bs >= 100)
+        {
+            // После длинной пачки одна старая задержка не должна влиять
+            // на следующие 2,5 с. Снижаем запас постепенно, без скачка очереди.
+            if (sh > 4)
+            {
+                int high = bs, second = bs;
+                for (int i = 1; i <= 12; i++)
+                {
+                    int sample = road[(roadPos + road.Length - i) % road.Length];
+                    if (sample >= high) { second = high; high = sample; }
+                    else if (sample > second) second = sample;
+                }
+                sh = Math.Min(sh, second - bs + 4);
+            }
+            int step = Math.Max(1, Math.Min(8, sourceGap / 3));
+            sh = Math.Max(sh, Math.Min(150, SmoothMs) - step);
+        }
         SmoothMs = sh;
         double w = bs + sh - d - (now - f.RecvAt);
         return w > 0 ? now + w : now;
@@ -6120,7 +6150,7 @@ sealed class DiagSend
         {
             try
             {
-                Resp r = Http.Post(u, "/diag?d=" + Http.Enc(Api.DeviceName), token, Encoding.UTF8.GetBytes(body), 8000);
+                Resp r = Http.Post(u, "/diag?d=Windows", token, Encoding.UTF8.GetBytes(body), 8000);
                 if (r.Code == 204)
                     lock (buf)
                     {
@@ -6589,8 +6619,10 @@ float4 psRgb(V i) : SV_Target { return fin(trgb.Sample(sm, i.t).rgb); }
     /// окна или затемнение). dim — доля фона поверх картинки (0,55 — как
     /// прозрачность 0,45 у картинки WPF под плашкой). Ложь — устройство
     /// потеряно или вызов не прошёл: дальше работать по-старому.
+    public bool Presented { get; private set; }
     public bool Draw(Presenter.Frm f, float dim, out string err)
     {
+        Presented = false;
         err = "";
         try
         {
@@ -6641,7 +6673,9 @@ float4 psRgb(V i) : SV_Target { return fin(trgb.Sample(sm, i.t).rgb); }
                 draw(ctx, 4, 0);
             }
             lastOx = ox; lastOy = oy; lastVw = vw; lastVh = vh;
+            if (f != null && !f.Current) return true;
             int hr = present(swap, 0, 0);
+            Presented = hr == 0;
             if (hr < 0)
             {
                 int why = removed(dev);
@@ -6681,6 +6715,9 @@ sealed class Presenter
 {
     public sealed class Frm
     {
+        internal Presenter Owner;
+        internal int Epoch;
+        internal bool Current { get { return Owner == null || Owner.Current(Epoch); } }
         public byte[] Data;
         public int W, H;
         public bool Nv12;
@@ -6690,6 +6727,19 @@ sealed class Presenter
     readonly object lk = new object();
     readonly AutoResetEvent ev = new AutoResetEvent(false);
     Frm pending;
+    int sourceEpoch;
+    internal bool Current(int epoch) { return epoch == Volatile.Read(ref sourceEpoch); }
+    internal int Epoch { get { return Volatile.Read(ref sourceEpoch); } }
+
+    // После разрыва кадр из прежнего потока больше не отдаём на показ.
+    public void DiscardPending()
+    {
+        lock (lk)
+        {
+            Interlocked.Increment(ref sourceEpoch);
+            if (pending != null) { Dropped++; Back(pending); pending = null; }
+        }
+    }
     // Свободные кадры (Н-4). В ходу одновременно не больше трёх: в один пишет
     // декодер, второй ждёт показа, третий показывается. Каждый отработанный —
     // и показанный, и выкинутый непоказанным — возвращается сюда. Прежде запасной
@@ -6722,6 +6772,8 @@ sealed class Presenter
         lock (lk)
         {
             if (pending != null) { Dropped++; Back(pending); }
+            f.Owner = this;
+            f.Epoch = sourceEpoch;
             pending = f;
         }
         ev.Set();
@@ -6755,12 +6807,17 @@ sealed class Presenter
             ev.WaitOne(250);
             if (stop) break;
             Frm f;
-            lock (lk) { f = pending; pending = null; }
+            int epoch;
+            lock (lk) { f = pending; pending = null; epoch = sourceEpoch; }
             IFrameTarget t = Target;
             if (f == null)
             {
                 try { if (t != null) t.Idle(); } catch { }
                 continue;
+            }
+            lock (lk)
+            {
+                if (epoch != sourceEpoch) { Dropped++; Back(f); continue; }
             }
             try { if (t != null) { t.Show(f); Shown++; } }
             catch { }
@@ -6785,6 +6842,17 @@ sealed class VideoPipe : IVideoSink
     // Отказ конкретного пути действует только до конца просмотра.
     bool noDxH264, noDxAv1;
     int submittedNv12, emptyFrames;
+    int slowDxFrames;
+
+    // Не реагируем на опоздание сети, одиночную компиляцию шейдера
+    // или смену сцены. Резерв только при устойчиво медленном декодировании
+    // и нарастающей очереди. BlockDx ограничивает переход одним на кодек.
+    internal static bool DxBehind(bool game, bool dx, int produced, double cost, double backlog, ref int slow)
+    {
+        if (!game || !dx || produced != 1 || cost < 32 || backlog < 100) slow = 0;
+        else if (++slow >= 10) { slow = 0; return true; }
+        return false;
+    }
     // Не больше двух ещё не показанных кадров с начала GOP.
     // Их можно отдать прежнему декодеру, не дожидаясь нового ключевого.
     readonly List<Frame> dxStart = new List<Frame>(2);
@@ -6795,13 +6863,14 @@ sealed class VideoPipe : IVideoSink
         emptyFrames = 0;
     }
 
-    void RetryWithoutDx(Frame f, bool blank)
+    void RetryWithoutDx(Frame f, bool blank, bool slow = false)
     {
         BlockDx();
         dec.Dispose(); dec = null; decTried = false;
         waitKey = true;
         Resets++;
-        Diag.Rare("резерв декодера", "картинка: D3D11 не отдал кадр, повторяю без ускорения на том же кодеке");
+        Diag.Rare("резерв декодера", slow ? "картинка: D3D11 не успевает за потоком, повторяю без ускорения"
+                                         : "картинка: D3D11 не отдал кадр, повторяю без ускорения на том же кодеке");
         Frame[] saved = dxStart.ToArray();
         ForgetStart();
         if (!blank || (!f.Key && saved.Length == 0))
@@ -6843,6 +6912,8 @@ sealed class VideoPipe : IVideoSink
 
     public void OnVideoOpen()
     {
+        Pres.DiscardPending();
+        slowDxFrames = 0;
         waitKey = true;
         ForgetStart();
         if (dec != null) dec.Flush();
@@ -6992,6 +7063,11 @@ sealed class VideoPipe : IVideoSink
         }
         waitKey = false;
         Decoded += n;
+        if (NeedKey != null && DxBehind(Pacer.Game, dec.D3D11, n, dt, f.RecvAt == 0 ? 0 : t0 - f.RecvAt, ref slowDxFrames))
+        {
+            RetryWithoutDx(f, false, true);
+            return;
+        }
         lock (slk)
         {
             decSum += dt; decN++; if (dt > decMax) decMax = dt;
@@ -11170,8 +11246,8 @@ sealed class ViewUi : Grid, IFrameTarget
     /// «Отключиться» на самой плашке: пока картинки нет, панель спрятана.
     public readonly DBtn BPlaqueOff;
     readonly Border updMenu = new Border(), qMenu = new Border();
-    readonly Border[] qItems = new Border[4];
-    readonly TextBlock[] qNames = new TextBlock[4], qNotes = new TextBlock[4], qChecks = new TextBlock[4];
+    readonly Border[] qItems = new Border[Q.Names.Length];
+    readonly TextBlock[] qNames = new TextBlock[Q.Names.Length], qNotes = new TextBlock[Q.Names.Length], qChecks = new TextBlock[Q.Names.Length];
     int qSel = 1;
     /// Выбран уровень качества в выпадающем списке (номер в Q).
     public event Action<int> QualityPicked;
@@ -12036,8 +12112,11 @@ sealed class ViewUi : Grid, IFrameTarget
     /// прямо отсюда и отпираем снова на диспетчере — без лишней копии кадра.
     public void Show(Presenter.Frm f)
     {
-        if (Closed) return;
+        if (Closed || !f.Current) return;
         if (GpuShow(f)) return;
+        // Сам Frm к моменту вызова на UI уже мог вернуться в пул.
+        Presenter source = f.Owner;
+        int epoch = f.Epoch;
         WriteableBitmap wb = null;
         IntPtr back = IntPtr.Zero;
         int stride = 0, w = f.W, h = f.H;
@@ -12045,7 +12124,7 @@ sealed class ViewUi : Grid, IFrameTarget
         {
             Dispatcher.Invoke(new Action(delegate
             {
-                if (Closed) return;
+                if (Closed || (source != null && !source.Current(epoch))) return;
                 if (bmp == null || bmp.PixelWidth != w || bmp.PixelHeight != h)
                 {
                     bmp = new WriteableBitmap(w, h, 96, 96, PixelFormats.Bgr32, null);
@@ -12071,6 +12150,7 @@ sealed class ViewUi : Grid, IFrameTarget
         {
             Dispatcher.BeginInvoke(new Action(delegate
             {
+                if (source != null && !source.Current(epoch)) { wb.Unlock(); return; }
                 try { wb.AddDirtyRect(new Int32Rect(0, 0, w, h)); } catch { }
                 wb.Unlock();
                 FramesShown++;
@@ -12115,6 +12195,7 @@ sealed class ViewUi : Grid, IFrameTarget
         double t0 = Clock.MsF;
         string e;
         if (!gpu.Draw(f, dimmed ? 0.55f : 0, out e)) { GpuFail(e); return false; }
+        if (!gpu.Presented) return true;
         double dt = Clock.MsF - t0;
         lock (clk) { convSum += dt; convN++; if (dt > convMax) convMax = dt; }
         vidW = f.W; vidH = f.H;
@@ -12530,7 +12611,7 @@ sealed class ViewWin : Window, ISessionListener
                 // И после каждого подключения: компьютер мог перезапуститься и забыть
                 // выбор, а если ничего не поменялось, кодер он не трогает. Сеть могла
                 // смениться (уехал из дома) — какой набор, спрашиваем заново.
-                homeKnown = false;
+                lock (qLock) { homeKnown = false; qualityEpoch++; }
                 PushQuality();
                 if (ui.FramesShown > 0) ui.HidePlaque();
             }
@@ -12712,17 +12793,29 @@ sealed class ViewWin : Window, ISessionListener
     volatile Dictionary<string, object> advStat;
     readonly DispatcherTimer qDebounce = new DispatcherTimer();
 
-    QSet Active { get { return atHome ? qHome : qRoad; } }
+    int qualityEpoch;
+    QSet pendingQuality;
+    QSet Active { get { lock (qLock) return pendingQuality ?? (atHome ? qHome : qRoad); } }
+    void PutQuality(QSet q)
+    {
+        if (atHome) { qHome = q; store.QHome = q.Save(); }
+        else { qRoad = q; store.QRoad = q.Save(); }
+    }
 
     // Выбор человека: компьютер отдаёт качество этому ноутбуку сразу (pick).
-    volatile bool qPick;
+    bool qPick;
 
     void SaveSet(QSet q)
     {
-        qPick = true;
-        if (atHome) { qHome = q; store.QHome = q.Save(); }
-        else { qRoad = q; store.QRoad = q.Save(); }
-        store.Save();
+        bool save;
+        lock (qLock)
+        {
+            qPick = true;
+            save = homeKnown;
+            if (save) PutQuality(q);
+            else pendingQuality = q;
+        }
+        if (save) store.Save();
         ApplyLocal();
     }
 
@@ -12732,6 +12825,7 @@ sealed class ViewWin : Window, ISessionListener
     {
         QSet q = Active;
         AudioOut.Mode = q.Sound;
+        Pacer.Game = q.GameAt(maxFps);
         Pacer.Mode = q.Smooth;
         VideoLink.Codec = q.Codec;
         VideoLink v = vid;
@@ -12751,6 +12845,9 @@ sealed class ViewWin : Window, ISessionListener
     {
         QSet q = Active.Copy();
         fn(q);
+        // Звук, кодек, плавность и высоту можно менять, сохраняя игровой профиль.
+        // Изменив ограничение потока, CQ или кадров, пользователь берёт их на себя.
+        if (q.Kbps != Active.Kbps || q.Cq != Active.Cq || q.Fps != Active.Fps || !q.Adapt) q.Game = false;
         q.Preset = q.Match();
         SaveSet(q);
         qDebounce.Stop();
@@ -12798,7 +12895,7 @@ sealed class ViewWin : Window, ISessionListener
             return h;
         };
         head("Разрешение");
-        Seg res = new Seg(new string[] { "0", "1", "1080", "720" }, new string[] { "Авто", "Родное", "1080", "720" });
+        Seg res = new Seg(new string[] { "0", "1", "1440", "1080", "720" }, new string[] { "Авто", "Родное", "1440", "1080", "720" }, 7);
         res.Picked += delegate(string k) { EditSet(delegate(QSet q) { q.Res = int.Parse(k); }, false); };
         v.Children.Add(res);
 
@@ -12883,7 +12980,7 @@ sealed class ViewWin : Window, ISessionListener
             QSet q = Active;
             sync = true;
             where.Text = (homeKnown ? (atHome ? "Набор «Дома»" : "Набор «В дороге»") : "Набор…") + " · уровень «" + q.Name + "»";
-            res.Set(q.Res == 0 || q.Res == 1 ? q.Res.ToString() : q.Res >= 1080 ? "1080" : "720");
+            res.Set(q.Res.ToString());
             int mf = maxFps, f = Math.Min(q.Fps, mf);
             fps.Maximum = mf; fps.Value = f;
             fpsT.Text = "Кадров в секунду: " + f + (f >= mf ? " (столько даёт монитор)" : "");
@@ -12955,25 +13052,42 @@ sealed class ViewWin : Window, ISessionListener
                 if (s == null) continue;
                 // Первым делом в сеансе — /stat: дома ли ноутбук (какой набор) и
                 // сколько кадров даёт монитор компьютера.
+                int epoch;
+                lock (qLock) epoch = qualityEpoch;
                 if (!homeKnown)
                 {
+                    bool isHome = false;
                     try
                     {
                         Dictionary<string, object> st = Api.Stat(s.Url, tok);
                         // Ответ с пропуском — отсюда, а не из поиска, берутся свежие
                         // адреса компьютера (docs\poisk.md). Прежний их не даёт.
                         store.Readdr(pc, Js.Str(st, "lanurl", ""), Js.Str(st, "homeurl", ""));
-                        atHome = Js.Num(st, "athome", 0) == 1;
+                        isHome = Js.Num(st, "athome", 0) == 1;
                         maxFps = (int)Math.Max(30, Js.Num(st, "maxfps", 60));
                         advStat = st;
                     }
                     catch (Exception e) { Diag.Rare("stat", "качество: /stat не ответил — " + e.Message + " (набор «В дороге»)"); }
-                    homeKnown = true;
-                    try { Dispatcher.BeginInvoke(new Action(ApplyLocal)); } catch { }
+                    bool persist;
+                    lock (qLock)
+                    {
+                        if (epoch != qualityEpoch || s != ses) continue;
+                        atHome = isHome;
+                        homeKnown = true;
+                        persist = pendingQuality != null;
+                        if (persist) { PutQuality(pendingQuality); pendingQuality = null; }
+                    }
+                    try { Dispatcher.BeginInvoke(new Action(delegate { if (persist) store.Save(); ApplyLocal(); })); } catch { }
                 }
-                QSet q = Active;
-                bool pick = qPick;
-                qPick = false;
+                QSet q;
+                bool pick;
+                lock (qLock)
+                {
+                    if (epoch != qualityEpoch || s != ses || !homeKnown) continue;
+                    q = atHome ? qHome : qRoad;
+                    pick = qPick;
+                    qPick = false;
+                }
                 // В журнал — только когда выбор сменился: после каждого
                 // переподключения он уходит заново, и строки были бы одинаковые.
                 string qs = (atHome ? "набор «Дома»" : "набор «В дороге»") + ", уровень «" + q.Name + "»: " + q.Kbps + " кбит/с, "
@@ -13226,9 +13340,8 @@ sealed class ViewWin : Window, ISessionListener
     // раз в 10 с пачка уходит на компьютер. Свои «прошлые» значения — статистика
     // на экране считает свои.
     readonly DiagSend diag = new DiagSend();
-    long dT, dDec, dFrames, dBytes, dPk, dShown, dUnder, dTrims, dFlush, dReset;
+    long dT, dDec, dFrames, dBytes, dPk, dShown, dUnder, dTrims, dFlush, dReset, dSkip, dReplace;
     int dStalls;
-    string winBuild;
 
     void DiagSecond(long now)
     {
@@ -13239,6 +13352,7 @@ sealed class ViewWin : Window, ISessionListener
         AudioOut o = s != null ? s.Out : null;
         long fr = v != null ? v.Frames : 0, by = v != null ? v.Bytes : 0, pk = a != null ? a.Packets : 0;
         long dec = p.Decoded, shown = ui.FramesShown, rs = p.Resets;
+        long skipped = Interlocked.Read(ref p.Skipped), replaced = Interlocked.Read(ref p.Pres.Dropped);
         long un = o != null ? o.Underruns : 0, tr = o != null ? o.Trims : 0, fl = o != null ? o.Flushes : 0;
         if (dT > 0)
         {
@@ -13250,7 +13364,9 @@ sealed class ViewWin : Window, ISessionListener
             if (v != null) { b.Append(" пауза≤").Append(v.GapMax); v.GapMax = 0; }
             if (rs > dReset) b.Append(" СБРОС декодера");
             if (v != null && v.Stalls != dStalls) b.Append(" СТОРОЖ: видеоканал переоткрыт, кадров не было");
-            b.Append(' ').Append(p.TilesMode ? "jpeg" : p.Codec);
+            b.Append(p.TilesMode ? " jpeg" : string.Equals(p.Codec, "AV1", StringComparison.OrdinalIgnoreCase) ? " av1" : " h264");
+            if (skipped > dSkip) b.Append(" пропущено ").Append(skipped - dSkip);
+            if (replaced > dReplace) b.Append(" заменено ").Append(replaced - dReplace);
             if (pacer != null && pacer.SmoothMs > 0) b.Append(" плавн ").Append(pacer.SmoothMs).Append("мс");
             if (a != null)
             {
@@ -13262,7 +13378,7 @@ sealed class ViewWin : Window, ISessionListener
                     if (tr > dTrims) b.Append(" подрезано ").Append(tr - dTrims);
                     if (fl > dFlush) b.Append(" СБРОС очереди");
                 }
-                else if (s != null && s.Error.Length > 0) b.Append(" — ").Append(s.Error);
+                else if (s != null && s.Error.Length > 0) b.Append(" ошибка звука");
                 if (s != null && s.Mute) b.Append(" заглушён");
             }
             else b.Append(" | звук выкл");
@@ -13271,16 +13387,12 @@ sealed class ViewWin : Window, ISessionListener
             diag.Add(b.ToString());
             if (ses != null)
             {
-                if (winBuild == null)
-                {
-                    try { winBuild = Convert.ToString(Microsoft.Win32.Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuild", "?")); }
-                    catch { winBuild = "?"; }
-                }
-                diag.MaybeSend(ses.Url, ses.Token, "Windows, сборка " + winBuild + ", ноутбук " + Program.Version
-                               + ", качество «" + Active.Name + "» (" + (atHome ? "дома" : "в дороге") + ", " + Active.Save() + "), декодер " + (p.DecName.Length > 0 ? p.DecName : "—")
-                               + ", вывод " + (ui.GpuOn ? "Direct3D" : "WPF"));
+                diag.MaybeSend(ses.Url, ses.Token, "Windows " + Program.Version
+                               + ", профиль " + Active.Preset + ", " + (atHome ? "дома" : "в дороге")
+                               + ", " + Active.Save() + ", вывод " + (ui.GpuOn ? "Direct3D" : "WPF"));
             }
         }
+        dSkip = skipped; dReplace = replaced;
         dT = now; dFrames = fr; dBytes = by; dPk = pk; dDec = dec; dShown = shown; dReset = rs;
         if (v != null) dStalls = v.Stalls;
         dUnder = un; dTrims = tr; dFlush = fl;
@@ -13899,7 +14011,7 @@ static class Program
 {
     // Номер версии живёт только здесь: СОБРАТЬ.bat берёт его отсюда для
     // ryadom-pc.json, а по json программа на ноутбуке узнаёт, что пора обновиться.
-    public const int Version = 47;
+    public const int Version = 48;
     internal static bool InHost;
 
     /// Куда класть записку о подмене (Upd) и журнал окна просмотра. null — к настройкам.

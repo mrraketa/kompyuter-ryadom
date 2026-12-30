@@ -23,6 +23,17 @@ class BotCheck
         {
             Core.Test = true;
             // Образцы старых записей очищаются и без доступа к прежним пропускам.
+            string metrics = Diag.Metrics("# private error\n09:41:22 Wi-Fi | видео 60/60/60к/с 60000кбит/с пауза≤18 h264 private\n" +
+                "09:41:23 | видео 60/59к/с 2000кбит/с | звук выкл\n" +
+                "09:41:24 | видео 60/59/58к/с 6000кбит/с av1 | запрос→кадр 22мс\n");
+            Check(metrics.Contains("60/60/60к/с 60000кбит/с") && metrics.Contains("60/59к/с 2000кбит/с") &&
+                  metrics.Contains("запрос→кадр 22мс") && !metrics.Contains("private") && !metrics.Contains("error"),
+                  "stream diagnostics retain measurements only");
+            Check(Diag.Metrics("private\nвидео sample\n").Length == 0, "no diagnostic free text");
+            Check(Enc.Game60(true, true, 60, 60000) && !Enc.Game60(true, false, 60, 60000) &&
+                  !Enc.Game60(false, true, 60, 60000) && !Enc.Game60(true, true, 90, 60000) &&
+                  Enc.LimitSpikes(true, true, true, true, false) && !Enc.LimitSpikes(true, false, true, true, false),
+                  "game profile activation and fallback");
             string sample = Jr.Scrub("H.264 60 fps\r\nAuthorization: Bearer old-bearer\r\n" +
                 "Cookie: sample=old-cookie\r\nhttps://example.invalid/#token=old-fragment\r\n" +
                 Path.Combine(@"C:\", "Users", "Example User", "test.txt"));

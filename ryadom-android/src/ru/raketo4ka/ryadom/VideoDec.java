@@ -128,6 +128,7 @@ final class VideoDec {
     private long drainUntilNs;
     private long gapUntilNs, gapCooldownNs;
     private long lastRecvNs, protectUntil, shrinkAt;
+    private long lastFrameTs, scheduledNs;
     private static final int HOME_BURST_MS = 15;
     private int floorMs;
     volatile boolean homeAuto;
@@ -135,6 +136,7 @@ final class VideoDec {
     // После смены канала старый запас уже не описывает задержку новой сети.
     synchronized void resetTiming() {
         roadN = roadPos = smoothMs = 0;
+        scheduledNs = 0;
         gapUntilNs = gapCooldownNs = 0;
         drainUntilNs = lastRecvNs = protectUntil = shrinkAt = 0;
         floorMs = 0;
@@ -291,6 +293,8 @@ final class VideoDec {
         if (roadMode != m || f.recvNs < lastRecvNs || f.recvNs - lastRecvNs > 1_000_000_000L)
             resetTiming();
         roadMode = m;
+        int sourceGap = (int)(f.ts - lastFrameTs);
+        lastFrameTs = f.ts;
         long gapNs = f.recvNs - lastRecvNs;
         lastRecvNs = f.recvNs;
         boolean home = m == 0 && homeAuto;
@@ -356,7 +360,15 @@ final class VideoDec {
         int sh = Math.max(lo, Math.min(hi, p95 - base + 4));
         smoothMs = sh;
         long wait = (long) (base + sh - d) * 1000000L;
-        return wait > 0 ? f.recvNs + wait : now;
+        long deadline = wait > 0 ? f.recvNs + wait : now;
+        // p95 остаётся оценкой сети. Если после пачки он резко снизился,
+        // сжимаем только ещё не показанный хвост, сохраняя порядок меток.
+        if (m == 0 && scheduledNs > now && sourceGap > 0 && sourceGap <= 80) {
+            long minStep = (sourceGap - Math.min(8, sourceGap / 3)) * 1_000_000L;
+            deadline = Math.max(deadline, Math.min(f.recvNs + 150_000_000L, scheduledNs + minStep));
+        }
+        scheduledNs = deadline;
+        return deadline;
     }
 
     // В окне заменяется только один отсчёт. Сдвигаем лишь диапазон

@@ -71,6 +71,20 @@ public class TimingCheck {
         dec.homeAuto=false;
         step(33,32);
         if(dec.smoothMs!=4)throw new AssertionError("remote unaffected");
+        for (boolean home : new boolean[]{false,true}) {
+            dec.resetTiming();
+            dec.homeAuto = home;
+            long prev = Long.MIN_VALUE;
+            for(int i=-150;i<600;i++){
+                int gap = (i==12 || i==13) ? 33 : 17;
+                int extra = i<0 ? 0 : i<12 ? 55 : i==12 ? 25 : 0;
+                long wait = step(gap, 10+extra);
+                long deadline = ts + 10 + extra + wait;
+                if(deadline<=prev)throw new AssertionError("backwards "+i);
+                prev = deadline;
+            }
+            if(dec.smoothMs!=4)throw new AssertionError("did not recover");
+        }
         System.out.println("auto stable, spike, hold, reset and manual OK");
     }
 }

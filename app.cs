@@ -4814,9 +4814,10 @@ class MainWindow : Window
         swLbl.Foreground = T.SubText;
         castOn.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
         offTx.Visibility = on ? Visibility.Collapsed : Visibility.Visible;
-        offTx.Text = PhoneCast.Srv.LastError.Length > 0
+        offTx.Text = "В доверенной сети устройства могут войти без кода. В общей сети оставь доступ выключенным.\n" +
+            (PhoneCast.Srv.LastError.Length > 0
             ? "Не открылся: " + PhoneCast.Srv.LastError
-            : "Включи доступ, чтобы увидеть QR-код и адрес для подключения.";
+            : "После включения здесь появятся QR-код и адрес.");
 
         // Кабель воткнули уже после включения — пробрасываем порт сами,
         // иначе адрес localhost на телефоне остаётся мёртвым.
@@ -13250,6 +13251,7 @@ static class Enc
                 Kbps = Adapt ? Math.Min(kbps, KbpsWanted) : KbpsWanted; want = true;
                 currentCursor = requestedCursor;
                 Seq = 0; FirstKey = -1; lastKey = -1; Gen++;
+                outCur = 0; outRate = 0;
                 my = ++runGen;
                 for (int i = 0; i < Ring; i++) ring[i] = null;
             }
@@ -13406,7 +13408,16 @@ static class Enc
     const int QuietMs = 15000;
     static int probeWait = QuietMs;
     static bool probeOpen;
-    static volatile bool boundedWanted, boundedUnsupported;
+    static volatile bool boundedWanted, boundedUnsupported, game60;
+    // Явный профиль ноутбука. Запросы старых клиентов сохраняют обычный режим.
+    internal static bool Game60(bool requested, bool adapt, int fps, int kbps)
+    {
+        return requested && adapt && fps >= 50 && fps <= 60 && kbps <= 60000;
+    }
+    internal static bool LimitSpikes(bool nv, bool supported, bool adapt, bool game, bool reduced)
+    {
+        return nv && supported && adapt && (game || reduced);
+    }
     public static volatile bool BoundedActive;
     static int demandAt, demandLast;
     // Первая неудачная проба откладывает следующую на минуту, далее до пяти.
@@ -13438,12 +13449,18 @@ static class Enc
 
     public static void ApplyProfile(int kbps, int fps, int cq, int res, bool adapt)
     {
+        ApplyProfile(kbps, fps, cq, res, adapt, false);
+    }
+    public static void ApplyProfile(int kbps, int fps, int cq, int res, bool adapt, bool game)
+    {
+        game = Game60(game, adapt, fps, kbps);
         // Ручная настройка и смена скорости по ACK не должны обгонять друг друга.
         lock (tuneLk)
         {
-            bool changed = kbps != KbpsWanted || fps != Fps || cq != Cq || res != Res ||
+            bool changed = game60 != game || kbps != KbpsWanted || fps != Fps || cq != Cq || res != Res ||
                 (!adapt && (Kbps != kbps || (Adapt && (BoundedActive || boundedWanted))));
-            if (kbps != KbpsWanted || !adapt) Kbps = kbps;
+            if (kbps != KbpsWanted || !adapt || game60 != game) Kbps = kbps;
+            game60 = game;
             KbpsWanted = kbps; Fps = fps; Cq = cq; Res = res; Adapt = adapt;
             if (changed)
             {
@@ -13490,15 +13507,25 @@ static class Enc
     }
 
     // Сколько кодер реально выдаёт, кбит/с, — за последнюю полную секунду.
-    static long outCur, outPrev;
-    static int outAt;
+    static long outCur;
+    static volatile int outAt, outRate;
     static void NoteOut(int bytes)
     {
         int now = Tk.Now;
-        if (now - outAt >= 1000) { outPrev = (now - outAt < 2000) ? outCur : 0; outCur = 0; outAt = now; }
+        if (outCur == 0) outAt = now;
+        uint elapsed = unchecked((uint)(now - outAt));
+        if (elapsed >= 1000)
+        {
+            outRate = elapsed < 2000 ? (int)(outCur * 8 / elapsed) : 0;
+            outCur = 0;
+            outAt = now;
+        }
         outCur += bytes;
     }
-    public static int OutKbps { get { return (int)(outPrev * 8 / 1000); } }
+    public static int OutKbps
+    {
+        get { return unchecked((uint)(Tk.Now - outAt)) < 2000 ? outRate : 0; }
+    }
 
     // Восстанавливаем только при устойчивой выдаче. Одного тяжёлого ключевого
     // кадра после паузы мало. После неудачной пробы задержка растёт, даже
@@ -13525,9 +13552,10 @@ static class Enc
             if (demandAt == 0 || now - demandLast > 1500) demandAt = now;
             demandLast = now;
             int quiet = Math.Min(now - lastTune, Math.Min(now - lastBad, now - LastRestart));
+            // Проверяем успешность предыдущей пробы до применения увеличенной паузы.
+            if (probeOpen && unchecked((uint)(now - lastUp)) >= 30000) probeWait = QuietMs;
             int up = ProbeTarget(Kbps, KbpsWanted, quiet, probeWait, now - demandAt >= 1500);
             if (up <= Kbps) return;
-            if (probeOpen && unchecked((uint)(now - lastUp)) >= 30000) probeWait = QuietMs;
             probeOpen = true;
             lastTune = lastUp = now;
             demandAt = demandLast = 0;
@@ -13818,16 +13846,19 @@ static class Enc
         }
         else if (!gfx) grab = DesktopGrab(fr, area, cursor);
         if (Mine(my)) gfxActive = gfx;
-        int th = Res == 1 ? 0 : Res == 0 ? (mr < 1500 ? 720 : mr < 4000 ? 1080 : 0) : Res;
+        int th = Res;
+        if (th == 1) th = 0;
+        else if (th == 0) th = mr < 1500 ? 720 : mr < 4000 ? 1080 : game60 ? 1440 : 0;
         string dn = "";
         OutW = sw0; OutH = sh0;
         if (th > 0 && sh0 > th && sw0 > 0 && (encKind[idx] == "nvenc" || encKind[idx] == "cpu" || idx == GdiIndex))
         {
             OutH = th & ~1;
-            OutW = (int)((long)sw0 * OutH / sh0) & ~1;
+            OutW = Math.Max(2, (int)(((long)sw0 * OutH + (game60 ? sh0 : 0)) / sh0) & ~1);
             dn = OutW + ":" + OutH;
         }
-        bounded = boundedWanted && Adapt && !boundedUnsupported && encKind[idx] == "nvenc" && mr < KbpsWanted;
+        bounded = LimitSpikes(encKind[idx] == "nvenc", !boundedUnsupported, Adapt, game60,
+                              boundedWanted && mr < KbpsWanted);
         if (Mine(my)) BoundedActive = bounded;
         string args = "-hide_banner -loglevel error " + CaptureArgs(idx, grab, mr, cq, av1, fr, dn, bounded);
         bool framed = !raw && !av1 && (encKind[idx] == "nvenc" || encKind[idx] == "cpu" || idx == GdiIndex)
@@ -14396,10 +14427,10 @@ static class Qual
     public sealed class Set
     {
         public int Kbps, Fps, Cq, Res;
-        public bool Adapt = true;
+        public bool Adapt = true, Game;
         public bool Same(Set o)
         {
-            return o != null && o.Kbps == Kbps && o.Fps == Fps && o.Cq == Cq && o.Res == Res && o.Adapt == Adapt;
+            return o != null && o.Kbps == Kbps && o.Fps == Fps && o.Cq == Cq && o.Res == Res && o.Adapt == Adapt && o.Game == Game;
         }
     }
 
@@ -14453,7 +14484,7 @@ static class Qual
 
     static void Apply(Set s)
     {
-        Enc.ApplyProfile(s.Kbps, s.Fps, s.Cq, s.Res, s.Adapt);
+        Enc.ApplyProfile(s.Kbps, s.Fps, s.Cq, s.Res, s.Adapt, s.Game);
         Grab.Fps = Math.Max(5, Math.Min(60, s.Fps));
     }
 }
@@ -14463,6 +14494,46 @@ static class Qual
 // записей нет больше минуты, ПК свои цифры не копит.
 static class Diag
 {
+    // От старых клиентов приходят произвольные подписи и описания ошибок.
+    // Оставляем известные числовые показатели видео, сети и звука.
+    static readonly System.Text.RegularExpressions.Regex metric =
+        new System.Text.RegularExpressions.Regex(
+            @"(?:^|[ |])(?:видео [0-9]{1,4}/(?:[0-9]{1,4}/)?[0-9]{1,4}к/с [0-9]{1,7}кбит/с|" +
+            @"(?:пауза≤|запас |разброс |цель |плавн |пропущено |заменено |запрос→кадр |ПРОВАЛ×|подрезано |звук |проиграно |RTT )" +
+            @"[0-9]{1,9}(?:–[0-9]{1,9})?(?:мс|п/с)?|[0-9]{1,6}Мбит|[2456] ГГц|Wi-Fi|Ethernet|VPN|av1|h264|jpeg|H\.264|СБРОС декодера|СТОРОЖ:|СБРОС очереди|звук выкл|ошибка звука)(?=[ |]|$)",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant,
+            TimeSpan.FromMilliseconds(50));
+    internal static string Metrics(string body)
+    {
+        var result = new StringBuilder();
+        int count = 0;
+        foreach (string line in body.Split('\n'))
+        {
+            if (line.Length > 2048 || line.IndexOf("видео ", StringComparison.Ordinal) < 0) continue;
+            var row = new StringBuilder();
+            bool hasVideo = false;
+            try
+            {
+                foreach (System.Text.RegularExpressions.Match part in metric.Matches(line))
+                {
+                    string field = part.Value.Trim(' ', '|');
+                    if (field.StartsWith("видео ", StringComparison.OrdinalIgnoreCase)) hasVideo = true;
+                    row.Append(' ').Append(field);
+                    if (row.Length >= 768) break;
+                }
+            }
+            catch (System.Text.RegularExpressions.RegexMatchTimeoutException) { continue; }
+            if (!hasVideo) continue;
+            DateTime clock;
+            if (line.Length >= 9 && line[8] == ' ' && DateTime.TryParseExact(line.Substring(0, 8), "HH:mm:ss",
+                System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out clock))
+                result.Append(line, 0, 8);
+            result.Append(row).Append("\r\n");
+            if (++count >= 120) break;
+        }
+        return result.ToString();
+    }
+
     static readonly object lk = new object();
     static readonly Queue<string> pc = new Queue<string>();
     static int lastPost = Tk.Now - 600000;
@@ -14501,7 +14572,7 @@ static class Diag
             int was;
             if (lastBy.TryGetValue(key, out was) && Tk.Now - was < MinGapMs)
             {
-                Jr.Rare("diag:часто", 600000, "запись проверки: " + ip + " шлёт чаще раза в 5 с — лишнее не пишу");
+                Jr.Rare("diag:часто", 600000, "запись проверки: пакет чаще раза в 5 с — лишнее не пишу");
                 return;
             }
             if (lastBy.Count > 200) lastBy.Clear();
@@ -14519,9 +14590,8 @@ static class Diag
             }
         }
         StringBuilder sb = new StringBuilder();
-        sb.Append("== ").Append(DateTime.Now.ToString("HH:mm:ss")).Append("  ")
-          .Append(dev.Length > 0 ? dev : "?").Append("  с ").Append(ip).Append("\r\n");
-        foreach (string ln in body.TrimEnd().Split('\n')) sb.Append(ln).Append("\r\n");
+        sb.Append("== ").Append(DateTime.Now.ToString("HH:mm:ss")).Append("\r\n");
+        sb.Append(Metrics(body));
         if (mine.Length > 0)
         {
             sb.Append("-- ПК\r\n");
@@ -14582,7 +14652,7 @@ static class Diag
                 " звук " + (Snd.Clients > 0 ? Snd.PktSec : 0) + "п/с выброшено " + (lost - sLost) + " запись≤" + wm + "мс" +
                 " | видео " + Enc.RealFps + "/" + Grab.SentFps + "к/с " + Enc.OutKbps + "кбит/с потолок " + Enc.Kbps +
                 " задержка " + Grab.SendMs + " дорога " + Grab.NetMs + " возраст≤" + Enc.AgeMax +
-                " " + (Enc.Av1Now ? "av1" : "h264") + " | " + Enc.WhoList();
+                " " + (Enc.Av1Now ? "av1" : "h264");
             sLost = lost;
             lock (lk)
             {
@@ -16749,9 +16819,14 @@ static class Grab
 
     public static void Feed(int rtt)
     {
+        int ackNow = Tk.Now;
+        uint elapsedAck = unchecked((uint)(ackNow - ackSec));
+        if (elapsedAck >= 1000)
+        {
+            SentFps = elapsedAck < 2000 ? (int)((ackCount * 1000L + elapsedAck / 2) / elapsedAck) : 0;
+            ackCount = 0; ackSec = ackNow;
+        }
         ackCount++;
-        if (Tk.Now - ackSec >= 1000)
-        { SentFps = ackCount; ackCount = 0; ackSec = Tk.Now; }
         if (rtt < floorMs) floorMs = rtt; else floorMs++;
         if (floorMs < 1) floorMs = 1;
         SendMs = (SendMs * 2 + rtt) / 3;
@@ -19036,6 +19111,7 @@ static class Srv
                     int rs = q.ContainsKey("res") ? I(q, "res", 1) : 1;
                     want.Res = rs == 0 || rs == 1 ? rs : Math.Max(360, Math.Min(2160, rs));
                     want.Adapt = I(q, "adapt", 1) != 0;
+                    want.Game = Enc.Game60(I(q, "game60", 0) == 1, want.Adapt, want.Fps, want.Kbps);
                     Qual.Want(curTok, want, I(q, "pick", 0) == 1);
                 }
                 if (q.ContainsKey("view"))
@@ -20119,14 +20195,14 @@ f.addEventListener('input',chk);chk();
                     int win = fps * (Math.Max(road, rtt) + 300) / 1000 + 4;
                     if (win > 120) win = 120;
                     se.win = win; Win = win;
-                    // Укороченное окно только при подтверждённом заторе и
+                    // Укороченное окно при ограничении всплесков и
                     // ровном кодировании. Для высокого RTT сохраняем запас BDP.
                     int reserve = Enc.BoundedActive && road < 80 ? Math.Min(250, 115 + allow) : 250;
                     long cap = Math.Max(65536L, (long)Enc.Kbps * (road + reserve) / 8);
                     // Пустой полёт — кадр уходит всегда, каким бы тяжёлым он ни был:
                     // опорный кадр больше любого потолка, и иначе он не ушёл бы никогда.
                     int fresh = se.inFlight - se.stale;
-                    byBytes = fresh > 0 && se.inBytes + u.Data.Length + 14 > cap;
+                    byBytes = fresh > 0 && se.inBytes + u.Data.Length + msg.Length > cap;
                     full = fresh >= win || byBytes;
                     ackGap = se.inFlight > 0 ? now - se.lastAck : 0;
                 }
@@ -20165,7 +20241,7 @@ f.addEventListener('input',chk);chk();
                     // пустом канале (круг 300 мс, 60 кадров) читалась как затор, и
                     // битрейт за пять секунд падал с 6 до 0,5 Мбит/с.
                     bool link = byBytes || netQ > lim - baseLimit / 2;
-                    if (!grace && !stalled && link && now - se.badSince >= (quick ? 155 : 200))
+                    if (!grace && !stalled && link && now - Enc.LastRestart >= 2000 && now - se.badSince >= (quick ? 155 : 200))
                     {
                         int bw;
                         lock (se.wlk)
@@ -29392,7 +29468,10 @@ static class Bot
     // пропуска в журнал не пишутся, а что на них похоже — закрыто (Jr.Scrub).
     static void DoLog()
     {
-        byte[] data = new UTF8Encoding(false).GetBytes(Jr.ForPeople(300 * 1024));
+        bool filtered;
+        string report = Jr.ForPeople(300 * 1024, out filtered);
+        if (!filtered) { Say("Не удалось скрыть личные данные. Журнал не отправлен."); return; }
+        byte[] data = new UTF8Encoding(false).GetBytes(report);
         if (data.Length == 0) { Say("Журнал пока пуст."); return; }
         string e = SendBytes(data, "log-" + DateTime.Now.ToString("yyyyMMdd-HHmm") + ".txt", "text/plain",
                              "Журнал программы на " + Core.PcName + ": запуски, сбои, входы, связь. " +
@@ -32868,11 +32947,17 @@ static class Jr
     // всё, что похоже на код или пропуск, перед показом закрываем.
     public static string ForPeople(int bytes)
     {
+        bool filtered;
+        return ForPeople(bytes, out filtered);
+    }
+
+    public static string ForPeople(int bytes, out bool filtered)
+    {
         StringBuilder b = new StringBuilder();
         b.Append(TailText(StartFile, bytes));
         string cr = TailText(Path.Combine(Dir, "crash.txt"), bytes / 3);
         if (cr.Length > 0) b.Append("\r\n\r\n======== crash.txt (последнее) ========\r\n").Append(cr);
-        return Scrub(b.ToString());
+        return Scrub(b.ToString(), out filtered);
     }
 
     static string TailText(string file, int bytes)
@@ -32908,8 +32993,9 @@ static class Jr
             System.Text.RegularExpressions.RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
     }
     // Запись на диск не обращается к хранилищу пропусков и его блокировкам.
-    static string CleanFields(string s)
+    static string CleanFields(string s, out bool filtered)
     {
+        filtered = true;
         try
         {
             s = Hide(s, @"(вход: логин и пароль заданы) \(логин «[^\r\n]*", "$1");
@@ -32921,10 +33007,11 @@ static class Jr
             s = Hide(s, @"(\b[a-z]:[\\/]Users[\\/])[^\\/\r\n]+", "$1•••");
             return s;
         }
-        catch { return "[Запись скрыта]" + (s.EndsWith("\n") ? "\r\n" : ""); }
+        catch { filtered = false; return "[Запись скрыта]" + (s.EndsWith("\n") ? "\r\n" : ""); }
     }
-    public static string Scrub(string s)
+    static string Scrub(string s, out bool filtered)
     {
+        filtered = true;
         if (String.IsNullOrEmpty(s)) return "";
         try
         {
@@ -32937,9 +33024,15 @@ static class Jr
                 values.Sort((a, b) => b.Length.CompareTo(a.Length));
                 foreach (string x in values) s = s.Replace(x, "•••");
             }
-            return CleanFields(s);
+            return CleanFields(s, out filtered);
         }
-        catch { return "Не удалось скрыть личные данные. Журнал не выгружен."; }
+        catch { filtered = false; return "Не удалось скрыть личные данные. Журнал не выгружен."; }
+    }
+
+    public static string Scrub(string s)
+    {
+        bool filtered;
+        return Scrub(s, out filtered);
     }
 
     // Строка выхода — одна на процесс: Quit, конец сеанса Windows и ProcessExit
@@ -32963,7 +33056,8 @@ static class Jr
     static void Add(string file, string text)
     {
         if (WaitForPrivateDir) return;
-        text = CleanFields(text);
+        bool filtered;
+        text = CleanFields(text, out filtered);
         lock (lk)
         {
             // В один файл пишут две копии почти разом (уходящая и подменяющая):
@@ -35008,7 +35102,7 @@ static class Upd
 
     // Номер этой версии. Поднимать при каждой выкладке: tools\podpisat.ps1 берёт
     // его отсюда и номер не больше прошлого подписанного не подписывает.
-    public const int Version = 91;
+    public const int Version = 92;
 
     static bool Verify(byte[] data, byte[] sg, string pub)
     {
@@ -35316,6 +35410,29 @@ static class Upd
     public static volatile string News = "";
     static volatile int readyVersion;
     static int checking, nextCheck, idleSince, busyCheckAt;
+    static long stagedStamp;
+    static int lastProbe;
+    static bool probeStarted;
+
+    // Полный подписанный пакет в update только будит обычную проверку GitHub.
+    // Никаких запусков по имени файла. Канал, проверка подписи и откат прежние.
+    static bool NewPackage(int now)
+    {
+        if (probeStarted && unchecked((uint)(now - lastProbe)) < 30000) return false;
+        lastProbe = now;
+        probeStarted = true;
+        try
+        {
+            string exe = NewExe;
+            if (!File.Exists(exe) || !File.Exists(exe + ".man") || !File.Exists(exe + ".sig")) return false;
+            long stamp = File.GetLastWriteTimeUtc(exe + ".man").Ticks;
+            if (stamp == stagedStamp) return false;
+            stagedStamp = stamp;
+            // Не мешаем начальной проверке, ожиданию повтора и откату.
+            return nextCheck - now > 30 * 60000;
+        }
+        catch { return false; }
+    }
     public static bool Checking { get { return Interlocked.CompareExchange(ref checking, 0, 0) != 0; } }
     public static bool CanFetch { get { return !Core.Shot && !Core.Test && !Vstraivanie.Rezhim; } }
     public static void Schedule()
@@ -35385,6 +35502,7 @@ static class Upd
     public static void Tick(bool hidden, Func<bool> inUse)
     {
         if (!CanFetch || !Auto || LocalOnly) return;
+        if (!Checking && readyVersion == 0 && NewPackage(Tk.Now)) nextCheck = Tk.Now;
         if (!Checking && Tk.Now - nextCheck >= 0)
         {
             // Не начинаем загрузку одновременно со стартом трансляции. Долгий просмотр
