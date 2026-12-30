@@ -1816,6 +1816,7 @@ sealed class QSet
         QSet q = new QSet();
         q.Preset = i;
         q.Game = i == Q.Game;
+        if (q.Game) q.Codec = 2; // H.264 keeps 60 fps viable if the GPU decoder falls behind.
         q.Kbps = Q.Vals[i][0]; q.Fps = Q.Vals[i][1]; q.Cq = Q.Vals[i][2];
         // Скромные уровни — для неровной сети: разрешение подстраивается, кадры выравниваются.
         bool low = i <= 1;
@@ -14011,7 +14012,7 @@ static class Program
 {
     // Номер версии живёт только здесь: СОБРАТЬ.bat берёт его отсюда для
     // ryadom-pc.json, а по json программа на ноутбуке узнаёт, что пора обновиться.
-    public const int Version = 48;
+    public const int Version = 49;
     internal static bool InHost;
 
     /// Куда класть записку о подмене (Upd) и журнал окна просмотра. null — к настройкам.
