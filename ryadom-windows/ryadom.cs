@@ -4506,17 +4506,24 @@ sealed class Store
             }
         // Пропуска от прежней версии лежат открытым текстом — один раз переписать
         // файл зашифрованными (КН-3).
-        if (plain) Save();
+        if (plain) SaveCopies(true);
     }
 
-    public void Save()
+    public void Save() { SaveCopies(false); }
+
+    // При удалении и переносе старых пропусков нельзя оставлять предыдущий
+    // список в копии, из которой клиент автоматически восстанавливается.
+    bool refreshBackup;
+    bool SaveCopies(bool forget)
     {
-        if (file == null) return;
-        if (hold) { Diag.Rare("настройки запись", "настройки: не сохраняю — settings.json при запуске не прочитался, затирать его не буду"); return; }
+        if (file == null) return true;
+        if (hold) { Diag.Rare("настройки запись", "настройки: не сохраняю — settings.json при запуске не прочитался, затирать его не буду"); return false; }
         lock (lk)
         {
+            string tmp = file + "." + Guid.NewGuid().ToString("N") + ".new";
             try
             {
+                refreshBackup |= forget;
                 Directory.CreateDirectory(System.IO.Path.GetDirectoryName(file));
                 List<object> l = new List<object>();
                 foreach (Pc p in pcs) l.Add(p.ToMap());
@@ -4533,13 +4540,32 @@ sealed class Store
                 if (QHome.Length > 0) m["qhome"] = QHome;
                 if (QRoad.Length > 0) m["qroad"] = QRoad;
                 // Сначала во временный файл: оборвись запись посередине — список не пропадёт.
-                // Прежний файл остаётся settings.bak.json (Н-9).
-                string tmp = file + ".new";
-                File.WriteAllText(tmp, Js.Write(m), new UTF8Encoding(false));
-                if (File.Exists(file)) File.Replace(tmp, file, Bak);
+                string json = Js.Write(m);
+                File.WriteAllText(tmp, json, new UTF8Encoding(false));
+                if (refreshBackup)
+                {
+                    // Сначала резервная копия. Если она занята, основной файл
+                    // остаётся на месте, а в окне можно повторить удаление.
+                    string alt = tmp + ".bak";
+                    try
+                    {
+                        File.WriteAllText(alt, json, new UTF8Encoding(false));
+                        if (File.Exists(Bak)) File.Replace(alt, Bak, null);
+                        else File.Move(alt, Bak);
+                    }
+                    finally { try { File.Delete(alt); } catch { } }
+                }
+                if (File.Exists(file)) File.Replace(tmp, file, refreshBackup ? null : Bak);
                 else File.Move(tmp, file);
+                refreshBackup = false;
+                return true;
             }
-            catch (Exception e) { Diag.Rare("настройки запись", "настройки: settings.json не записался — " + e.Message); }
+            catch (Exception e)
+            {
+                try { File.Delete(tmp); } catch { }
+                Diag.Rare("настройки запись", "настройки: settings.json не записался — " + e.GetType().Name);
+                return false;
+            }
         }
     }
 
@@ -4588,17 +4614,42 @@ sealed class Store
         return hit;
     }
 
-    public void Remove(Pc x)
+    // Если пользователь удалил запись или сбросил вход, фоновый ответ
+    // старого запроса уже не может создать её снова, даже по тому же адресу.
+    long loginEpoch;
+    public long LoginEpoch { get { lock (lk) return loginEpoch; } }
+    public bool PutDelayed(Pc n, Pc into, long epoch)
     {
-        lock (lk) pcs.Remove(x);
-        Save();
+        lock (lk)
+        {
+            if (epoch != loginEpoch || (into != null && !pcs.Contains(into))) return false;
+            Put(n, into);
+            return true;
+        }
+    }
+
+    public bool Remove(Pc x)
+    {
+        lock (lk)
+        {
+            int i = pcs.IndexOf(x);
+            if (i < 0) return true;
+            pcs.RemoveAt(i);
+            if (SaveCopies(true)) { loginEpoch++; return true; }
+            pcs.Insert(i, x);
+            return false;
+        }
     }
 
     /// Пропуск больше не принимают — забываем его, но сам компьютер оставляем.
-    public void DropToken(Pc x)
+    public bool DropToken(Pc x)
     {
-        lock (lk) { x.Token = ""; x.Lost = false; x.Blob = ""; }
-        Save();
+        lock (lk)
+        {
+            loginEpoch++;
+            x.Token = ""; x.Lost = false; x.Blob = "";
+            return SaveCopies(true);
+        }
     }
 
     /// Компьютер подтвердил себя подписью: отныне ответ без подписи от его адреса
@@ -9602,8 +9653,9 @@ sealed class MainView : Grid
                     return;
                 }
                 back.Stop();
-                store.Remove(saved);
+                bool removed = store.Remove(saved);
                 Render();
+                if (!removed) ShowNote("Не удалось убрать компьютер. Проверь доступ к файлам настроек и повтори.", true);
             };
             Grid.SetColumn(rm, 2); g.Children.Add(rm);
         }
@@ -10011,6 +10063,7 @@ sealed class MainView : Grid
     {
         pinBusy = true;
         int seq = ++pinSeq;
+        long started = store.LoginEpoch;
         FrameworkElement at = page;
         if (pinErr != null) { pinErr.Foreground = T.SubText; pinErr.Text = "Проверяю…"; }
         string[] addrs = t.LoginAddresses(Addrs(t));
@@ -10068,7 +10121,7 @@ sealed class MainView : Grid
                     {
                         Pc np = t.ToPc(name, token);
                         np.Last = DateTime.UtcNow.Ticks / 10000;
-                        store.Put(np, t.Pc);
+                        if (seq != pinSeq || !store.PutDelayed(np, t.Pc, started)) return;
                         Diag.Log("вход по коду: пустил, но страницу кода уже закрыли — вход запомнил, не подключаюсь");
                         if (page == null) Render();
                     }
@@ -10204,6 +10257,7 @@ sealed class MainView : Grid
         pinBusy = true;
         redraw();
         int seq = ++pinSeq;
+        long started = store.LoginEpoch;
         FrameworkElement at = page;
         if (pinErr != null) { pinErr.Foreground = T.SubText; pinErr.Text = "Проверяю…"; }
         string[] addrs = t.LoginAddresses(Addrs(t));
@@ -10256,7 +10310,7 @@ sealed class MainView : Grid
                     {
                         Pc np = t.ToPc(name, token);
                         np.Last = DateTime.UtcNow.Ticks / 10000;
-                        store.Put(np, t.Pc);
+                        if (seq != pinSeq || !store.PutDelayed(np, t.Pc, started)) return;
                         Diag.Log("вход паролем: пустил, но страницу уже закрыли — вход запомнил, не подключаюсь");
                         if (page == null) Render();
                     }
@@ -10292,7 +10346,7 @@ sealed class MainView : Grid
     public void ShowAddr()
     {
         StackPanel v = PageBody("Адрес компьютера",
-            "Скопируй адрес с другого ПК из раздела «Доступ к этому ПК». Для входа через интернет используй постоянную ссылку.");
+            "Дома скопируй адрес с портом из «Доступ к этому ПК». Через интернет вставь полную ссылку с https://");
         Border box = new Border();
         box.Background = T.Card; box.BorderBrush = T.Line; box.BorderThickness = new Thickness(1);
         box.CornerRadius = new CornerRadius(10);
@@ -10882,8 +10936,9 @@ sealed class ViewerContent : Grid
                 // устройства, а не завёл вторую. Из дома NeedCode войдёт и без кода.
                 Target t = Target.Of(p);
                 Diag.Log("вход: «" + p.Name + "» больше не принимает сохранённый вход — спрашиваю код заново");
-                store.DropToken(p);
-                view.NeedCode(t, "Сохранённый вход больше не действует — введи код ещё раз.");
+                bool cleared = store.DropToken(p);
+                view.NeedCode(t, cleared ? "Сохранённый вход больше не действует — введи код ещё раз." :
+                    "Пропуск отклонён. Не удалось обновить файлы настроек. Введи код ещё раз.");
             }
             else if (!view.PageOpen) view.Render();
             // Вернулись к списку — самое время для скачанной в просмотре версии.
@@ -13844,7 +13899,7 @@ static class Program
 {
     // Номер версии живёт только здесь: СОБРАТЬ.bat берёт его отсюда для
     // ryadom-pc.json, а по json программа на ноутбуке узнаёт, что пора обновиться.
-    public const int Version = 46;
+    public const int Version = 47;
     internal static bool InHost;
 
     /// Куда класть записку о подмене (Upd) и журнал окна просмотра. null — к настройкам.

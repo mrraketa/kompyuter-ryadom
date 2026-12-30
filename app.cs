@@ -8668,7 +8668,7 @@ class LogWindow : MenuWindow
         grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         var header = new StackPanel();
         if (!Embedded) header.Children.Add(UI.Tx("Журнал программы", T.Title, T.Text, true));
-        header.Children.Add(PcMenu.Description("Новые записи внизу. Можно скопировать весь текст в окне или выделить нужные строки."));
+        header.Children.Add(PcMenu.Description("Перед отправкой проверь адреса и названия устройств. Скопируй только строки за время сбоя."));
         header.Margin = new Thickness(0, 0, 16, 0);
         grid.Children.Add(PcMenu.Pair(header, PcMenu.Button("Обновить", false, Reload)));
         entries = new TextBox {
@@ -19080,7 +19080,7 @@ static class Srv
                     "\"orientation\":\"any\"," +
                     "\"background_color\":\"#0d0e10\",\"theme_color\":\"#0d0e10\"}");
                 byte[] mh = Encoding.ASCII.GetBytes(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/manifest+json; charset=utf-8\r\n" +
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/manifest+json; charset=utf-8\r\nCache-Control: no-store\r\n" +
                     "Content-Length: " + mb.Length + "\r\nConnection: close\r\n\r\n");
                 ns.Write(mh, 0, mh.Length);
                 ns.Write(mb, 0, mb.Length);
@@ -22610,7 +22610,7 @@ if(!window.isSecureContext && typeof window.VideoDecoder==='undefined'){
       '<a id=homeurl style=""color:#8cc4ff;font-weight:600""></a></p>'+
       '<p>Код спросит один раз. Работает и дома, и из любого другого места.</p>';
     var homeLink=document.getElementById('homeurl');
-    homeLink.href=HOME; homeLink.textContent=HOME;
+    homeLink.rel='noreferrer'; homeLink.href=HOME; homeLink.textContent=HOME;
     wn.style.display='block';
     setTimeout(function(){tip('Есть адрес получше — нажми «Ещё»');},1500);
   } else {
@@ -29333,22 +29333,13 @@ static class Bot
         }
         catch (WebException ex)
         {
-            string why = ex.Message;
-            try
-            {
-                if (ex.Response != null)
-                    using (StreamReader sr = new StreamReader(ex.Response.GetResponseStream(), Encoding.UTF8))
-                    {
-                        string js = sr.ReadToEnd();
-                        Dictionary<string, object> d = new System.Web.Script.Serialization.JavaScriptSerializer()
-                            .DeserializeObject(js) as Dictionary<string, object>;
-                        if (Str(d, "description").Length > 0) why = Str(d, "description");
-                    }
-            }
-            catch { }
-            return "Не получилось отправить " + whom + ": " + why;
+            // URL запроса и произвольный текст ответа не пересылаем в чат и в журнал.
+            var response = ex.Response as HttpWebResponse;
+            string status = response == null ? ex.Status.ToString() : "HTTP " + (int)response.StatusCode;
+            if (ex.Response != null) try { ex.Response.Close(); } catch { }
+            return "Не получилось отправить " + whom + " (" + status + ").";
         }
-        catch (Exception ex) { return "Не получилось отправить " + whom + ": " + ex.Message; }
+        catch (Exception ex) { return "Не получилось отправить " + whom + " (" + ex.GetType().Name + ")."; }
     }
 
     // Тело multipart/form-data собираем руками: в четвёртом .NET готового
@@ -29405,7 +29396,7 @@ static class Bot
         if (data.Length == 0) { Say("Журнал пока пуст."); return; }
         string e = SendBytes(data, "log-" + DateTime.Now.ToString("yyyyMMdd-HHmm") + ".txt", "text/plain",
                              "Журнал программы на " + Core.PcName + ": запуски, сбои, входы, связь. " +
-                             "Кодов и пропусков в нём нет — его можно переслать.", true, "журнал");
+                             "Перед пересылкой проверь адреса, названия устройств и личные данные.", true, "журнал");
         Jr.Line("бот: журнал по кнопке — " + (e.Length == 0 ? "отправлен" : e) + " (" + data.Length / 1024 + " КБ)");
         if (e.Length > 0) Say(e);
     }
@@ -32897,7 +32888,7 @@ static class Jr
                 while (got < b.Length && (n = fs.Read(b, got, b.Length - got)) > 0) got += n;
                 string s = Encoding.UTF8.GetString(b, 0, got);
                 // Начало с середины строки отрезаем.
-                if (from > 0) { int nl = s.IndexOf('\n'); if (nl >= 0) s = s.Substring(nl + 1); }
+                if (from > 0) { int nl = s.IndexOf('\n'); if (nl < 0) return ""; s = s.Substring(nl + 1); }
                 return s;
             }
         }
@@ -32908,18 +32899,47 @@ static class Jr
     // со входом (t=, once=, pin=, p=…) — тоже. Пароля входа программа не знает вовсе:
     // он живёт только в теле одного запроса.
     public static Func<List<string>> Secrets;
+    // Чистим видимый журнал и копии для отправки, включая записи предыдущих запусков.
+    // Тайм-аут или сбой получения секретов не должен возвращать исходный текст.
+    static string Hide(string s, string pattern, string replacement)
+    {
+        return System.Text.RegularExpressions.Regex.Replace(s, pattern, replacement,
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase |
+            System.Text.RegularExpressions.RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
+    }
+    // Запись на диск не обращается к хранилищу пропусков и его блокировкам.
+    static string CleanFields(string s)
+    {
+        try
+        {
+            s = Hide(s, @"(вход: логин и пароль заданы) \(логин «[^\r\n]*", "$1");
+            s = Hide(s, @"(\b(?:proxy-authorization|authorization|set-cookie|cookie)\s*:[ \t]*)[^\r\n]*", "$1•••");
+            s = Hide(s, @"(\b(?:https?|socks5|ssh)://)[^/\s?#@]+@", "$1•••@");
+            s = Hide(s, @"(\bapi\.telegram\.org/(?:file/)?bot)[^/\s?#]+", "$1•••");
+            s = Hide(s, @"((?:^|[?&#;\s])(?:t|tok|token|once|pin|code|p|pass|password|access_token|refresh_token|secret|api_key|k|key)=)[^&#;\s""']+", "$1•••");
+            s = Hide(s, @"(?<![\w.+%-])[\w.+%-]+@[\w.-]+\.[a-zа-я]{2,}\b", "•••");
+            s = Hide(s, @"(\b[a-z]:[\\/]Users[\\/])[^\\/\r\n]+", "$1•••");
+            return s;
+        }
+        catch { return "[Запись скрыта]" + (s.EndsWith("\n") ? "\r\n" : ""); }
+    }
     public static string Scrub(string s)
     {
-        // В старых версиях логин попадал в запись о задании пароля.
-        s = System.Text.RegularExpressions.Regex.Replace(s, @"(вход: логин и пароль заданы) \(логин «[^\r\n]*", "$1");
-        s = System.Text.RegularExpressions.Regex.Replace(s, @"([?&](t|tok|token|once|pin|code|p|pass|password)=)[^&\s""']+", "$1•••",
-                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-        List<string> sec = null;
-        try { if (Secrets != null) sec = Secrets(); } catch { }
-        if (sec != null)
-            foreach (string x in sec)
-                if (x != null && x.Length >= 6) s = s.Replace(x, "•••");
-        return s;
+        if (String.IsNullOrEmpty(s)) return "";
+        try
+        {
+            Func<List<string>> collect = Secrets;
+            List<string> sec = collect == null ? null : collect();
+            if (sec != null)
+            {
+                // Для значений с общим началом сначала скрываем самое длинное целиком.
+                var values = sec.FindAll(x => x != null && x.Length >= 6);
+                values.Sort((a, b) => b.Length.CompareTo(a.Length));
+                foreach (string x in values) s = s.Replace(x, "•••");
+            }
+            return CleanFields(s);
+        }
+        catch { return "Не удалось скрыть личные данные. Журнал не выгружен."; }
     }
 
     // Строка выхода — одна на процесс: Quit, конец сеанса Windows и ProcessExit
@@ -32943,6 +32963,7 @@ static class Jr
     static void Add(string file, string text)
     {
         if (WaitForPrivateDir) return;
+        text = CleanFields(text);
         lock (lk)
         {
             // В один файл пишут две копии почти разом (уходящая и подменяющая):
@@ -32969,9 +32990,12 @@ static class Jr
         FileInfo fi = new FileInfo(file);
         if (!fi.Exists || fi.Length <= 200 * 1024) return;
         byte[] all = File.ReadAllBytes(file);
+        if (all.Length <= 200 * 1024) return;  // другая копия могла уже сократить файл
         int from = all.Length - 100 * 1024;
         int nl = Array.IndexOf(all, (byte)'\n', from);
-        if (nl >= 0 && nl + 1 < all.Length) from = nl + 1;
+        // Не оставлять обрывок поля без названия, даже если вся последняя
+        // запись больше лимита или её ещё не успели завершить переводом строки.
+        from = nl < 0 ? all.Length : nl + 1;
         byte[] rest = new byte[all.Length - from];
         Buffer.BlockCopy(all, from, rest, 0, rest.Length);
         File.WriteAllBytes(file, rest);
@@ -34984,7 +35008,7 @@ static class Upd
 
     // Номер этой версии. Поднимать при каждой выкладке: tools\podpisat.ps1 берёт
     // его отсюда и номер не больше прошлого подписанного не подписывает.
-    public const int Version = 90;
+    public const int Version = 91;
 
     static bool Verify(byte[] data, byte[] sg, string pub)
     {

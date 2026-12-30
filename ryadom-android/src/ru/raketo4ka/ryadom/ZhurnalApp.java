@@ -9,9 +9,7 @@ import android.os.Build;
 import android.widget.TextView;
 
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.util.TimeZone;
 
 import ru.raketo4ka.ryadom.net.Zhurnal;
@@ -24,8 +22,6 @@ import ru.raketo4ka.ryadom.net.Zhurnal;
 final class ZhurnalApp {
     private ZhurnalApp() { }
 
-    /** Сколько показывать в окне: 2 МБ текста TextView листает тяжело, хвоста хватает. */
-    private static final int SHOW_CHARS = 60_000;
     private static boolean ready;
 
     /** Один раз на процесс; where — кто поднял процесс («список», «просмотр», «кабель»…). */
@@ -46,10 +42,10 @@ final class ZhurnalApp {
         });
     }
 
-    /** Окно с хвостом журнала: «Поделиться» — весь журнал файлом, «Закрыть». */
+    /** Окно с хвостом журнала: «Поделиться» — показанный фрагмент, «Закрыть». */
     static void show(Activity a) {
         Zhurnal.w("журнал открыт на экране");
-        String txt = Zhurnal.text(SHOW_CHARS);
+        String txt = Zhurnal.preview();
         TextView t = Ui.text(a, txt.isEmpty() ? "Журнал пока пуст" : txt, 12, Ui.TEXT, false);
         t.setTypeface(Typeface.MONOSPACE);
         t.setTextIsSelectable(true);
@@ -58,27 +54,24 @@ final class ZhurnalApp {
         t.setPadding(p, p, p, p);
         t.setBackground(Ui.round(Ui.BG, Ui.dp(a, 14)));
         MenuDialog dialog = new MenuDialog(a, R.drawable.ic_file_text, "Журнал")
-                .content(t).primary("Поделиться", () -> share(a)).close("Закрыть").open();
+                .content(t).primary("Поделиться", () -> { if (!txt.isEmpty()) share(a, txt); }).close("Закрыть").open();
         if (dialog != null) dialog.scrollToEnd();
     }
 
-    /**
-     * Весь журнал (старый и текущий файл) — одним файлом через ApkProvider, без новых
-     * разрешений: получатель читает его по разовому разрешению на адрес.
-     */
-    private static void share(Activity a) {
-        File f = new File(a.getCacheDir(), ApkProvider.LOG);
-        try (FileOutputStream out = new FileOutputStream(f)) {
-            out.write(Zhurnal.text(Integer.MAX_VALUE).getBytes(StandardCharsets.UTF_8));
+    // Разный адрес для каждой отправки. Старая ссылка не увидит свежие строки.
+    private static void share(Activity a, String shown) {
+        File f;
+        try {
+            f = Zhurnal.snapshot(a.getCacheDir(), shown);
         } catch (IOException | RuntimeException e) {
             Zhurnal.w("журнал: не удалось подготовить файл, чтобы поделиться", e);
             return;
         }
         Intent i = new Intent(Intent.ACTION_SEND);
         i.setType("text/plain");
-        i.putExtra(Intent.EXTRA_STREAM, ApkProvider.logUri());
+        i.putExtra(Intent.EXTRA_STREAM, ApkProvider.logUri(f.getName()));
         i.putExtra(Intent.EXTRA_SUBJECT, "Журнал «Компьютер рядом» " + Updater.myName(a));
-        i.setClipData(ClipData.newRawUri("", ApkProvider.logUri()));
+        i.setClipData(ClipData.newRawUri("", ApkProvider.logUri(f.getName())));
         i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         try {
             a.startActivity(Intent.createChooser(i, "Отправить журнал"));

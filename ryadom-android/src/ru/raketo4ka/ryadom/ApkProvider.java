@@ -10,36 +10,38 @@ import android.provider.OpenableColumns;
 
 import java.io.File;
 import java.io.FileNotFoundException;
+import ru.raketo4ka.ryadom.net.Zhurnal;
 
 /**
- * Отдаёт из getCacheDir() два файла и больше ничего: установщику — скачанное обновление
+ * Отдаёт из getCacheDir() только файлы двух видов: установщику — скачанное обновление
  * (content://ru.raketo4ka.ryadom.apk/update.apk), получателю «Поделиться» — копию журнала
- * (…/zhurnal.txt, ZhurnalApp.share). Только чтение; доступ получатель берёт разовым
+ * (…/report-….txt, ZhurnalApp.share). Только чтение; доступ получатель берёт разовым
  * разрешением FLAG_GRANT_READ_URI_PERMISSION, сам провайдер наружу закрыт.
  */
 public final class ApkProvider extends ContentProvider {
     static final String AUTH = "ru.raketo4ka.ryadom.apk";
     static final String NAME = "update.apk";
     static final String MIME = "application/vnd.android.package-archive";
-    static final String LOG = "zhurnal.txt";
 
     static Uri uri() { return Uri.parse("content://" + AUTH + "/" + NAME); }
 
-    static Uri logUri() { return Uri.parse("content://" + AUTH + "/" + LOG); }
+    static Uri logUri(String name) { return Uri.parse("content://" + AUTH + "/" + name); }
 
     /** Файл по адресу; чужое имя — null. */
     private File file(Uri u) {
-        if (getContext() == null) return null;
+        if (getContext() == null || u == null) return null;
         String n = u.getLastPathSegment();
-        if (!NAME.equals(n) && !LOG.equals(n)) return null;
-        return new File(getContext().getCacheDir(), n);
+        if (uri().equals(u)) return new File(getContext().getCacheDir(), NAME);
+        if (!Zhurnal.exportName(n) || !logUri(n).equals(u)) return null;
+        File f = new File(getContext().getCacheDir(), n);
+        return f.isFile() && Zhurnal.recent(f) ? f : null;
     }
 
     @Override public boolean onCreate() { return true; }
 
     @Override public String getType(Uri u) {
         String n = u.getLastPathSegment();
-        return NAME.equals(n) ? MIME : LOG.equals(n) ? "text/plain" : null;
+        return NAME.equals(n) ? MIME : Zhurnal.exportName(n) ? "text/plain" : null;
     }
 
     @Override public ParcelFileDescriptor openFile(Uri u, String mode) throws FileNotFoundException {
@@ -53,7 +55,7 @@ public final class ApkProvider extends ContentProvider {
         File f = file(u);
         if (f == null) return null;
         MatrixCursor c = new MatrixCursor(new String[] { OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE });
-        c.addRow(new Object[] { LOG.equals(f.getName()) ? "ryadom-zhurnal.txt" : "ryadom.apk", f.length() });
+        c.addRow(new Object[] { Zhurnal.exportName(f.getName()) ? "ryadom-zhurnal.txt" : "ryadom.apk", f.length() });
         return c;
     }
 

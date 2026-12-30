@@ -22,6 +22,12 @@ class BotCheck
         try
         {
             Core.Test = true;
+            // Образцы старых записей очищаются и без доступа к прежним пропускам.
+            string sample = Jr.Scrub("H.264 60 fps\r\nAuthorization: Bearer old-bearer\r\n" +
+                "Cookie: sample=old-cookie\r\nhttps://example.invalid/#token=old-fragment\r\n" +
+                Path.Combine(@"C:\", "Users", "Example User", "test.txt"));
+            Check(sample.Contains("H.264 60 fps") && !sample.Contains("old-") &&
+                !sample.Contains("Example User"), "diagnostics redact historical values");
             Core.Root = Path.GetDirectoryName(typeof(BotCheck).Assembly.Location);
             Core.TxtDir = Path.Combine(Core.Root,"txt");
             Inp.Dry = true;

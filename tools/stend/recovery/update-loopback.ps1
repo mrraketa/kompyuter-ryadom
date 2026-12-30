@@ -118,6 +118,10 @@ try{
             }
             "OK $channel $path"
         }
+        if (!$LocalClients) {
+            $feed = Get-Content -LiteralPath "$newDir\github\clients.json" -Raw | ConvertFrom-Json
+            if ([string]$feed.release -cne $version) {throw 'Выпуск клиентов не совпадает с версией ПК'}
+        }
         & "$PSScriptRoot\channels.ps1" -Build $newDir -OutDir "$work\check-clients" -Channel $channel -Expected $expected
     }
     "После обновления PID $newId, 127.0.0.1:8796, /hello 204"

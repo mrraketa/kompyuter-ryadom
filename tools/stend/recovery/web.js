@@ -51,9 +51,10 @@ class Socket {
 }
 const context = vm.createContext({
     VideoDecoder: Decoder, window:{ VideoDecoder: Decoder }, WebSocket: Socket,
-    Date: {now:()=>now}, screen:{width:800,height:600}, qAct:()=>({codec:0}),
+    Date: {now:()=>now}, performance:{now:()=>now}, screen:{width:800,height:600}, qAct:()=>({codec:0}),
     wrap:{classList:{add(){},remove(){}}}, fallbackLater(){}, base:'ws://localhost',
-    wvTry:0, mjpeg:false, setTimeout(fn,ms){tasks.push({fn,at:now+ms});},
+    wvTry:0, mjpeg:false, setTimeout(fn,ms){const t={fn,at:now+ms};tasks.push(t);return t;},
+    clearTimeout(t){const i=tasks.indexOf(t);if(i>=0)tasks.splice(i,1);},
 });
 vm.runInContext(block('var frameId=', '/* Разбираем пакет плиток'),context);
 assert(!script.includes('c=probe') && !script.includes('prCheck('));
@@ -95,7 +96,11 @@ async function tick(ms) {
     assert(attempts[0].ready && attempts[0].url.includes('av1'));
     context.wv.onopen();
     context.decAv1=true;
+    let dropped=0;
+    context.vq.push({close(){dropped++;}});
+    context.vRaf=context.setTimeout(()=>assert.fail('Остался таймер старого видеоканала'),40);
     context.dec.options.error();
+    assert.equal(dropped,1,'Не освобождён кадр старого канала');
     await tick(350);
     assert.equal(attempts.length,1,'повторное открытие раньше готовности декодера');
     await tick(400);

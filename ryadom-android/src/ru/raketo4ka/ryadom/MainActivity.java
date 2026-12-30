@@ -1399,7 +1399,7 @@ public final class MainActivity extends Activity {
         if (t.lan == null) t.lan = "";
         if (t.home == null) t.home = "";
         if (t.relay == null) t.relay = "";
-        Zhurnal.w("просмотр закрыт: компьютер «" + t.name + "» не принял пропуск — пропуск стёрт, страница кода");
+        Zhurnal.w("просмотр закрыт: компьютер «" + t.name + "» не принял пропуск — нужен повторный вход, страница кода");
         store.dropToken(t.lan, t.home, t.relay);
         t.saved = store.find(t.lan, t.home, t.relay);
         enter(t, null);

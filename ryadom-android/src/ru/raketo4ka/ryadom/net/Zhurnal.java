@@ -43,8 +43,8 @@ public final class Zhurnal {
     // Ключ частого события → {когда записали, сколько пропустили с тех пор}.
     private static final Map<String, long[]> seen = new HashMap<>();
 
-    private static final Pattern COOKIE = Pattern.compile("(?i)(cookie:\\s*)[^\\r\\n]*");
-    private static final Pattern PARAM = Pattern.compile("(?i)(^|[?#&;,\\s])(t|k|pin|code|token|key|pass|p|password)=[^&\\s;,\"'<>]*");
+    private static final Pattern COOKIE = Pattern.compile("(?i)(\\b(?:cookie|set-cookie|authorization|proxy-authorization):[ \\t]*)[^\\r\\n]*");
+    private static final Pattern PARAM = Pattern.compile("(?i)(^|[?#&;,\\s])(t|k|pin|code|token|key|pass|p|password|once|access_token|refresh_token|secret)=[^&\\s;,\"'<>]*");
 
     /** Куда писать (getFilesDir приложения). null — никуда. */
     public static void open(File d) { dir = d; }
@@ -115,6 +115,44 @@ public final class Zhurnal {
         return PARAM.matcher(s).replaceAll("$1$2=…");
     }
 
+    private static final Pattern PRIVATE = Pattern.compile(
+            "(?i)\\b(?:https?|wss?|ryadom|socks5)://[^\\s<>\"»]+"
+            + "|\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b(?::\\d{1,5})?"
+            + "|\\[[0-9a-f:.%]+:[0-9a-f:.%]+\\](?::\\d{1,5})?"
+            + "|(?<![\\w.+%-])[\\w.+%-]+@[\\w.-]+\\.[a-z]{2,}\\b"
+            + "|«[^»\\r\\n]*»");
+    private static final Pattern EXPORT = Pattern.compile("report-[a-f0-9]{32}\\.txt");
+
+    /** Видимый фрагмент — единственный источник содержимого вложения. */
+    public static String preview() {
+        return PRIVATE.matcher(clean(text(60_000))).replaceAll("…");
+    }
+
+    public static boolean exportName(String name) {
+        return name != null && EXPORT.matcher(name).matches();
+    }
+
+    public static boolean recent(File file) {
+        long age = System.currentTimeMillis() - file.lastModified();
+        return age >= 0 && age < 86_400_000L;
+    }
+
+    public static File snapshot(File cache, String shown) throws IOException {
+        File[] old = cache.listFiles();
+        if (old != null) for (File f : old) {
+            if (exportName(f.getName()) && !recent(f)) f.delete();
+        }
+        File f = new File(cache, "report-" + java.util.UUID.randomUUID().toString().replace("-", "") + ".txt");
+        if (!f.createNewFile()) throw new IOException();
+        try (FileOutputStream out = new FileOutputStream(f)) {
+            out.write(shown.getBytes(StandardCharsets.UTF_8));
+        } catch (IOException | RuntimeException e) {
+            f.delete();
+            throw e;
+        }
+        return f;
+    }
+
     /** Старый и текущий файл подряд, не длиннее maxChars с конца (с целой строки). */
     public static String text(int maxChars) {
         File d = dir;
@@ -130,7 +168,8 @@ public final class Zhurnal {
         }
         if (b.length() <= maxChars) return b.toString();
         int from = b.length() - maxChars;
+        if (from <= 0 || b.charAt(from - 1) == '\n') return b.substring(from);
         int nl = b.indexOf("\n", from);
-        return b.substring(nl >= 0 && nl + 1 < b.length() ? nl + 1 : from);
+        return nl < 0 ? "" : b.substring(nl + 1);
     }
 }

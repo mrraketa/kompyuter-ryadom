@@ -478,8 +478,12 @@ public final class KlientCheck {
                                 NetCheck.wsAccept(cc.getInputStream(), out);
                                 accepts.incrementAndGet();
                                 while (true) {
-                                    // Тип кадра H.264 (0xA2): сторож после П-9 считает только кадры кодера и плитки.
-                                    if (frames.get()) for (int i = 0; i < 20; i++) out.write(new byte[] { (byte) 0x82, 2, (byte) 0xA2, 0 });
+                                    // Двух байтов с типом кадра недостаточно для сброса таймера.
+                                    // В рабочей фазе шлём заголовок 14 байт и непустую нагрузку.
+                                    if (!frames.get()) out.write(new byte[] { (byte) 0x82, 2, (byte) 0xA2, 0 });
+                                    else for (int i = 0; i < 20; i++) out.write(new byte[] {
+                                            (byte) 0x82, 20, (byte) 0xA2, 1, 0, 0, 0, 0, 16, 0, 16, 0, 16, 0, 16, 0,
+                                            0, 0, 0, 1, 9, 16 });
                                     NetCheck.wsText(out, "x");
                                     Thread.sleep(300);
                                 }
@@ -513,8 +517,9 @@ public final class KlientCheck {
                 // Причина — «нет кадров», а не «Socket closed» оборванного нами же чтения (Т-6).
                 ok(v.lastError.startsWith("нет кадров"), "причина переоткрытия сохранилась: " + v.lastError);
                 frames.set(true);
-                Thread.sleep(1200);
-                ok(qf.getInt(v) == 20000 && v.starves == 1 && accepts.get() == 2, "кадры пошли (30+) — срок снова 20 с, канал не трогаем");
+                t0 = System.currentTimeMillis();
+                while (v.frames < 30 && System.currentTimeMillis() - t0 < 2400) Thread.sleep(20);
+                ok(v.frames >= 30 && qf.getInt(v) == 20000 && v.starves == 1 && accepts.get() == 2, "кадры пошли (30+) — срок снова 20 с, канал не трогаем");
                 // Кадры шли и встали — это и есть умершая отправка: порог остаётся 20 с, не удваивается.
                 frames.set(false);
                 // Пачка, ушедшая до остановки, ещё в пути: каждый её кадр ставит порог 20 с обратно.
