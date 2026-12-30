@@ -28,6 +28,16 @@ public final class Cursor {
     private boolean known;
     private boolean systemVisible = true;
     private boolean textPointer;
+    // В игре и плеере Windows может убрать указатель. Во время управления
+    // пальцем оставляем локальный ориентир, а в покое не закрываем видео.
+    private long phoneUntil;
+    public synchronized void phoneGesture(long now) {
+        phoneUntil = now + 4000;
+    }
+    public synchronized long phoneHintMs(int mode, long now) {
+        if (!known || systemVisible || (mode != PHONE && mode != BOTH)) return 0;
+        return Math.max(0L, phoneUntil - now);
+    }
     public synchronized boolean isText() { return textPointer; }
 
     /** Отрисовка независима от координат, жестов и подтверждения движений. */
@@ -186,6 +196,7 @@ public final class Cursor {
 
     /** Разрыв связи: старые номера больше ничего не значат. */
     public synchronized void resetSeq() {
+        phoneUntil = 0;
         textPointer = false;
         pend.clear();
         dx = 0;

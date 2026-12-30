@@ -394,6 +394,19 @@ final class Stage extends FrameLayout {
         cursorMode = mode;
         cursorLayer.invalidate();
     }
+    private boolean hideQueued;
+    private final Runnable hideHint = () -> {
+        hideQueued = false;
+        invalidatePointer();
+    };
+    private void invalidatePointer() {
+        cursorLayer.postInvalidateOnAnimation();
+    }
+    private void phoneGesture() {
+        if (cursorMode == Cursor.PC) return;
+        host.cursor().phoneGesture(SystemClock.uptimeMillis());
+        invalidatePointer();
+    }
     private void drawCursor(Canvas c) {
         Cursor cur = host.cursor();
         long now = SystemClock.uptimeMillis();
@@ -403,7 +416,10 @@ final class Stage extends FrameLayout {
         if (scrW > 0 && curIcon != null && cur.scrW() > 0) {
             boolean text = cur.isText();
             if (cur.shouldDrawServer(cursorMode, separateCursor)) drawPointer(c, cur.serverX(), cur.serverY(), text);
-            if (cur.shouldDraw(cursorMode)) drawPointer(c, cur.x(), cur.y(), text);
+            long hint = cur.phoneHintMs(cursorMode, now);
+            if (cur.shouldDraw(cursorMode) || hint > 0) drawPointer(c, cur.x(), cur.y(), text);
+            // Один отложенный вызов на жест, без непрерывной перерисовки в покое.
+            if (hint > 0 && !hideQueued) hideQueued = cursorLayer.postDelayed(hideHint, hint);
         }
         if (moving) cursorLayer.postInvalidateOnAnimation();
         else lastDraw = 0;
@@ -453,6 +469,7 @@ final class Stage extends FrameLayout {
                 requestUnbufferedDispatch(e);
                 fingers = 1;
                 t0 = SystemClock.uptimeMillis();
+                if (!host.direct()) phoneGesture();
                 sx = lx = e.getX();
                 sy = ly = e.getY();
                 moved = 0;
@@ -550,6 +567,7 @@ final class Stage extends FrameLayout {
             float zc = zoom / density;
             float k = 1.6f / Math.max(0.35f, zc) / density;
             host.cursor().move(mx * k, my * k);
+            if (mx != 0 || my != 0) phoneGesture();
             follow();
             invalidate();
         }
@@ -613,6 +631,7 @@ final class Stage extends FrameLayout {
         ny = Math.max(0, Math.min(1, ny));
         host.cmd(String.format(Locale.ROOT, "c=a&x=%.5f&y=%.5f", nx, ny));
         host.cursor().setAbs(nx * scrW, ny * scrH);
+        phoneGesture();
         invalidate();
     }
 

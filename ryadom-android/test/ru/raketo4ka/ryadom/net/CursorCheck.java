@@ -94,6 +94,29 @@ public final class CursorCheck {
         check(c.shouldDraw(Cursor.PHONE), "reconnect");
     }
 
+    private static void hiddenWhileDriving() {
+        Cursor c = new Cursor();
+        c.phoneGesture(10);
+        check(c.phoneHintMs(Cursor.PHONE, 10) == 0, "no invented position");
+        c.onServer(50, 50, 1280, 720, 0, false);
+        c.phoneGesture(100);
+        c.move(10, 5);
+        check(c.phoneHintMs(Cursor.PHONE, 101) == 3999 && c.x() == 60, "hidden trackpad");
+        check(c.phoneHintMs(Cursor.BOTH, 101) > 0 && !c.shouldDrawServer(Cursor.BOTH, true), "one local pointer");
+        check(c.phoneHintMs(Cursor.PC, 101) == 0, "pc only");
+        c.setAbs(60, 90);
+        c.phoneGesture(4099);
+        c.onServer(60, 90, 1280, 720, 0, false);
+        check(c.phoneHintMs(Cursor.PHONE, 4100) == 3999, "continued direct gesture");
+        check(c.phoneHintMs(Cursor.PHONE, 8099) == 0, "idle after 4 seconds");
+        c.phoneGesture(9000);
+        c.onServer(60, 90, 1280, 720, 0, true, true);
+        check(c.phoneHintMs(Cursor.PHONE, 9001) == 0 && c.shouldDraw(Cursor.PHONE) && c.isText(), "restore beam");
+        c.resetSeq();
+        c.onServer(60, 90, 1280, 720, 0, false);
+        check(c.phoneHintMs(Cursor.PHONE, 9002) == 0, "clear at reconnect");
+    }
+
     private static void textShape() throws java.io.IOException {
         InputLink input = new InputLink(null);
         Cursor c = input.cursor;
@@ -162,6 +185,7 @@ public final class CursorCheck {
 
     public static void main(String[] args) throws java.io.IOException {
         visibility();
+        hiddenWhileDriving();
         textShape();
         savedMode();
         int bad = 0;
