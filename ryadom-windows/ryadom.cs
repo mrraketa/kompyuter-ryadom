@@ -1889,6 +1889,46 @@ sealed class QSet
     public static double PosOf(int kbps) { return Math.Log(Math.Max(500, kbps) / 500.0) / Math.Log(200) * 1000; }
 }
 
+// Только сжатое видео одного просмотра. Максимум восемь свободных массивов
+// до 512 КиБ каждый. Не передаём их другим соединениям или каналам.
+sealed class CompressedBuffers
+{
+    readonly byte[][] free = new byte[8][];
+    int count;
+    public static bool Fits(long length) { return length >= 8192 && length <= 524288; }
+    public byte[] Rent(int length)
+    {
+        lock (free)
+        {
+            int best = -1;
+            for (int i = 0; i < count; ++i)
+                if (free[i].Length >= length && (best < 0 || free[i].Length < free[best].Length)) best = i;
+            if (best >= 0)
+            {
+                byte[] b = free[best];
+                free[best] = free[--count];
+                free[count] = null;
+                return b;
+            }
+        }
+        return new byte[(length + 16383) & ~16383];
+    }
+    public void GiveBack(byte[] b)
+    {
+        lock (free)
+        {
+            if (count < free.Length) free[count++] = b;
+            else
+            {
+                int small = 0;
+                for (int i = 1; i < count; ++i)
+                    if (free[i].Length < free[small].Length) small = i;
+                if (b.Length > free[small].Length) free[small] = b;
+            }
+        }
+    }
+}
+
 /// Плавность (docs\kachestvo.md): мобильная сеть отдаёт кадры пачками, и показанные
 /// сразу они дёргаются. Кадр с временем от компьютера (/wsv?...&t=1) отдаём декодеру в
 /// момент «время кадра + сдвиг»: сдвиг — наименьшая дорога за последние ~150 кадров
@@ -1904,7 +1944,7 @@ sealed class Pacer : IVideoSink
     readonly object lk = new object();
     readonly Queue<KeyValuePair<double, Frame>> q = new Queue<KeyValuePair<double, Frame>>();
     readonly int[] road = new int[150], sorted = new int[150];
-    int roadN, roadPos, origin;
+    int roadN, roadPos, origin, afterBurst;
     long previousRecv, previousTs, seriesStart;
     volatile int generation;
     // Поток очереди отдаёт кадр декодеру: пока он занят, новый кадр тоже встаёт в
@@ -1926,7 +1966,12 @@ sealed class Pacer : IVideoSink
     void ClearPending()
     {
         // Один кадр мог уже покинуть очередь и ждать блокировку декодера.
-        lock (lk) { generation++; q.Clear(); Monitor.PulseAll(lk); }
+        lock (lk)
+        {
+            generation++;
+            while (q.Count != 0) q.Dequeue().Value.ReturnBuffer();
+            Monitor.PulseAll(lk);
+        }
     }
     public void OnVideoOpen()
     {
@@ -1937,17 +1982,19 @@ sealed class Pacer : IVideoSink
         lock (feed) to.OnVideoOpen();
     }
     public void OnVideoFinished() { ClearPending(); lock (feed) to.OnVideoFinished(); }
-    public void Stop() { stop = true; lock (lk) { q.Clear(); Monitor.PulseAll(lk); } }
+    public void Stop() { stop = true; ClearPending(); }
 
     public void OnFrame(Frame f)
     {
+        int channel = generation;
         double now = Clock.MsF, at = ShowAt(f, now);
         lock (lk)
         {
-            if (q.Count == 0 && !busy && at <= now + 1) { }
-            else
+            if (stop || channel != generation) { f.ReturnBuffer(); return; }
+            if (q.Count != 0 || busy || at > now + 1)
             {
-                while (q.Count >= 20 && !stop) Monitor.Wait(lk, 50);
+                while (q.Count >= 20 && !stop && channel == generation) Monitor.Wait(lk, 50);
+                if (stop || channel != generation) { f.ReturnBuffer(); return; }
                 q.Enqueue(new KeyValuePair<double, Frame>(at, f));
                 if (th == null)
                 {
@@ -1964,7 +2011,8 @@ sealed class Pacer : IVideoSink
                 return;
             }
         }
-        lock (feed) to.OnFrame(f);
+        try { lock (feed) { if (!stop && channel == generation) to.OnFrame(f); } }
+        finally { f.ReturnBuffer(); }
     }
 
     double ShowAt(Frame f, double now)
@@ -2014,11 +2062,44 @@ sealed class Pacer : IVideoSink
                     if (sample >= high) { second = high; high = sample; }
                     else if (sample > second) second = sample;
                 }
-                sh = Math.Min(sh, second - bs + 4);
+                // После пачки короткие кадры могут прийти заметно раньше крупных.
+                // Оставляем запас для обычного крупного кадра по 70-му процентилю.
+                // При 60 Гц он ограничен одним кадром и не держит разовый пик.
+                int recent = second - bs + 4;
+                if (!f.Av1) recent = Math.Max(recent, Math.Min(16, sorted[roadN * 7 / 10] - bs + 4));
+                sh = Math.Min(sh, recent);
+            }
+            // Долгая пачка заполнила весь игровой запас. Когда кадры снова
+            // приходят быстрее, снимаем лишнее ожидание по 3 мс, пока старые
+            // пики ещё в окне. Повторное опоздание учитываем по текущему кадру.
+            if (!f.Av1 && sh > 100 && SmoothMs >= 100 && p95 - bs + 4 >= hi)
+            {
+                int current = d - bs + 4;
+                int next = SmoothMs - (current < 100 ? 3 : 0);
+                sh = Math.Min(sh, Math.Max(100, Math.Max(current, next)));
             }
             int step = Math.Max(1, Math.Min(8, sourceGap / 3));
             sh = Math.Max(sh, Math.Min(150, SmoothMs) - step);
         }
+        // Когда из статистики уходит пик, предыдущая пачка ещё влияет на p95.
+        // Не создаём вторую паузу на ровном месте. Реальное опоздание нового
+        // кадра учитываем сразу, как раньше.
+        if (Game && m == 0 && !f.Av1 && roadN >= 12)
+        {
+            // Наблюдаем ещё одно короткое окно после ухода пика из статистики.
+            // Отрицательное значение — уже сглаживаем скачок больше половины
+            // кадра. Выходим, как только расчётный запас догнал обычный.
+            if (afterBurst >= 0 && sorted[roadN - 1] - bs >= 100) afterBurst = 12;
+            if (afterBurst != 0)
+            {
+                if (afterBurst < 0 && sh <= SmoothMs + 2) afterBurst = 0;
+                else if (afterBurst > 0) afterBurst--;
+                if (sh > SmoothMs + 8) afterBurst = -1;
+                if (afterBurst < 0)
+                    sh = Math.Min(sh, Math.Max(SmoothMs + 2, d - bs + 4));
+            }
+        }
+        else afterBurst = 0;
         SmoothMs = sh;
         double w = bs + sh - d - (now - f.RecvAt);
         return w > 0 ? now + w : now;
@@ -2042,8 +2123,9 @@ sealed class Pacer : IVideoSink
                     busy = true;
                     Monitor.PulseAll(lk);
                 }
-                try { lock (feed) { if (channel == generation) to.OnFrame(f); } } catch { }
-                lock (lk) busy = false;
+                try { lock (feed) { if (!stop && channel == generation) to.OnFrame(f); } }
+                catch { }
+                finally { f.ReturnBuffer(); lock (lk) busy = false; }
             }
         }
         finally
@@ -2170,6 +2252,15 @@ sealed class Ws
     /// на ping отвечаем pong, pong отмечаем как признак жизни, close — конец.
     public byte[] Read(out bool text)
     {
+        int ignored;
+        return ReadPacket(out text, null, out ignored);
+    }
+
+    // used > 0 только для одиночного кадра H.264/AV1 во временном буфере.
+    // Остальные сообщения по-прежнему имеют ровно длину массива.
+    internal byte[] ReadPacket(out bool text, CompressedBuffers pool, out int used)
+    {
+        used = 0;
         MemoryStream frag = null;
         bool fragText = false;
         byte[] hd = new byte[8];
@@ -2190,6 +2281,22 @@ sealed class Ws
             if (len < 0 || len > MaxMsg) throw new IOException("слишком большое сообщение");
             byte[] mk = null;
             if (masked) { mk = new byte[4]; inb.ReadFully(mk, 0, 4); }
+            if (pool != null && op == BINARY && fin && !masked && frag == null && CompressedBuffers.Fits(len))
+            {
+                int first = inb.ReadByte();
+                if (first < 0) throw new EndOfStreamException("соединение закрылось");
+                int count = (int)len;
+                bool video = first == 0xA2 || first == 0xA6;
+                byte[] body = video ? pool.Rent(count) : new byte[count];
+                body[0] = (byte)first;
+                try { inb.ReadFully(body, 1, count - 1); }
+                catch { if (video) pool.GiveBack(body); throw; }
+                BytesIn += 2 + len;
+                LastHeard = Clock.Ms;
+                used = video ? count : 0;
+                text = false;
+                return body;
+            }
             byte[] p = new byte[len];
             inb.ReadFully(p, 0, p.Length);
             if (mk != null) for (int i = 0; i < p.Length; i++) p[i] ^= mk[i & 3];
@@ -2275,6 +2382,12 @@ abstract class Link
     /// Канал открылся — можно слать первые сообщения.
     protected virtual void OnOpen(Ws w) { }
     protected abstract void OnMessage(Ws w, bool text, byte[] data);
+    protected virtual void ReadNext(Ws w)
+    {
+        bool text;
+        byte[] data = w.Read(out text);
+        OnMessage(w, text, data);
+    }
     /// Канал закрылся (любой причиной). Вызывается в потоке канала.
     protected virtual void OnClosed() { }
     /// Канал не открылся. false — не считать это бедой адреса: необязательный
@@ -2339,9 +2452,7 @@ abstract class Link
                     OnOpen(w);
                     while (!stopped)
                     {
-                        bool text;
-                        byte[] d = w.Read(out text);
-                        OnMessage(w, text, d);
+                        ReadNext(w);
                     }
                 }
                 catch (AuthException e)
@@ -2721,9 +2832,23 @@ sealed class Frame
     /// Время кадра по часам компьютера (u32, мс) — для плавности; −1 — не прислано.
     public long Ts = -1;
 
-    public static Frame Parse(byte[] b)
+    // Только поток декодера либо владелец очереди до выдачи кадра.
+    internal CompressedBuffers Pool;
+    internal void KeepBuffer() { Pool = null; }
+    internal void ReturnBuffer()
     {
-        if (b == null || b.Length < Head || (b[0] != 0xA2 && b[0] != 0xA6)) return null;
+        CompressedBuffers p = Pool;
+        if (p == null) return;
+        Pool = null;
+        byte[] payload = Buf;
+        Buf = null;
+        p.GiveBack(payload);
+    }
+
+    public static Frame Parse(byte[] b) { return ParseSized(b, b == null ? 0 : b.Length); }
+    internal static Frame ParseSized(byte[] b, int size)
+    {
+        if (b == null || size < Head || size > b.Length || (b[0] != 0xA2 && b[0] != 0xA6)) return null;
         Frame f = new Frame();
         f.Key = (b[1] & 1) != 0;
         f.Av1 = b[0] == 0xA6;
@@ -2731,12 +2856,12 @@ sealed class Frame
         f.Sw = U16(b, 10); f.Sh = U16(b, 12);
         f.Buf = b; f.Off = Head;
         // Бит 2 — компьютер прислал время кадра (&t=1): u32 LE в 14..17, данные с 18.
-        if ((b[1] & 2) != 0 && b.Length >= Head + 4)
+        if ((b[1] & 2) != 0 && size >= Head + 4)
         {
             f.Ts = (long)b[14] | ((long)b[15] << 8) | ((long)b[16] << 16) | ((long)b[17] << 24);
             f.Off = Head + 4;
         }
-        f.Len = b.Length - f.Off;
+        f.Len = size - f.Off;
         return f;
     }
 
@@ -2856,6 +2981,7 @@ sealed class VideoLink : Link
     double ackSum, ackMax;
     int ackN;
 
+    CompressedBuffers buffers;
     public VideoLink(Session s, IVideoSink sink) : base(s, "video") { this.sink = sink; }
 
     // Адрес спрашивается заново при каждом подключении — так после поломки
@@ -2863,10 +2989,47 @@ sealed class VideoLink : Link
     /// Кодек из набора качества: 0 — авто, 1 — AV1, 2 — только H.264.
     public static volatile int Codec;
     public volatile bool AskedAv1;
+    // Нехватка производительности у одного зрителя не ломает AV1 для остальных.
+    // В новой сессии или при явной смене кодека снова учитываем выбор владельца.
+    static readonly object codecGate = new object();
+    bool slowAv1;
+    public bool AskAv1
+    {
+        get
+        {
+            lock (codecGate)
+            {
+                if (Codec == 2 || (Codec == 0 && slowAv1)) return false;
+            }
+            return VideoDec.Av1Usable();
+        }
+    }
+    public void ClearPressure() { lock (codecGate) slowAv1 = false; }
+
+    // Выбор режима и решение декодера должны видеть друг друга целиком.
+    public static void ApplyCodec(VideoLink v, int codec, bool game)
+    {
+        lock (codecGate)
+        {
+            bool reset = Codec != codec || codec != 0 || !game;
+            Pacer.Game = game;
+            Codec = codec;
+            if (v != null && reset) v.ClearPressure();
+        }
+    }
+    public bool PreferH264()
+    {
+        lock (codecGate)
+        {
+            if (slowAv1 || !Pacer.Game || Codec != 0 || !AskedAv1) return false;
+            slowAv1 = true;
+            return true;
+        }
+    }
 
     protected override string Path()
     {
-        bool a = VideoDec.Av1Usable() && Codec != 2;
+        bool a = AskAv1;
         AskedAv1 = a;
         // t=1 — время кадра для плавности; прежний компьютер его не знает.
         return (a ? "/wsv?v=h264,av1" : "/wsv?v=h264") + "&t=1" + ScreenSize();
@@ -2924,7 +3087,11 @@ sealed class VideoLink : Link
 
     protected override void OnClosed() { Timing.Reset(); Interlocked.Exchange(ref frameAt, 0); }
 
-    protected override void OnFinished() { sink.OnVideoFinished(); }
+    protected override void OnFinished()
+    {
+        buffers = null;
+        sink.OnVideoFinished();
+    }
 
     // Таймер общий для всех каналов. Он только ставит один запрос в очередь
     // и забирает готовый ответ на следующем тике. Рабочий поток канал не закрывает.
@@ -3041,17 +3208,31 @@ sealed class VideoLink : Link
         return why;
     }
 
-    protected override void OnMessage(Ws w, bool text, byte[] b)
+    protected override void ReadNext(Ws w)
+    {
+        bool text;
+        int used;
+        // У других приёмников (например, самопроверки) массив остаётся у кадра.
+        if (buffers == null && sink is Pacer) buffers = new CompressedBuffers();
+        byte[] b = w.ReadPacket(out text, buffers, out used);
+        AcceptPacket(w, text, b, used);
+    }
+
+    protected override void OnMessage(Ws w, bool text, byte[] b) { AcceptPacket(w, text, b, 0); }
+
+    void AcceptPacket(Ws w, bool text, byte[] b, int used)
     {
         if (text) return;
         double t0 = Clock.MsF;
         int mark = -1;
-        Bytes += b.Length;
-        if (b.Length > 0 && (b[0] == 0xA2 || b[0] == 0xA6))
+        int size = used > 0 ? used : b.Length;
+        Bytes += size;
+        if (size > 0 && (b[0] == 0xA2 || b[0] == 0xA6))
         {
-            Frame f = Frame.Parse(b);
+            Frame f = Frame.ParseSized(b, size);
             if (f != null)
             {
+                if (used > 0) f.Pool = buffers;
                 mark = b[1] >> 2;
                 f.RecvAt = Clock.Ms;
                 if (f.Key) Keys++;
@@ -6405,6 +6586,11 @@ float4 psRgb(V i) : SV_Target { return fin(trgb.Sample(sm, i.t).rgb); }
 
     IntPtr dev, ctx, swap, rtv, vs, psYuv, psRgb, smp, cb;
     IntPtr texY, texC, texRgb, srvY, srvC, srvRgb;
+    // Аргументы D3D принадлежат одному потоку показа. Заполняем их заново при каждом Draw.
+    readonly IntPtr[] renderTargets = new IntPtr[1];
+    readonly IntPtr[] shaderViews = new IntPtr[3];
+    readonly IntPtr[] samplers = new IntPtr[1];
+    readonly IntPtr[] constantBuffers = new IntPtr[1];
     IntPtr layer, view;
     int tw, th, tkind, bw, bh, cw;
     Yuv.Tab tab;
@@ -6550,8 +6736,17 @@ float4 psRgb(V i) : SV_Target { return fin(trgb.Sample(sm, i.t).rgb); }
         d.W = w; d.H = h; d.Mips = 1; d.Array = 1; d.Format = fmt; d.SampleCount = 1; d.Bind = 8;
         IntPtr t;
         Ok(createTex(dev, ref d, IntPtr.Zero, out t), "CreateTexture2D");
-        Ok(createSrv(dev, t, IntPtr.Zero, out srv), "CreateShaderResourceView");
-        return t;
+        try
+        {
+            Ok(createSrv(dev, t, IntPtr.Zero, out srv), "CreateShaderResourceView");
+            return t;
+        }
+        catch
+        {
+            // При ошибке Tex ещё не вернул t владельцу, FreeTex его не увидит.
+            Rel(ref t);
+            throw;
+        }
     }
 
     void FreeTex()
@@ -6661,16 +6856,19 @@ float4 psRgb(V i) : SV_Target { return fin(trgb.Sample(sm, i.t).rgb); }
             clear(ctx, rtv, Bg);
             if (tkind != 0)
             {
-                omSet(ctx, 1, new IntPtr[] { rtv }, IntPtr.Zero);
+                renderTargets[0] = rtv;
+                omSet(ctx, 1, renderTargets, IntPtr.Zero);
                 GViewport v = new GViewport();
                 v.X = ox; v.Y = oy; v.W = vw; v.H = vh; v.MaxZ = 1;
                 rsVp(ctx, 1, ref v);
                 topo(ctx, 5);   // TRIANGLESTRIP
                 vsSet(ctx, vs, IntPtr.Zero, 0);
                 psSet(ctx, tkind == 1 ? psYuv : psRgb, IntPtr.Zero, 0);
-                psRes(ctx, 0, 3, new IntPtr[] { srvY, srvC, srvRgb });
-                psSmp(ctx, 0, 1, new IntPtr[] { smp });
-                psCb(ctx, 0, 1, new IntPtr[] { cb });
+                shaderViews[0] = srvY; shaderViews[1] = srvC; shaderViews[2] = srvRgb;
+                samplers[0] = smp; constantBuffers[0] = cb;
+                psRes(ctx, 0, 3, shaderViews);
+                psSmp(ctx, 0, 1, samplers);
+                psCb(ctx, 0, 1, constantBuffers);
                 draw(ctx, 4, 0);
             }
             lastOx = ox; lastOy = oy; lastVw = vw; lastVh = vh;
@@ -6844,6 +7042,52 @@ sealed class VideoPipe : IVideoSink
     bool noDxH264, noDxAv1;
     int submittedNv12, emptyFrames;
     int slowDxFrames;
+    public Func<bool> PreferH264;
+    DecodeLoad decodeLoad;
+
+    // Считаем только время обработки кадра, не задержку прихода пакетов.
+    // Защита нужна, даже когда декодер работает прямо в потоке чтения:
+    // тогда очередь сокета растёт, а f.RecvAt ещё почти равен началу Decode.
+    internal struct DecodeLoad
+    {
+        bool begun;
+        long last;
+        double start, cost;
+        int samples, span, expensive;
+
+        public bool Behind(long stamp, double now, double ms, double backlog)
+        {
+            int step = unchecked((int)(stamp - last));
+            if (!begun || stamp < 0 || step < 0 || step > 80 || ms < 0 || ms > 500)
+            {
+                this = new DecodeLoad();
+                last = stamp;
+                begun = stamp >= 0;
+                return false;
+            }
+            last = stamp;
+            if (samples == 0) start = now;
+            span += step;
+            samples++;
+            // Один долгий кадр, прогрев или пауза GC не меняют кодек.
+            cost += Math.Min(ms, 48);
+            const int gameFps = 60;
+            if (ms > 1000.0 / gameFps) expensive++;
+            if (samples < 18) return false;
+            // Группа одинаковых меток не сокращает бюджет 60 кадров/с.
+            // Рост задержки в синхронном пути проверяем по местным часам.
+            double budget = 1000.0 * samples / gameFps;
+            double debt = cost - Math.Max(budget, span);
+            bool behind = debt >= 100 && expensive >= 10 &&
+                          (now + ms - start - budget >= 80 || backlog >= 80);
+            if (behind || debt <= 0 || samples >= 512)
+            {
+                samples = span = expensive = 0;
+                cost = 0;
+            }
+            return behind;
+        }
+    }
 
     // Не реагируем на опоздание сети, одиночную компиляцию шейдера
     // или смену сцены. Резерв только при устойчиво медленном декодировании
@@ -6915,6 +7159,7 @@ sealed class VideoPipe : IVideoSink
     {
         Pres.DiscardPending();
         slowDxFrames = 0;
+        decodeLoad = new DecodeLoad();
         waitKey = true;
         ForgetStart();
         if (dec != null) dec.Flush();
@@ -6949,6 +7194,8 @@ sealed class VideoPipe : IVideoSink
             if (dec != null) { dec.Dispose(); dec = null; }
             decTried = false;
             av1 = f.Av1;
+            slowDxFrames = 0;
+            decodeLoad = new DecodeLoad();
             waitKey = true;
         }
         if (f.Key)
@@ -7024,7 +7271,13 @@ sealed class VideoPipe : IVideoSink
         }
         if (dec.D3D11 && delivered == 0 && n == 0 && emptyFrames < 6 && (f.Key || dxStart.Count != 0))
         {
-            if (dxStart.Count < 2 && f.Buf.Length <= 4 * 1024 * 1024) dxStart.Add(f);
+            if (dxStart.Count < 2 && f.Buf.Length <= 4 * 1024 * 1024)
+            {
+                // Повтор старта D3D11 читает эти данные после выхода из OnFrame.
+                // Отделяем не более двух кадров от повторно используемых буферов.
+                f.KeepBuffer();
+                dxStart.Add(f);
+            }
             else n = -1;
         }
         if (dec.D3D11 && (n < 0 || emptyFrames >= 6))
@@ -7064,7 +7317,21 @@ sealed class VideoPipe : IVideoSink
         }
         waitKey = false;
         Decoded += n;
-        if (NeedKey != null && DxBehind(Pacer.Game, dec.D3D11, n, dt, f.RecvAt == 0 ? 0 : t0 - f.RecvAt, ref slowDxFrames))
+        double backlog = f.RecvAt == 0 ? 0 : t0 - f.RecvAt;
+        if (av1 && Pacer.Game && VideoLink.Codec == 0 && !dec.D3D11 && n == 1 && NeedKey != null && PreferH264 != null)
+        {
+            if (decodeLoad.Behind(f.Ts, t0, dt, backlog) && PreferH264())
+            {
+                Resets++;
+                waitKey = true;
+                ForgetStart();
+                Diag.Log("картинка: программный AV1 отстаёт в игровом режиме, прошу H.264 для этого просмотра");
+                NeedKey();
+                return;
+            }
+        }
+        else decodeLoad = new DecodeLoad();
+        if (NeedKey != null && DxBehind(Pacer.Game, dec.D3D11, n, dt, backlog, ref slowDxFrames))
         {
             RetryWithoutDx(f, false, true);
             return;
@@ -12532,6 +12799,7 @@ sealed class ViewWin : Window, ISessionListener
         vid = new VideoLink(ses, pacer);
         vid.Timing.Enable(statsOn);
         VideoLink v = vid;
+        pipe.PreferH264 = v.PreferH264;
         pipe.NeedKey = delegate { v.Reconnect("декодеру нужен опорный кадр"); };
         ses.Add(inp);
         ses.Add(vid);
@@ -12826,14 +13094,13 @@ sealed class ViewWin : Window, ISessionListener
     {
         QSet q = Active;
         AudioOut.Mode = q.Sound;
-        Pacer.Game = q.GameAt(maxFps);
-        Pacer.Mode = q.Smooth;
-        VideoLink.Codec = q.Codec;
         VideoLink v = vid;
-        if (v != null && v.IsUp && v.AskedAv1 != (VideoDec.Av1Usable() && q.Codec != 2))
+        VideoLink.ApplyCodec(v, q.Codec, q.GameAt(maxFps));
+        Pacer.Mode = q.Smooth;
+        if (v != null && v.IsUp && v.AskedAv1 != v.AskAv1)
         {
             Diag.Log("кодек: выбор «" + (q.Codec == 1 ? "AV1" : q.Codec == 2 ? "H.264" : "авто") + "» — переоткрываю картинку, прошу "
-                     + (VideoDec.Av1Usable() && q.Codec != 2 ? "H.264 или AV1" : "только H.264"));
+                     + (v.AskAv1 ? "H.264 или AV1" : "только H.264"));
             v.Reconnect("смена кодека");
         }
         ui.SetQuality(q.Preset);
@@ -14012,7 +14279,7 @@ static class Program
 {
     // Номер версии живёт только здесь: СОБРАТЬ.bat берёт его отсюда для
     // ryadom-pc.json, а по json программа на ноутбуке узнаёт, что пора обновиться.
-    public const int Version = 49;
+    public const int Version = 50;
     internal static bool InHost;
 
     /// Куда класть записку о подмене (Upd) и журнал окна просмотра. null — к настройкам.

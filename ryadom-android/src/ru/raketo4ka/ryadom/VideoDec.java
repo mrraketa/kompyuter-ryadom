@@ -91,7 +91,6 @@ final class VideoDec {
     private volatile MediaCodec codec;
     private byte[] sps, pps, seq;
     private boolean av1;
-    private long decodedAtStart;
     private boolean waitKey = true;
     private volatile int gen;
     private final ArrayBlockingQueue<Integer> freeIn = new ArrayBlockingQueue<>(64);
@@ -125,7 +124,7 @@ final class VideoDec {
     private final int[] road = new int[150];
     private int roadN, roadPos, roadMode, offset;
     private int timingGen;
-    private long drainUntilNs;
+    private long drainUntilNs, busyEndNs;
     private long gapUntilNs, gapCooldownNs;
     private long lastRecvNs, protectUntil, shrinkAt;
     private long lastFrameTs, scheduledNs;
@@ -138,7 +137,7 @@ final class VideoDec {
         roadN = roadPos = smoothMs = 0;
         scheduledNs = 0;
         gapUntilNs = gapCooldownNs = 0;
-        drainUntilNs = lastRecvNs = protectUntil = shrinkAt = 0;
+        drainUntilNs = busyEndNs = lastRecvNs = protectUntil = shrinkAt = 0;
         floorMs = 0;
     }
     private final int[] sorted = new int[150];
@@ -170,16 +169,26 @@ final class VideoDec {
         if (t != null) t.quitSafely();
     }
 
-    private void releaseLocked() {
+    // Смена поколения и подтверждение восстановления не должны обогнать друг друга.
+    // Не держим этот замок в stop/release и не берём lk из обработчика декодера.
+    private int detachLocked() {
+        synchronized (fails) {
+            codec = null;
+            gen++;
+            return outputs.count.get();
+        }
+    }
+
+    private int releaseLocked() {
         MediaCodec c = codec;
-        codec = null;
-        gen++;
+        int count = detachLocked();
         freeIn.clear();
         sps = pps = seq = null;
         if (c != null) {
             try { c.stop(); } catch (RuntimeException ignored) { }
             try { c.release(); } catch (RuntimeException ignored) { }
         }
+        return count;
     }
 
     /** Отдать кадр. true — лёг в декодер. Вызывается из потока канала картинки. */
@@ -322,10 +331,20 @@ final class VideoDec {
         // После одной долгой паузы TCP отдаёт старые кадры пачкой.
         // Иначе одна такая пачка поднимает p95 до 150 мс на следующие
         // 150 кадров, даже когда свежие уже приходят вовремя.
+        // Пока feed ждал вход декодера, он не читал следующие кадры.
+        // Пропускаем замеры короткой пачки, сохраняя обычный расчёт времени показа.
+        if (!home || firstInput) busyEndNs = 0;
+        long sinceBusy = f.recvNs - busyEndNs;
+        // Кадр, который даже по кратчайшей дороге шёл бы дольше паузы,
+        // измеряем как обычно. Сравниваем только разности, без синхронизации часов.
+        boolean local = busyEndNs != 0 && roadN > 0 && sinceBusy >= 0
+                && sinceBusy <= 30_000_000L && sinceBusy <= (long)(d - sorted[0]) * 1_000_000L;
+        if (home && !local && now - f.recvNs >= HOME_BURST_MS * 1_000_000L)
+            busyEndNs = now;
         int sample = d;
         if (!home || firstInput) {
             gapUntilNs = gapCooldownNs = 0;
-        } else if (roadN >= 30) {
+        } else if (!local && roadN >= 30) {
             int late = d - sorted[0];
             if (gapNs >= 120_000_000L) {
                 gapUntilNs = 0;
@@ -338,14 +357,14 @@ final class VideoDec {
             if (late <= 36) gapUntilNs = 0;
             else if (f.recvNs < gapUntilNs) sample = sorted[0] + 36;
         }
-        addSample(sample);
+        if (!local) addSample(sample);
         int base = sorted[0], p95 = sorted[Math.min(roadN - 1, roadN * 95 / 100)];
         int lo = m == 1 ? 40 : 0, hi = m == 1 ? 300 : 150;
         // Авто в домашней сети: редкие задержки теряются в p95. После первой
         // задержки сохраняем небольшой запас, затем убираем его без резкого скачка.
         if (home) {
             long ms = f.recvNs / 1_000_000L;
-            if (d - base >= HOME_BURST_MS) {
+            if (!local && d - base >= HOME_BURST_MS) {
                 floorMs = Math.max(floorMs, Math.min(40, d - base + 4));
                 protectUntil = ms + 6000;
             } else if (ms >= protectUntil && ms >= shrinkAt && floorMs > 0) {
@@ -401,20 +420,20 @@ final class VideoDec {
         boolean worked;
         int w, h;
         synchronized (lk) {
-            if (gen != g) return;
-            if (codec != null && av1) {
+            if (gen != g || codec == null) return;
+            w = width;
+            h = height;
+            int count = releaseLocked();
+            if (av1) {
                 // Декодер, проработавший хоть несколько секунд, сломался случайно — счёт заново.
                 // Три поломки подряд без этого — AV1 здесь не жилец, переходим на H.264.
-                av1Fails = decoded - decodedAtStart > 300 ? 1 : av1Fails + 1;
+                av1Fails = count > AV1_OK ? 1 : av1Fails + 1;
                 if (av1Fails >= 3 && !av1Broken) {
                     av1Broken = true;
                     Zhurnal.w("декодер: AV1 сломался трижды подряд — до перезапуска только H.264");
                 }
             }
-            worked = decoded - decodedAtStart >= SHOWN_OK;
-            w = width;
-            h = height;
-            releaseLocked();
+            worked = count >= SHOWN_OK;
             waitKey = true;
             resets++;
         }
@@ -426,6 +445,16 @@ final class VideoDec {
 
     /** Сколько кадров показать после сборки, чтобы считать декодер рабочим. */
     private static final int SHOWN_OK = 30;
+    private static final int AV1_OK = 300;
+    // decoded — общая статистика. Для восстановления считаем только выходы одного декодера.
+    private static final class Outputs {
+        final java.util.concurrent.atomic.AtomicInteger count = new java.util.concurrent.atomic.AtomicInteger();
+        final int limit;
+        Outputs(boolean av1) { limit = av1 ? AV1_OK + 1 : SHOWN_OK; }
+    }
+    private volatile Outputs outputs = new Outputs(false);
+
+    boolean needsRetry() { return fails.get() > 0; }
 
     /** Ещё одна неудача подряд: сказать снаружи и попросить ключевой кадр через паузу. */
     private void failed(int w, int h, boolean quiet) {
@@ -440,9 +469,18 @@ final class VideoDec {
     }
 
     /** Декодер показал кадры — счёт неудач заново (зовётся из потока декодера). */
-    private void shown() {
-        if (fails.get() == 0 || decoded - decodedAtStart < SHOWN_OK) return;
-        if (fails.getAndSet(0) > 0) listener.onTrouble(width, height, true, 0);
+    private void shown(int outputGen) {
+        // Берём ссылку до проверки поколения. При пересборке старый обработчик
+        // сможет увеличить только свой счётчик. Дальше порога нужны лишь проверки сбоев.
+        Outputs current = outputs;
+        if (gen != outputGen) return;
+        int count = current.count.get();
+        if (count < current.limit) count = current.count.incrementAndGet();
+        if (count < SHOWN_OK || fails.get() == 0) return;
+        synchronized (fails) {
+            if (gen != outputGen || fails.getAndSet(0) == 0) return;
+        }
+        listener.onTrouble(width, height, true, 0);
     }
 
     /** Возможности декодера H.264, который выдаёт createDecoderByType; null — не узнать. */
@@ -568,7 +606,7 @@ final class VideoDec {
                                 return;
                             }
                             decoded++;
-                            shown();
+                            shown(myGen);
                             if (smoothMs > 0) {
                                 // Плавность: на экран к своему моменту — система сама
                                 // покажет его вовремя или пропустит опоздавший.
@@ -616,6 +654,7 @@ final class VideoDec {
                 }, handler);
                 c.configure(fmt, surface, null, 0);
                 gen = myGen;
+                outputs = new Outputs(isAv1);
                 freeIn.clear();
                 codec = c;
                 c.start();
@@ -625,7 +664,6 @@ final class VideoDec {
                     sps = s;
                     pps = p;
                 }
-                decodedAtStart = decoded;
                 String k = isAv1 ? "AV1" : "H.264";
                 // Смена кодека или декодера — в журнал; пересборка того же (новый SPS) — нет, она частая.
                 if (!k.equals(kind) || !c.getName().equals(codecName))
@@ -639,7 +677,7 @@ final class VideoDec {
             } catch (IOException | RuntimeException e) {
                 Zhurnal.often("декодер сборка " + isAv1 + attempt, "декодер: " + (isAv1 ? "AV1" : "H.264") + " " + w + "×" + h
                         + " не собрался (попытка " + (attempt + 1) + ")", e);
-                codec = null;
+                if (codec != null) detachLocked();
                 if (c != null) {
                     try { c.release(); } catch (RuntimeException ignored) { }
                 }

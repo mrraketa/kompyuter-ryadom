@@ -794,7 +794,9 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
                             if (pendingKey != this) return;
                             pendingKey = null;
                         }
-                        if (s == session && v == video && w == v.ws()) v.reconnect(w);
+                        // Пока ждали повтор, декодер мог уже показать 30 кадров.
+                        // Срочные запросы без паузы по-прежнему выполняются сразу.
+                        if (s == session && v == video && w == v.ws() && dec.needsRetry()) v.reconnect(w);
                     }
                 };
                 ui.postDelayed(pendingKey, wait);
@@ -3706,6 +3708,9 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
 
     private void switchLan(Session was, String lanUrl, boolean down) {
         if (training || isFinishing() || session != was) return;
+        // Пока шёл поиск после обрыва, каналы могли подняться сами.
+        // Для обычного перехода с работающего TLS есть отдельная проверка direct.
+        if (down && was.isUp()) return;
         Url l;
         try { l = Url.parse(lanUrl); } catch (IOException e) { return; }
         // Уже на этом адресе — сеанс и так пробует его сам, переоткрывать незачем.

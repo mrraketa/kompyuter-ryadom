@@ -12637,6 +12637,15 @@ static class Inp
         // Поле видимости 0/1 остаётся прежним для старых клиентов.
         return kind == 0 ? "0" : kind == 2 ? "1 i" : "1";
     }
+    // На ПК без физической мыши Windows не всегда создаёт указатель.
+    // Оставляем координаты Windows, а стрелку рисует только клиент.
+    // Не подменяем намеренное скрытие при наличии мыши или ввод пером.
+    internal static bool NeedsPointer(int flags, IntPtr handle, bool hasMouse)
+    {
+        return flags == 0 && handle == IntPtr.Zero && !hasMouse;
+    }
+    static volatile bool needsPointer;
+    public static bool PointerOutsideVideo { get { return needsPointer; } }
     public static int CursorState()
     {
         try
@@ -12644,10 +12653,13 @@ static class Inp
             Svc.Desk();
             CINFO ci = new CINFO();
             ci.cbSize = Marshal.SizeOf(typeof(CINFO));
-            if (!GetCursorInfo(ref ci)) return 1;
-            return CursorKind(ci.flags, ci.hCursor);
+            if (!GetCursorInfo(ref ci)) { needsPointer = false; return 1; }
+            bool missing = ci.flags == 0 && ci.hCursor == IntPtr.Zero &&
+                NeedsPointer(ci.flags, ci.hCursor, GetSystemMetrics(19) != 0); // SM_MOUSEPRESENT
+            needsPointer = missing;
+            return missing ? 1 : CursorKind(ci.flags, ci.hCursor);
         }
-        catch { return 1; }
+        catch { needsPointer = false; return 1; }
     }
 
     // Время последнего инъецированного ввода. Его шлёт только удалённый клиент
@@ -12876,7 +12888,7 @@ static class Enc
     static readonly Dictionary<object,int> cursorRequests = new Dictionary<object,int>();
     static readonly Dictionary<object,int> viewerAcks = new Dictionary<object,int>();
     static volatile int requestedCursor, currentCursor;
-    public static bool CursorSeparate { get { return currentCursor == Clean; } }
+    public static bool CursorSeparate { get { return currentCursor == Clean || Inp.PointerOutsideVideo; } }
     public static void Who(object k, string v, int cursor = 0)
     {
         lock (who)
@@ -13405,6 +13417,8 @@ static class Enc
     static readonly object tuneLk = new object();
     static int lastTune, lastUp;
     static volatile int lastBad;
+    // Счётчики решений под tuneLk за жизнь процесса, включая скрытые фильтром Jr.Rare.
+    static volatile int profileRestarts, tuneDropCount, tuneRiseCount;
     const int QuietMs = 15000;
     static int probeWait = QuietMs;
     static bool probeOpen;
@@ -13465,7 +13479,7 @@ static class Enc
             if (changed)
             {
                 ResetTune();
-                if (Clients > 0) Restart(Kbps);
+                if (Clients > 0) { profileRestarts++; Restart(Kbps); }
             }
         }
     }
@@ -13502,6 +13516,7 @@ static class Enc
             // На нижней границе ещё можно убрать накопившуюся очередь.
             if (target >= k) { Restart(k); return; }
             boundedWanted = true;
+            tuneDropCount++;
             Restart(target);
         }
     }
@@ -13560,6 +13575,7 @@ static class Enc
             lastTune = lastUp = now;
             demandAt = demandLast = 0;
             boundedWanted = up < KbpsWanted;
+            tuneRiseCount++;
             Restart(up);
         }
     }
@@ -13790,12 +13806,16 @@ static class Enc
         if (sw == w && sh == h) return src;
         return src + ":crop_left=" + x + ":crop_top=" + y + ":crop_right=" + (sw-w-x) + ":crop_bottom=" + (sh-h-y);
     }
-    internal static string AvcOutput(string args)
+    internal static string AvcOutput(string args, bool trimFiller = false)
     {
         const string suffix = "-f h264 -";
         if (!args.EndsWith(suffix, StringComparison.Ordinal)) return args;
         args = args.Replace("-flush_packets 1 -f h264 -", suffix);
+        // NVENC при CBR добирает поток до потолка пустыми NAL типа 12.
+        // Убираем их до трубы. В сеть и в расчёт нагрузки идёт только полезный поток.
+        // При несовместимом FFmpeg резервный Annex B запускается без этого фильтра.
         return args.Substring(0, args.Length - suffix.Length) +
+            (trimFiller ? "-bsf:v filter_units=remove_types=12 " : "") +
             "-flush_packets 1 -flvflags no_metadata+no_sequence_end+no_duration_filesize -f flv -";
     }
 
@@ -13863,7 +13883,7 @@ static class Enc
         string args = "-hide_banner -loglevel error " + CaptureArgs(idx, grab, mr, cq, av1, fr, dn, bounded);
         bool framed = !raw && !av1 && (encKind[idx] == "nvenc" || encKind[idx] == "cpu" || idx == GdiIndex)
             && args.EndsWith("-f h264 -", StringComparison.Ordinal);
-        if (framed) args = AvcOutput(args);
+        if (framed) args = AvcOutput(args, bounded);
         LastArgs = args;
         LastWhy = "";
         // Последние строки stderr ffmpeg (П-16): почему способ не дал кадра.
@@ -13921,7 +13941,9 @@ static class Enc
                 if (!any[0] && Mine(my)) { try { if (!q.HasExited) { wdKill[0] = true; q.Kill(); } } catch { } }
                 else if (any[0] && cursor == Clean && Mine(my))
                     Jr.Rare("видео:без-стрелки:" + cleanSource, 30000,
-                        "видео: первый кадр без стрелки Windows, " + cleanSource + ", " + (av1 ? "AV1" : "H.264") + ", до " + fr + " к/с");
+                        "видео: первый кадр без стрелки Windows, " + cleanSource + ", " + (av1 ? "AV1" : "H.264") + ", до " + fr + " к/с" +
+                        ", поколение " + Gen + ", кбит/с " + mr + "/" + KbpsWanted +
+                        ", с запуска (профиль/вниз/вверх) " + profileRestarts + "/" + tuneDropCount + "/" + tuneRiseCount);
             });
             wd.IsBackground = true;
             wd.Start();
@@ -19712,6 +19734,11 @@ f.addEventListener('input',chk);chk();
         public volatile int pingAt;
         public volatile bool pingOut;
         public volatile int pingSec;
+        public bool pingSent, pingWriting;
+        // Только /ws. Под замком только состояние ping и ожидание отправки pong.
+        public readonly object pingLk = new object();
+        public bool pongSending;
+        public byte[] nextPong;
         // Номер последнего применённого сдвига мыши. Телефон рисует курсор сам и
         // двигает его сразу за пальцем, а наше положение приходит к нему с
         // опозданием на всю дорогу. Без номера телефон не знает, какие его сдвиги
@@ -19933,7 +19960,89 @@ f.addEventListener('input',chk);chk();
         try { se.ns.Close(); } catch { }
     }
 
+    // У /ws два независимых инициатора ping. Синхронная запись встречного
+    // pong в читателе задерживала разбор уже пришедшего ответа на наш ping.
+    // Один отправитель на сеанс. Если ответы отстали, за текущим останется
+    // только самый свежий запрос. Команды и их порядок здесь не затрагиваем.
+    static bool InputPong(WsSess se, byte[] pay)
+    {
+        lock (se.pingLk)
+        {
+            if (!Run || se.dead) return false;
+            if (se.pongSending) { se.nextPong = pay; return true; }
+            se.pongSending = true;
+        }
+        return ThreadPool.QueueUserWorkItem(delegate
+        {
+            byte[] p = pay;
+            while (Run && !se.dead)
+            {
+                bool ok;
+                lock (se.wlk)
+                {
+                    // За время ожидания записи доступ могли закрыть.
+                    if (!Run || se.dead) return;
+                    ok = WsWrite(se, p, 10);   // WsWrite повторно входит в тот же замок
+                }
+                if (!ok) { InputWriteFailed(se); return; }
+                lock (se.pingLk)
+                {
+                    p = se.nextPong;
+                    se.nextPong = null;
+                    if (p == null) { se.pongSending = false; return; }
+                }
+            }
+        });
+    }
+
+    // Завершить ожидание может только один из двух потоков. Отмечаем
+    // принятый pong до передачи RTT. Просроченный ответ не оживляет канал.
+    static bool CheckInputPing(WsSess se, bool pong)
+    {
+        if (!se.pingOut) return true;
+        int ms;
+        lock (se.pingLk)
+        {
+            int now = Tk.Now;
+            if (se.dead || !Run) return false;
+            if (!se.pingOut) return true;
+            // Ответ мог прийти до выхода из Write. Он подтверждает связь,
+            // но замер RTT тогда включает время записи на этом ПК.
+            if (se.pingWriting)
+            {
+                if (pong) se.pingOut = false;
+                return true;
+            }
+            ms = unchecked(now - se.pingAt);
+            if (ms >= 0 && ms <= InputPingMs && !pong) return true;
+            if (ms < 0 || ms > InputPingMs) se.dead = true;
+            se.pingOut = false;
+        }
+        if (ms >= 0 && ms <= InputPingMs) { Grab.FeedNet(ms); return true; }
+        try { se.ns.Close(); } catch { }
+        Jr.Line("ввод: канал " + se.addr + " 10 с без ответа на ping — рву");
+        return false;
+    }
+
+    // CursorFeed сам может ждать замок записи. Страхуем прежнюю проверку
+    // независимым таймером. Старый вызов сверяет срок текущего ping.
+    const int InputPingMs = 10000;
+    static System.Threading.Timer InputDeadline(WsSess se)
+    {
+        return new System.Threading.Timer(delegate
+        {
+            try { CheckInputPing(se, false); }
+            catch (Exception ex) { Fail("канал ввода (срок ping)", ex); }
+        }, null, Timeout.Infinite, Timeout.Infinite);
+    }
+
     static void CursorFeed(WsSess se)
+    {
+        using (System.Threading.Timer deadline = InputDeadline(se))
+            CursorFeed(se, deadline);
+    }
+
+    static void CursorFeed(WsSess se, System.Threading.Timer deadline)
     {
         int lx = -1, ly = -1, ls = -1, lastKind = -1, sq;
         while (Run && !se.dead)
@@ -19958,25 +20067,38 @@ f.addEventListener('input',chk);chk();
                 // Пинг меряем ЗДЕСЬ, на канале ввода. На видеоканале он встаёт
                 // в очередь за кадрами и показывает её длину, а не длину дороги —
                 // из-за этого подстройка опиралась на выдуманное число.
-                if (!se.pingOut && Tk.Now - se.pingSec >= 1000)
+                if (!se.pingOut && (!se.pingSent || unchecked((uint)(Tk.Now - se.pingSec)) >= 1000u))
                 {
-                    se.pingSec = Tk.Now;
-                    se.pingAt = se.pingSec;
-                    se.pingOut = true;
-                    if (!WsWrite(se, new byte[0], 9)) { InputWriteFailed(se); break; }
+                    // Время ожидания другого писателя и самой записи не отнимаем
+                    // у клиента. Читатель не ждёт wlk, пока сеть занята.
+                    bool written;
+                    lock (se.wlk)
+                    {
+                        lock (se.pingLk)
+                        {
+                            if (!Run || se.dead) break;
+                            se.pingWriting = true;
+                            se.pingOut = true;
+                        }
+                        written = WsWrite(se, new byte[0], 9);
+                        lock (se.pingLk)
+                        {
+                            se.pingAt = se.pingSec = Tk.Now;
+                            se.pingSent = true;
+                            se.pingWriting = false;
+                        }
+                    }
+                    if (!written) { InputWriteFailed(se); break; }
+                    // Истечение при > 10000 мс. Если системный таймер проснулся
+                    // рано, проверим ещё через 16 мс.
+                    deadline.Change(InputPingMs + 1, 16);
                 }
                 // Ответа на ping нет 10 с — канал мёртв, хоть TCP этого ещё не
                 // заметил (обрыв без FIN: смена сети, сон ноутбука). Раньше ждали
                 // две минуты чтения, и всё это время держалось нажатое. Рвём:
                 // finally в WebSock отпустит его (П-2). Страница, телефон 0.32+
                 // и ноутбук 22+ отвечают на ping сами.
-                if (se.pingOut && Tk.Now - se.pingAt > 10000)
-                {
-                    Jr.Line("ввод: канал " + se.addr + " 10 с без ответа на ping — рву");
-                    se.dead = true;
-                    try { se.ns.Close(); } catch { }
-                    break;
-                }
+                if (!CheckInputPing(se, false)) break;
             }
             catch (Exception ex) { Fail("канал ввода (курсор)", ex); break; }
             // Локальную мышь опрашиваем как раньше. Удалённый сдвиг будит поток раньше.
@@ -20287,9 +20409,10 @@ f.addEventListener('input',chk);chk();
                 Enc.NoteAge(age);
                 // Когда захват общий, один зритель может запросить кадры без стрелки.
                 // Остальным новым клиентам отдаём подтверждённую позицию через канал ввода.
-                if (se.cursor == Enc.Native && separatePointer != Enc.CursorSeparate)
+                bool separateNow = se.cursor == Enc.Native && Enc.CursorSeparate;
+                if (separatePointer != separateNow)
                 {
-                    separatePointer = Enc.CursorSeparate;
+                    separatePointer = separateNow;
                     if (!WsWrite(se, Encoding.ASCII.GetBytes(separatePointer ? "cursor:separate" : "cursor:video"), 1)) break;
                 }
                 if (!WsWrite(se, msg, u.Data, 2)) { WriteFailed(se, "кадра"); break; }
@@ -20557,50 +20680,50 @@ f.addEventListener('input',chk);chk();
         // ниже ждёт две минуты и рвёт — поэтому раз в 30 с шлём ping: ответный
         // pong держит соединение живым.
         Mic.Sess mic = null;
-        if (mode == 5)
-        {
-            mic = Mic.Join(se.addr,
-                delegate(string word) { WsWrite(se, Encoding.ASCII.GetBytes(word), 1); },
-                delegate { se.dead = true; try { se.ns.Close(); } catch { } });
-            Thread kp = new Thread(delegate()
-            {
-                while (!se.dead)
-                {
-                    for (int w = 0; w < 300 && !se.dead; w++) Thread.Sleep(100);
-                    if (se.dead || !WsWrite(se, new byte[0], 9)) break;
-                }
-            });
-            kp.IsBackground = true;
-            kp.Start();
-        }
-        if (video)
-        {
-            int m = mode;
-            Thread tx = new Thread(delegate()
-            {
-                if (m == 3) WsSendAudio(se);
-                else if (m == 2 || m == 4) { se.av1ok = m == 4; WsSendH264(se); }
-                else WsSend(se);
-            });
-            tx.IsBackground = true;
-            tx.Start();
-        }
-
-        // По каналу ввода сервер сам шлёт положение курсора. Канал лёгкий и быстрый,
-        // так что телефон узнаёт, где мышь, гораздо раньше, чем увидит это на картинке.
-        if (mode == 0)
-        {
-            lock (heldLk) inSess.Add(se);
-            Thread cur = new Thread(delegate() { CursorFeed(se); });
-            cur.IsBackground = true;
-            cur.Start();
-        }
-
         ns.ReadTimeout = 120000;
         byte[] hd = new byte[8];
         byte[] mask = new byte[4];
         try
         {
+            if (mode == 5)
+            {
+                mic = Mic.Join(se.addr,
+                    delegate(string word) { WsWrite(se, Encoding.ASCII.GetBytes(word), 1); },
+                    delegate { se.dead = true; try { se.ns.Close(); } catch { } });
+                Thread kp = new Thread(delegate()
+                {
+                    while (!se.dead)
+                    {
+                        for (int w = 0; w < 300 && !se.dead; w++) Thread.Sleep(100);
+                        if (se.dead || !WsWrite(se, new byte[0], 9)) break;
+                    }
+                });
+                kp.IsBackground = true;
+                kp.Start();
+            }
+            if (video)
+            {
+                int m = mode;
+                Thread tx = new Thread(delegate()
+                {
+                    if (m == 3) WsSendAudio(se);
+                    else if (m == 2 || m == 4) { se.av1ok = m == 4; WsSendH264(se); }
+                    else WsSend(se);
+                });
+                tx.IsBackground = true;
+                tx.Start();
+            }
+
+            // По каналу ввода сервер сам шлёт положение курсора. Канал лёгкий и быстрый,
+            // так что телефон узнаёт, где мышь, гораздо раньше, чем увидит это на картинке.
+            if (mode == 0)
+            {
+                lock (heldLk) inSess.Add(se);
+                Thread cur = new Thread(delegate() { CursorFeed(se); });
+                cur.IsBackground = true;
+                cur.Start();
+            }
+
             // Выходим и по dead: отправка умерла — канал не должен жить ради pong (П-9).
             while (Run && !se.dead)
             {
@@ -20625,10 +20748,16 @@ f.addEventListener('input',chk);chk();
                 if (!Run || se.dead) break;
 
                 if (op == 8) break;
-                if (op == 9) { if (!WsWrite(se, pay, 10)) break; continue; }
+                if (op == 9)
+                {
+                    bool accepted = mode == 0 ? InputPong(se, pay) : WsWrite(se, pay, 10);
+                    if (!accepted) break;
+                    continue;
+                }
                 if (op == 10)
                 {
-                    if (se.pingOut) { Grab.FeedNet(Tk.Now - se.pingAt); se.pingOut = false; }
+                    // Наш ping пустой. Чужой служебный pong не подтверждает его.
+                    if (mode == 0 && pay.Length == 0 && !CheckInputPing(se, true)) break;
                     continue;
                 }
                 // Микрофону нужны и текст (on/off), и двоичные пакеты голоса.
@@ -20730,7 +20859,11 @@ f.addEventListener('input',chk);chk();
                 }
                 // В одном сообщении может приехать несколько команд, по одной на строку
                 foreach (string cmd in msg.Split('\n'))
+                {
+                    // Доступ могли отозвать прямо во время обработки пачки.
+                    if (!Run || se.dead) break;
                     if (cmd.Length > 0) DoInput(Query(cmd), se);
+                }
             }
         }
         catch (Exception ex) { Fail("канал " + (mode == 0 ? "ввода" : mode == 3 ? "звука" : mode == 5 ? "микрофона" : "видео") + " (чтение)", ex); }
@@ -20747,6 +20880,7 @@ f.addEventListener('input',chk);chk();
 
     static void DoInput(Dictionary<string, string> q, WsSess se)
     {
+        if (se != null && (!Run || se.dead)) return;
         try
         {
             string cmd = S(q, "c");
@@ -35102,7 +35236,7 @@ static class Upd
 
     // Номер этой версии. Поднимать при каждой выкладке: tools\podpisat.ps1 берёт
     // его отсюда и номер не больше прошлого подписанного не подписывает.
-    public const int Version = 94;
+    public const int Version = 95;
 
     static bool Verify(byte[] data, byte[] sg, string pub)
     {

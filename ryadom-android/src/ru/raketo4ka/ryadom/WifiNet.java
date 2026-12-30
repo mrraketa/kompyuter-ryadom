@@ -45,7 +45,9 @@ final class WifiNet extends ConnectivityManager.NetworkCallback implements Net.L
             Network n = cm.getActiveNetwork();
             NetworkCapabilities c = n == null ? null : cm.getNetworkCapabilities(n);
             long now = android.os.SystemClock.elapsedRealtime();
-            if (c == null) return history.sample(0, 0, now);
+            // У активной сети могут временно отсутствовать сведения о транспорте.
+            // Только отсутствие самой сети отмечаем как потерю связи.
+            if (c == null) return n == null && history.sample(0, 0, now);
             int kind = 0;
             if (c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) kind |= Handoff.WIFI;
             if (c.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) kind |= Handoff.MOBILE;
