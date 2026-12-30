@@ -1891,7 +1891,9 @@ sealed class Pacer : IVideoSink
     readonly object lk = new object();
     readonly Queue<KeyValuePair<double, Frame>> q = new Queue<KeyValuePair<double, Frame>>();
     readonly int[] road = new int[150], sorted = new int[150];
-    int roadN, roadPos;
+    int roadN, roadPos, origin;
+    long previousRecv, previousTs, seriesStart;
+    volatile int generation;
     // Поток очереди отдаёт кадр декодеру: пока он занят, новый кадр тоже встаёт в
     // очередь — два кадра разом в декодер нельзя, и порядок важен.
     bool busy;
@@ -1908,8 +1910,20 @@ sealed class Pacer : IVideoSink
     readonly object feed = new object();
 
     public void OnTiles(Tiles t) { lock (feed) to.OnTiles(t); }
-    public void OnVideoOpen() { lock (lk) q.Clear(); lock (feed) to.OnVideoOpen(); }
-    public void OnVideoFinished() { lock (lk) q.Clear(); lock (feed) to.OnVideoFinished(); }
+    void ClearPending()
+    {
+        // Один кадр мог уже покинуть очередь и ждать блокировку декодера.
+        lock (lk) { generation++; q.Clear(); Monitor.PulseAll(lk); }
+    }
+    public void OnVideoOpen()
+    {
+        // Приём выполняется одним потоком. Очередь очищалась, но 150 замеров
+        // предыдущего канала влияли на новый ещё несколько секунд после сна.
+        ClearPending();
+        roadN = roadPos = SmoothMs = 0;
+        lock (feed) to.OnVideoOpen();
+    }
+    public void OnVideoFinished() { ClearPending(); lock (feed) to.OnVideoFinished(); }
     public void Stop() { stop = true; lock (lk) { q.Clear(); Monitor.PulseAll(lk); } }
 
     public void OnFrame(Frame f)
@@ -1943,8 +1957,29 @@ sealed class Pacer : IVideoSink
     double ShowAt(Frame f, double now)
     {
         int m = Mode;
-        if (f.Ts < 0 || m == 2) { SmoothMs = 0; return now; }
-        int d = unchecked((int)((long)f.RecvAt - f.Ts));
+        if (f.Ts < 0 || m == 2) { roadN = roadPos = SmoothMs = 0; return now; }
+        // После долгой паузы даже живой сокет может пережить сон ноутбука.
+        // Короткий сетевой провал оставляем в статистике плавности.
+        // Четыре секунды — порог ранней проверки видеоканала. Считаем
+        // промежутки на обеих сторонах независимо, с учётом оборота u32.
+        int sourceGap = unchecked((int)(f.Ts - previousTs));
+        if (roadN != 0 && (f.RecvAt - previousRecv >= 4000 || sourceGap >= 4000 || sourceGap <= -4000))
+            roadN = roadPos = 0;
+        previousRecv = f.RecvAt;
+        previousTs = f.Ts;
+        // Относительно начала серии, чтобы переход метки u32 и смещение
+        // часов около границы int не превращали миллисекунды в часы.
+        int d = unchecked((int)(f.RecvAt - f.Ts));
+        // Первый ключевой кадр после пробуждения может задержаться, а за ним
+        // сразу прийти пачка. Учитываем её последний кадр, пока задержка
+        // убывает подряд. После первой ровной пары обычное окно неизменно.
+        if (roadN == 0) { origin = d; seriesStart = f.RecvAt; }
+        else if (roadN == 1 && f.RecvAt - seriesStart < 1500 && unchecked(d - origin) < -2)
+        {
+            origin = d;
+            roadN = roadPos = 0;
+        }
+        d = unchecked(d - origin);
         road[roadPos] = d;
         roadPos = (roadPos + 1) % road.Length;
         if (roadN < road.Length) roadN++;
@@ -1965,16 +2000,18 @@ sealed class Pacer : IVideoSink
             while (!stop)
             {
                 Frame f = null;
+                int channel;
                 lock (lk)
                 {
                     if (q.Count == 0) { Monitor.Wait(lk, 250); continue; }
                     double w = q.Peek().Key - Clock.MsF;
                     if (w > 1) { Monitor.Wait(lk, (int)Math.Min(w, 250)); continue; }
                     f = q.Dequeue().Value;
+                    channel = generation;
                     busy = true;
                     Monitor.PulseAll(lk);
                 }
-                try { lock (feed) to.OnFrame(f); } catch { }
+                try { lock (feed) { if (channel == generation) to.OnFrame(f); } } catch { }
                 lock (lk) busy = false;
             }
         }
@@ -2846,6 +2883,9 @@ sealed class VideoLink : Link
     protected override void OnOpen(Ws w)
     {
         openFrames = codedRun = 0;
+        // Между двумя разными каналами могло пройти несколько часов.
+        // Время переподключения видно отдельно в журнале связи.
+        lastAt = 0;
         Interlocked.Exchange(ref frameAt, Clock.Ms);
         Timing.Reset();
         sink.OnVideoOpen();
@@ -13606,7 +13646,7 @@ static class Program
 {
     // Номер версии живёт только здесь: СОБРАТЬ.bat берёт его отсюда для
     // ryadom-pc.json, а по json программа на ноутбуке узнаёт, что пора обновиться.
-    public const int Version = 43;
+    public const int Version = 44;
     internal static bool InHost;
 
     /// Куда класть записку о подмене (Upd) и журнал окна просмотра. null — к настройкам.
