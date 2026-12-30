@@ -13118,6 +13118,9 @@ static class Enc
         // тройной бюджет бережёт детали на смене сцены. На малой частоте меньше.
         int frames = bounded ? (fr >= 50 ? 3 : fr >= 30 ? 2 : 1) : 1;
         int buf = Math.Max(16, mr * frames / Math.Max(1, fr));
+        // При 60 к/с в ограниченном AV1 даём ещё полкадра на детали.
+        // На больших скоростях оставляем прежний предел всплеска.
+        if (av1 && bounded && fr == 60 && mr <= 25000) buf = Math.Max(16, mr * 7 / 120);
         string rc = bounded ? "-rc cbr -multipass qres -b:v " + mr + "k" :
             "-rc vbr -cq " + (av1 ? (cq * 5 + 2) / 4 : cq) + " -b:v 0";
         return rc + " -maxrate " + mr + "k -bufsize " + buf + "k -delay 0";
@@ -13614,6 +13617,7 @@ static class Enc
     static void LoopBody(string exe, int my)
     {
         int retryStart = 0;
+        bool[] raw = new bool[encKind.Length];
         while (Mine(my))
         {
             if (Svc.LocalPause) { Thread.Sleep(100); continue; }
@@ -13628,9 +13632,20 @@ static class Enc
             int attemptAt = Tk.Now;
             int budgetStart = retryStart;
             retryStart = 0;
-            try { got = One(exe, my, ref gfx, ref bounded, budgetStart); }
+            int attempted = EncIdx;
+            bool retryRaw = false;
+            try { got = One(exe, my, ref gfx, ref bounded, budgetStart, raw[attempted], ref retryRaw); }
             catch (Exception ex) { LastWhy = "ffmpeg не запустился: " + ex.GetType().Name + ": " + Jr.OneLine(ex.Message); }
             bool deliberate = stopEpoch != ep || Svc.LocalPause;
+            // Однократно повторяем с обычным Annex B при несовместимом FFmpeg.
+            // Не меняем выбранный кодер и не удваиваем срок запуска.
+            if (retryRaw && !deliberate && Mine(my))
+            {
+                raw[attempted] = true;
+                retryStart = got ? 0 : (budgetStart != 0 ? budgetStart : attemptAt);
+                Jr.Rare("кодер:avc-pipe", 60000, "видео: возвращаю прежнее чтение H.264");
+                continue;
+            }
             if (bounded && !deliberate && Mine(my))
             {
                 // Даже выдав первый кадр, драйвер может упасть на втором.
@@ -13642,7 +13657,7 @@ static class Enc
                 // На обе попытки захвата один срок. При зависании WGC сразу идём к GDI.
                 if (!gfx || unchecked((uint)(Tk.Now - attemptAt)) < 1000)
                 {
-                    retryStart = attemptAt;
+                    retryStart = budgetStart != 0 ? budgetStart : attemptAt;
                     continue;
                 }
             }
@@ -13747,7 +13762,16 @@ static class Enc
         if (sw == w && sh == h) return src;
         return src + ":crop_left=" + x + ":crop_top=" + y + ":crop_right=" + (sw-w-x) + ":crop_bottom=" + (sh-h-y);
     }
-    static bool One(string exe, int my, ref bool gfx, ref bool bounded, int budgetStart)
+    internal static string AvcOutput(string args)
+    {
+        const string suffix = "-f h264 -";
+        if (!args.EndsWith(suffix, StringComparison.Ordinal)) return args;
+        args = args.Replace("-flush_packets 1 -f h264 -", suffix);
+        return args.Substring(0, args.Length - suffix.Length) +
+            "-flush_packets 1 -flvflags no_metadata+no_sequence_end+no_duration_filesize -f flv -";
+    }
+
+    static bool One(string exe, int my, ref bool gfx, ref bool bounded, int budgetStart, bool raw, ref bool retryRaw)
     {
         int mr = Math.Max(Floor, Math.Min(100000, Kbps));
         int fr = Math.Max(5, Math.Min(MaxFps, Fps));
@@ -13806,6 +13830,9 @@ static class Enc
         bounded = boundedWanted && Adapt && !boundedUnsupported && encKind[idx] == "nvenc" && mr < KbpsWanted;
         if (Mine(my)) BoundedActive = bounded;
         string args = "-hide_banner -loglevel error " + CaptureArgs(idx, grab, mr, cq, av1, fr, dn, bounded);
+        bool framed = !raw && !av1 && (encKind[idx] == "nvenc" || encKind[idx] == "cpu" || idx == GdiIndex)
+            && args.EndsWith("-f h264 -", StringComparison.Ordinal);
+        if (framed) args = AvcOutput(args);
         LastArgs = args;
         LastWhy = "";
         // Последние строки stderr ffmpeg (П-16): почему способ не дал кадра.
@@ -13849,11 +13876,13 @@ static class Enc
         // Оставляем время на H.264, даже когда AV1 завис без ошибки.
         // Поиск H.264 на неизвестном железе сохраняет прежний срок.
         bool[] any = new bool[1], wdKill = new bool[1];
-        if (!EncLocked || av1 || cursor == Clean || bounded || budgetStart != 0)
+        if (!EncLocked || av1 || framed || cursor == Clean || bounded || budgetStart != 0)
         {
             int ticks = bounded ? 15 : gfx ? 24 : av1 ? 20 : 50;
             if (budgetStart != 0)
                 ticks = Math.Max(1, ticks - (Math.Max(0, Tk.Now - budgetStart) + 99) / 100);
+            // Проба упаковки и запасной путь делят исходный срок запуска.
+            if (framed) ticks = Math.Max(1, ticks / 2);
             string cleanSource = gfx ? (Svc.Agent ? "WGC пользователя" : "WGC") : "GDI";
             Thread wd = new Thread(delegate()
             {
@@ -13870,17 +13899,31 @@ static class Enc
         // Ручка трубы — спросить, не лежит ли в ней ещё что-то (см. ниже, «кадр
         // целиком»). Читаем мимо буфера FileStream: кусок 64 КБ больше его 4 КБ,
         // так что спрятанных в нём байт не бывает.
-        if (av1)
+        if (av1 || framed)
         {
-            ReadIvf(q, so, any, my, fr);
-            if (any[0]) av1Proven[idx] = true;
-            else if (wdKill[0] && Mine(my)) av1TimedOut = true;
-            Why(q, err, wdKill[0], any[0], my);
-            try { if (!q.HasExited) q.Kill(); }
-            catch { }
-            Forget(q);
-            try { so.Dispose(); q.Dispose(); } catch { }
-            return any[0];
+            try
+            {
+                if (av1)
+                {
+                    ReadIvf(q, so, any, my, fr);
+                    if (any[0]) av1Proven[idx] = true;
+                    else if (wdKill[0] && Mine(my)) av1TimedOut = true;
+                }
+                else
+                {
+                    try { ReadAvc(so, any, my); }
+                    catch (IOException) { }
+                    retryRaw = Mine(my);
+                }
+                Why(q, err, wdKill[0], any[0], my);
+                return any[0];
+            }
+            finally
+            {
+                try { if (!q.HasExited) q.Kill(); } catch { }
+                Forget(q);
+                try { so.Dispose(); q.Dispose(); } catch { }
+            }
         }
         SafeHandle pipe = null;
         try { FileStream fso = so as FileStream; if (fso != null) pipe = fso.SafeFileHandle; }
@@ -14065,6 +14108,148 @@ static class Enc
             " мс, данные " + (end - header) + " мс, шаг PTS " + ptsStep;
         ThreadPool.QueueUserWorkItem(delegate { Jr.Rare("video:ivf-gap", detail); });
     }
+    // FFmpeg пишет в локальную трубу один FLV-тег на пакет H.264. Длина известна
+    // сразу. На проводе остаётся Annex B. Не ждём следующий кадр и не угадываем
+    // конец текущего по размеру чтения. Разбираем только свой профиль AVC.
+    internal sealed class AvcPipe
+    {
+        readonly Stream input;
+        readonly byte[] head = new byte[16];
+        byte[] config;
+        bool started, sentKey;
+        internal AvcPipe(Stream s) { input = s; }
+
+        static int Big(byte[] b, int p)
+        {
+            return (b[p] << 24) | (b[p + 1] << 16) | (b[p + 2] << 8) | b[p + 3];
+        }
+
+        static void StartCode(byte[] b, int p)
+        {
+            b[p] = b[p + 1] = b[p + 2] = 0;
+            b[p + 3] = 1;
+        }
+
+        // AVCDecoderConfigurationRecord. FFmpeg выдаёт 4-байтовые длины NAL.
+        static byte[] Config(byte[] data)
+        {
+            if (data.Length < 7 || data[0] != 1 || data[4] != 255) return null;
+            byte[] result = new byte[data.Length * 2];
+            int p = 5, n = 0;
+            for (int kind = 7; kind <= 8; kind++)
+            {
+                if (p >= data.Length) return null;
+                int count = data[p++] & (kind == 7 ? 31 : 255);
+                if (count == 0) return null;
+                for (int i = 0; i < count; i++)
+                {
+                    if (p + 2 > data.Length) return null;
+                    int len = (data[p] << 8) | data[p + 1]; p += 2;
+                    if (len < 2 || len > data.Length - p || (data[p] & 0x9f) != kind) return null;
+                    StartCode(result, n);
+                    Buffer.BlockCopy(data, p, result, n + 4, len);
+                    p += len; n += len + 4;
+                }
+            }
+            Array.Resize(ref result, n);
+            return result;
+        }
+
+        internal byte[] Next(out bool key)
+        {
+            key = false;
+            if (!started)
+            {
+                // FLV v1, только видео, стандартный заголовок и PreviousTagSize0.
+                if (!ReadAll(input, head, 13) || Big(head, 0) != 0x464c5601 ||
+                    head[4] != 1 || Big(head, 5) != 9 || Big(head, 9) != 0) return null;
+                started = true;
+            }
+            for (;;)
+            {
+                if (!ReadAll(input, head, 16) || head[0] != 9 || (head[11] != 0x17 && head[11] != 0x27)) return null;
+                int size = (head[1] << 16) | (head[2] << 8) | head[3];
+                bool setup = head[12] == 0;
+                if (size <= 5 || (setup ? size > 65536 : head[12] != 1 || config == null)) return null;
+                byte[] data = new byte[size - 5];
+                if (!ReadAll(input, data, data.Length) || !ReadAll(input, head, 4) ||
+                    Big(head, 0) != size + 11) return null;
+                if (setup)
+                {
+                    config = Config(data);
+                    if (config == null) return null;
+                    sentKey = false;
+                    continue;
+                }
+                bool slice = false, idr = false;
+                int sps = -1, sl = 0, pps = -1, end = -1, aud = 0;
+                for (int p = 0; p < data.Length; )
+                {
+                    if (data.Length - p < 5) return null;
+                    int n = Big(data, p);
+                    if (n < 2 || n > data.Length - p - 4 || (data[p + 4] & 128) != 0) return null;
+                    int type = data[p + 4] & 31;
+                    if (type == 5) idr = true;
+                    if (type == 1) slice = true;
+                    if (type == 9 && p == 0) aud = n + 4;
+                    if (type == 7)
+                    {
+                        if (slice || idr || sps >= 0) return null;
+                        sps = p; sl = 4 + n;
+                    }
+                    if (type == 8)
+                    {
+                        if (slice || idr || pps >= 0 || sps < 0) return null;
+                        pps = p; end = p + 4 + n;
+                    }
+                    StartCode(data, p);
+                    p += 4 + n;
+                }
+                if ((!idr && (!slice || !sentKey)) || (idr && slice)) return null;
+                if (sps >= 0)
+                {
+                    // Смена параметров целиком перед IDR. Не смешиваем старый
+                    // PPS с новым SPS и не добавляем параметры за первым срезом.
+                    if (!idr || pps < 0 || end - sps > 65536) return null;
+                    config = new byte[sl + end - pps];
+                    Buffer.BlockCopy(data, sps, config, 0, sl);
+                    Buffer.BlockCopy(data, pps, config, sl, end - pps);
+                }
+                if (idr)
+                {
+                    if (sps < 0)
+                    {
+                        byte[] full = new byte[config.Length + data.Length];
+                        Buffer.BlockCopy(data, 0, full, 0, aud);
+                        Buffer.BlockCopy(config, 0, full, aud, config.Length);
+                        Buffer.BlockCopy(data, aud, full, aud + config.Length, data.Length - aud);
+                        data = full;
+                    }
+                    sentKey = key = true;
+                }
+                return data;
+            }
+        }
+    }
+
+    static void ReadAvc(Stream so, bool[] any, int my)
+    {
+        var reader = new AvcPipe(so);
+        int fc = 0, tsec = Tk.Now;
+        while (Mine(my))
+        {
+            bool key;
+            byte[] d = reader.Next(out key);
+            if (d == null) return;
+            Hold(0);
+            Push(d, key, false, my);
+            any[0] = true;
+            fc++;
+            if (Tk.Now - tsec >= 1000)
+            { RealFps = fc; fc = 0; tsec = Tk.Now; }
+        }
+    }
+
     static void ReadIvf(Process q, Stream so, bool[] any, int my, int fps)
     {
         byte[] h = new byte[32];
@@ -21116,19 +21301,21 @@ var tiles=false;
 function paint(ab){
   /* Плитки идут уменьшенными: их размер и есть наша система координат,
      иначе курсор живёт в больших числах, а картинка в маленьких. */
-  tiles=true;
   var d=new DataView(ab),u=new Uint8Array(ab);
   if(d.getUint8(0)!==0xA1)return;
+  if(!tiles){tiles=true;vDiscard(); waitKey=true;}
+  var epoch=vEpoch;
   var tc=d.getUint8(1),tr=d.getUint8(2);
   var W=d.getUint16(3),H=d.getUint16(5),n=d.getUint8(7);
   /* Запасной путь всегда шлёт экран целиком */
-  if(cv.width!==W||cv.height!==H){
-    cv.width=W;cv.height=H;
+  var resized=cv.width!==W||cv.height!==H;
+  if(resized||scrW!==W||scrH!==H||cropX||cropY||cropW!==W||cropH!==H){
+    if(resized){epoch=++vEpoch;cv.width=W;cv.height=H;}
     scrW=W;scrH=H;cropX=0;cropY=0;cropW=W;cropH=H;doFit();
   }
   if(n===0){ /* ноль плиток значит: дальше весь кадр одним куском */
     createImageBitmap(new Blob([u.subarray(8)],{type:'image/jpeg'})).then(function(bm){
-      cx.drawImage(bm,0,0);bm.close&&bm.close();
+      if(tiles&&epoch===vEpoch)cx.drawImage(bm,0,0);bm.close&&bm.close();
     }).catch(function(){});
     mjpeg=false;return;
   }
@@ -21142,7 +21329,7 @@ function paint(ab){
     var x0=(c*W/tc)|0,y0=(r*H/tr)|0;
     (function(x,y){
       createImageBitmap(new Blob([part],{type:'image/jpeg'})).then(function(bm){
-        cx.drawImage(bm,x,y);bm.close&&bm.close();
+        if(tiles&&epoch===vEpoch)cx.drawImage(bm,x,y);bm.close&&bm.close();
       }).catch(function(){});
     })(x0,y0);
   }
@@ -21217,11 +21404,28 @@ function decInit(){
    момент «время кадра + сдвиг»: сдвиг — наименьшая дорога за последние
    ~150 кадров плюс запас под 95 % заминок, до 150 мс («авто») или 40–300
    («плавно»). Время показа едет в timestamp кадра через раскодировщик. */
-var vq=[],vRaf=0,vRoad=[],vSmMs=0;
+var vq=[],vRaf=0,vRoad=[],vSmMs=0,vEpoch=0;
+var vHigh=-1,vFloor=0,vOffset=0;
+/* У декодера с пустой очередью ещё может быть готов старый кадр.
+   Разводим отметки разных областей, сохраняя срок показа в микросекундах. */
+function vStamp(ts){
+  var stamp=Math.round(vShowAt(ts)*1000)+vOffset;
+  vHigh=Math.max(vHigh,stamp);
+  return stamp;
+}
+function vDue(f){return (f.timestamp-vOffset)/1000;}
+function vDiscard(){
+  vFloor=vHigh+1;
+  vOffset=Math.max(0,vFloor-Math.floor(performance.now()*1000));
+  vEpoch++;clearTimeout(vRaf);vRaf=0;
+  while(vq.length)vq.shift().close();
+  vRoad.length=0;vSmMs=0;
+}
 function vShowAt(ts){
   var now=performance.now();
   if(ts<0||vSmooth===2){ vSmMs=0; return now; }
   var d=now-ts;
+  if(vRoad.length&&Math.abs(d-vRoad[vRoad.length-1])>2147483648)vRoad.length=0;
   vRoad.push(d); if(vRoad.length>150)vRoad.shift();
   var s=vRoad.slice().sort(function(a,b){return a-b;});
   var base=s[0],p95=s[Math.min(s.length-1,Math.floor(s.length*0.95))];
@@ -21238,9 +21442,9 @@ function vPaint(f){
   cx.drawImage(f,0,0);f.close();vDraw++;
 }
 function vOut(f){
-  if(parked){f.close();return;}
+  if(parked||tiles||waitKey||f.timestamp<vFloor){f.close();return;}
   decFailures=0;
-  if(f.timestamp/1000<=performance.now()+2){
+  if(vDue(f)<=performance.now()+2){
     while(vq.length)vq.shift().close();
     vPaint(f); return;
   }
@@ -21253,13 +21457,13 @@ function vOut(f){
    (проверка 20.10.2026: 12 кадров/с вместо 30). */
 function vArm(){
   if(vRaf||!vq.length)return;
-  vRaf=setTimeout(vTick,Math.max(0,vq[0].timestamp/1000-performance.now()));
+  vRaf=setTimeout(vTick,Math.max(0,vDue(vq[0])-performance.now()));
 }
 /* Рисуем самый свежий из тех, чьё время пришло. */
 function vTick(){
   vRaf=0;
   var now=performance.now(),last=null;
-  while(vq.length&&vq[0].timestamp/1000<=now+2){ if(last)last.close(); last=vq.shift(); }
+  while(vq.length&&vDue(vq[0])<=now+2){ if(last)last.close(); last=vq.shift(); }
   if(last)vPaint(last);
   vArm();
 }
@@ -21275,10 +21479,14 @@ function feedH264(ab){
   var nx=d.getUint16(2),ny=d.getUint16(4),nw=d.getUint16(6),nh=d.getUint16(8);
   if((u[1]&2)&&ab.byteLength>=18){ fts=d.getUint32(14,true); hl=18; }
   var sw=d.getUint16(10),sh=d.getUint16(12);
+  var fresh=tiles||waitKey;
+  if(tiles){tiles=false;vDiscard();}
   if(sw&&(sw!==scrW||sh!==scrH)){scrW=sw;scrH=sh;doFit();}
   if(nw&&(nx!==cropX||ny!==cropY||nw!==cropW||nh!==cropH)){
     cropX=nx;cropY=ny;cropW=nw;cropH=nh;
-    if(cv.width!==nw||cv.height!==nh){cv.width=nw;cv.height=nh;}
+    fresh=true;
+    /* Размер холста задаёт сам декодированный кадр в vPaint. */
+    vDiscard();
     apply();
   }
   /* Декодер так и не поднялся — уходим на запасной путь, а не показываем чёрное */
@@ -21295,7 +21503,8 @@ function feedH264(ab){
   }
   h264Fail=0;
   var av1=u[0]===0xA6;
-  if(av1!==decAv1){
+  if(av1!==decAv1||(fresh&&key&&dec.decodeQueueSize>0)){
+    if(av1!==decAv1)vDiscard();
     /* Сменился кодек — перенастраиваем и ждём опорный кадр (с него смена и начинается). */
     if(av1&&!av1Cfg)return;
     try{ dec.reset(); dec.configure(av1?av1Cfg:h264Cfg); decAv1=av1; waitKey=true; }
@@ -21305,7 +21514,7 @@ function feedH264(ab){
   try{
     dec.decode(new EncodedVideoChunk({
       type:key?'key':'delta',
-      timestamp:Math.round(vShowAt(fts)*1000),
+      timestamp:vStamp(fts),
       data:u.subarray(hl)
     }));
   }catch(e){ waitKey=true; }
@@ -21343,7 +21552,7 @@ function wvOpen(){
       if(head===0xA2||head===0xA6) feedH264(ab);
       else paint(ab);
     };
-    wv.onclose=function(){frameReset();wvOk=false;wv=null;wvTry++;wrap.classList.add('lost');
+    wv.onclose=function(){frameReset();vDiscard();waitKey=true;wvOk=false;wv=null;wvTry++;wrap.classList.add('lost');
       /* Новый ключевой кадр нужен после готовности декодера, как при входе. */
       setTimeout(videoStart,Math.min(5000,300*wvTry));};
     wv.onerror=function(){try{wv.close();}catch(e){}};
@@ -22737,9 +22946,7 @@ if(appleMobile){
     retire(ws);ws=null;wsRdy=false;
     retire(wv);wv=null;wvOk=false;waitKey=true;
     if(mjpeg){v.removeAttribute('src');v.style.display='none';cv.style.display='block';mjpeg=false;}
-    frameReset();vLast=0;vRoad.length=0;
-    clearTimeout(vRaf);vRaf=0;
-    while(vq.length)vq.shift().close();
+    frameReset();vLast=0;vDiscard();
     retire(sa);sa=null;sndFlush();
     if(actx)try{actx.suspend().catch(function(){});}catch(e){}
   }
@@ -34777,7 +34984,7 @@ static class Upd
 
     // Номер этой версии. Поднимать при каждой выкладке: tools\podpisat.ps1 берёт
     // его отсюда и номер не больше прошлого подписанного не подписывает.
-    public const int Version = 88;
+    public const int Version = 89;
 
     static bool Verify(byte[] data, byte[] sg, string pub)
     {

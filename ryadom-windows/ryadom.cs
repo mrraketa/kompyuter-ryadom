@@ -5092,7 +5092,7 @@ abstract class MftBase : IDisposable
         return 0;
     }
 
-    void Emit(IMFMediaBuffer mb)
+    protected virtual void Emit(IMFMediaBuffer mb)
     {
         IntPtr p;
         int max, cur;
@@ -5362,6 +5362,61 @@ static class Av1
     }
 }
 
+// Путь через видеокарту. Все типы COM приватны для декодера.
+static class VideoDX
+{
+    [ComImport, Guid("eb533d5d-2db6-40f8-97a9-494692014f07"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IManager
+    {
+        void _Close(); void _Service(); void _Lock(); void _Open();
+        [PreserveSig] int ResetDevice(IntPtr device, uint token);
+    }
+    [ComImport, Guid("9b7e4e00-342c-4106-a19f-4f2704f689f0"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMulti
+    {
+        void _Enter(); void _Leave();
+        [PreserveSig] int SetMultithreadProtected(int enable);
+        [PreserveSig] int GetMultithreadProtected();
+    }
+    [DllImport("mfplat.dll")] static extern int MFCreateDXGIDeviceManager(out uint token, out IManager dev);
+    [DllImport("d3d11.dll")] static extern int D3D11CreateDevice(IntPtr adapter, int type, IntPtr soft, int flags,
+        IntPtr levels, int count, int sdk, out IntPtr dev, out int lvl, out IntPtr ctx);
+
+    public static bool TryEnable(IMFTransform decoder, IMFAttributes a)
+    {
+        IntPtr device = IntPtr.Zero, context = IntPtr.Zero, ptr = IntPtr.Zero;
+        IManager mgr = null;
+        object wrapper = null;
+        try
+        {
+            Guid aware = new Guid("206b4fc8-fcf9-4c51-afe3-9764369e33a0");
+            int value, level;
+            if (a.GetUINT32(ref aware, out value) != 0 || value == 0) return false;
+            // Только штатный видеодрайвер. Без программного D3D и без
+            // общего контекста с потоком показа. 0x800 VIDEO_SUPPORT, 0x20 BGRA.
+            uint token;
+            if (MFCreateDXGIDeviceManager(out token, out mgr) != 0 || mgr == null) return false;
+            if (D3D11CreateDevice(IntPtr.Zero, 1, IntPtr.Zero, 0x820, IntPtr.Zero, 0, 7, out device, out level, out context) != 0) return false;
+            wrapper = Marshal.GetObjectForIUnknown(context);
+            IMulti multi = wrapper as IMulti;
+            if (multi == null) return false;
+            multi.SetMultithreadProtected(1);
+            if (multi.GetMultithreadProtected() == 0 || mgr.ResetDevice(device, token) != 0) return false;
+            ptr = Marshal.GetIUnknownForObject(mgr);
+            // MFT_MESSAGE_SET_D3D_MANAGER до согласования типов.
+            return decoder.ProcessMessage(2, ptr) == 0;
+        }
+        catch { return false; }
+        finally
+        {
+            if (ptr != IntPtr.Zero) Marshal.Release(ptr);
+            Mf.Free(mgr); Mf.Free(wrapper);
+            if (context != IntPtr.Zero) Marshal.Release(context);
+            if (device != IntPtr.Zero) Marshal.Release(device);
+        }
+    }
+}
+
 /// Декодер картинки из Media Foundation: H.264 или AV1. Выход — NV12 в оперативной памяти.
 /// Режим низкой задержки обязателен: без него декодер копит несколько кадров,
 /// прежде чем отдать первый, и картинка отстаёт на лишние 100–200 мс.
@@ -5369,7 +5424,7 @@ static class Av1
 /// H.264 остаётся основным и запасным путём, а AV1 просим, только найдя декодер.
 sealed class VideoDec : MftBase
 {
-    public bool LowLatency, Av1;
+    public bool LowLatency, Av1, D3D11;
     public string How = "";
     public string Codec { get { return Av1 ? "AV1" : "H.264"; } }
     // Раскладка NV12 в выходном буфере: ширина строки, высота плоскости яркости
@@ -5377,7 +5432,9 @@ sealed class VideoDec : MftBase
     public int W, H, Stride, VisX, VisY, VisW, VisH;
     public Action<IntPtr, int> Out;
 
-    public static VideoDec Create(out string err)
+    public static VideoDec Create(out string err) { return Create(false, out err); }
+
+    public static VideoDec Create(bool gpu, out string err)
     {
         err = "";
         if (!Mf.Start()) { err = "Media Foundation недоступна: " + Mf.StartError; return null; }
@@ -5411,7 +5468,7 @@ sealed class VideoDec : MftBase
         d.Mft = t; d.Name = name; d.How = how;
         try
         {
-            d.Setup(Mf.H264, 0, 0);
+            d.Setup(Mf.H264, 0, 0, gpu);
             return d;
         }
         catch (Exception e)
@@ -5468,7 +5525,9 @@ sealed class VideoDec : MftBase
     /// во входном типе декодеры AV1 тип не принимают (у H.264 размер берётся
     /// из SPS). Сменится размер — придёт новый заголовок последовательности
     /// и смена формата на выходе, как у H.264.
-    public static VideoDec CreateAv1(int w, int h, out string err)
+    public static VideoDec CreateAv1(int w, int h, out string err) { return CreateAv1(w, h, false, out err); }
+
+    public static VideoDec CreateAv1(int w, int h, bool gpu, out string err)
     {
         err = "";
         if (!Mf.Start()) { err = "Media Foundation недоступна: " + Mf.StartError; return null; }
@@ -5484,7 +5543,7 @@ sealed class VideoDec : MftBase
             if (t == null) continue;
             VideoDec x = new VideoDec();
             x.Mft = t; x.Name = names[i]; x.How = "MFTEnumEx"; x.Av1 = true;
-            try { x.Setup(Mf.AV1, w, h); d = x; }
+            try { x.Setup(Mf.AV1, w, h, gpu); d = x; }
             catch (Exception e) { err = "«" + names[i] + "» не настроился: " + e.Message; x.Dispose(); }
         }
         foreach (IMFActivate a in l) Mf.Free(a);
@@ -5492,13 +5551,17 @@ sealed class VideoDec : MftBase
         return d;
     }
 
-    void Setup(Guid sub, int w, int h)
+    void Setup(Guid sub, int w, int h, bool gpu)
     {
         IMFAttributes a;
         if (Mft.GetAttributes(out a) == 0 && a != null)
         {
-            a.SetUINT32(ref Mf.LowLatency, 1);
-            Mf.Free(a);
+            try
+            {
+                a.SetUINT32(ref Mf.LowLatency, 1);
+                if (gpu) D3D11 = VideoDX.TryEnable(Mft, a);
+            }
+            finally { Mf.Free(a); }
         }
         ICodecAPI c = Mft as ICodecAPI;
         if (c != null)
@@ -5560,6 +5623,39 @@ sealed class VideoDec : MftBase
             int cx = BitConverter.ToInt32(ap, 8), cy = BitConverter.ToInt32(ap, 12);
             if (cx > 0 && cy > 0 && ox >= 0 && oy >= 0 && ox + cx <= W && oy + cy <= H) { VisX = ox; VisY = oy; VisW = cx; VisH = cy; }
         }
+    }
+
+    // На видеокарте обычный Lock допускает запись и обратную копию.
+    // Запрашиваем только чтение и только для проверенной раскладки NV12.
+    [ComImport, Guid("33ae5ea6-4316-436f-8ddd-d73d22f829ec"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IBuffer2
+    {
+        void _Lock2D();
+        [PreserveSig] int Unlock2D();
+        void _Scan(); void _Format(); void _Length(); void _CopyTo(); void _CopyFrom();
+        [PreserveSig] int Lock2DSize(int flags, out IntPtr scan, out int pitch, out IntPtr start, out uint length);
+    }
+
+    protected override void Emit(IMFMediaBuffer mb)
+    {
+        IBuffer2 surface = D3D11 ? mb as IBuffer2 : null;
+        IntPtr scan, start;
+        int pitch;
+        uint size;
+        if (surface != null && surface.Lock2DSize(1, out scan, out pitch, out start, out size) == 0)
+        {
+            try
+            {
+                if (scan != IntPtr.Zero && scan == start && pitch == Stride && pitch >= W && W > 0 && H > 0
+                    && (H & 1) == 0 && size <= int.MaxValue && (long)pitch * H / 2 * 3 == size)
+                {
+                    OnOutput(scan, (int)size);
+                    return;
+                }
+            }
+            finally { surface.Unlock2D(); }
+        }
+        base.Emit(mb);
     }
 
     protected override int MinOut() { return Stride * H * 3 / 2; }
@@ -6635,6 +6731,47 @@ sealed class VideoPipe : IVideoSink
     public readonly Presenter Pres = new Presenter();
     VideoDec dec;
     bool decTried, waitKey = true, av1;
+    // Отказ конкретного пути действует только до конца просмотра.
+    bool noDxH264, noDxAv1;
+    int submittedNv12, emptyFrames;
+    // Не больше двух ещё не показанных кадров с начала GOP.
+    // Их можно отдать прежнему декодеру, не дожидаясь нового ключевого.
+    readonly List<Frame> dxStart = new List<Frame>(2);
+
+    void ForgetStart()
+    {
+        dxStart.Clear();
+        emptyFrames = 0;
+    }
+
+    void RetryWithoutDx(Frame f, bool blank)
+    {
+        BlockDx();
+        dec.Dispose(); dec = null; decTried = false;
+        waitKey = true;
+        Resets++;
+        Diag.Rare("резерв декодера", "картинка: D3D11 не отдал кадр, повторяю без ускорения на том же кодеке");
+        Frame[] saved = dxStart.ToArray();
+        ForgetStart();
+        if (!blank || (!f.Key && saved.Length == 0))
+        {
+            Action ask = NeedKey;
+            if (ask != null) ask();
+            return;
+        }
+        // Для этого кодека ускорение уже отключено. Повтор возможен один раз.
+        if (!f.Key) foreach (Frame earlier in saved)
+        {
+            OnFrame(earlier);
+            if (dec == null || waitKey) return;
+        }
+        OnFrame(f);
+    }
+
+    void BlockDx()
+    {
+        if (av1) noDxAv1 = true; else noDxH264 = true;
+    }
     // Сколько кадров AV1 отдано декодеру с последнего ключевого и сколько вышло.
     int av1In, av1Out;
     public volatile string DecName = "", DecError = "", ColorInfo = "", Codec = "", Av1Error = "";
@@ -6656,13 +6793,16 @@ sealed class VideoPipe : IVideoSink
     public void OnVideoOpen()
     {
         waitKey = true;
+        ForgetStart();
         if (dec != null) dec.Flush();
+        else decTried = false;
     }
 
     public void OnVideoFinished()
     {
         if (dec != null) { dec.Dispose(); dec = null; }
         decTried = false;
+        ForgetStart();
     }
 
     public void OnFrame(Frame f)
@@ -6716,7 +6856,15 @@ sealed class VideoPipe : IVideoSink
             if (decTried) return;
             decTried = true;
             string e;
-            dec = av1 ? VideoDec.CreateAv1(f.Vw, f.Vh, out e) : VideoDec.Create(out e);
+            bool gpu = !(av1 ? noDxAv1 : noDxH264);
+            dec = av1 ? VideoDec.CreateAv1(f.Vw, f.Vh, gpu, out e) : VideoDec.Create(gpu, out e);
+            // Драйвер может принять менеджер, но отклонить формат.
+            if (gpu && dec == null)
+            {
+                BlockDx();
+                dec = av1 ? VideoDec.CreateAv1(f.Vw, f.Vh, out e) : VideoDec.Create(out e);
+            }
+            ForgetStart();
             if (dec == null)
             {
                 if (av1) { Av1Broke("не создался: " + e); return; }
@@ -6724,6 +6872,8 @@ sealed class VideoPipe : IVideoSink
                 Diag.Log("картинка: декодер H.264 не создался — " + e);
                 return;
             }
+            DecError = "";
+            if (dec.D3D11) dec.Name += " · D3D11";
             Diag.Rare("декодер " + (av1 ? "av1" : "h264"), "картинка: декодер " + (av1 ? "AV1" : "H.264") + " «" + dec.Name + "», "
                       + f.Vw + "×" + f.Vh + (dec.LowLatency ? ", низкая задержка" : ", низкая задержка НЕ подтверждена"));
             dec.Out = OnNv12;
@@ -6734,7 +6884,32 @@ sealed class VideoPipe : IVideoSink
         }
         if (waitKey && !f.Key) { Skipped++; return; }
         double t0 = Clock.MsF;
-        int n = dec.Decode(f.Buf, f.Off, f.Len, f.Key);
+        int before = submittedNv12;
+        int n;
+        try { n = dec.Decode(f.Buf, f.Off, f.Len, f.Key); }
+        catch (COMException) { n = -1; }
+        catch (InvalidComObjectException) { n = -1; }
+        // Успех MFT ещё не гарантирует, что буфер доступен и кадр
+        // действительно передан на показ. NEED_MORE_INPUT сам по себе нормален.
+        int delivered = unchecked(submittedNv12 - before);
+        if (delivered > 0) ForgetStart();
+        else
+        {
+            emptyFrames++;
+            if (f.Key) dxStart.Clear();
+            if (n > 0 || emptyFrames >= 30) n = -1;
+        }
+        if (dec.D3D11 && delivered == 0 && n == 0 && emptyFrames < 6 && (f.Key || dxStart.Count != 0))
+        {
+            if (dxStart.Count < 2 && f.Buf.Length <= 4 * 1024 * 1024) dxStart.Add(f);
+            else n = -1;
+        }
+        if (dec.D3D11 && (n < 0 || emptyFrames >= 6))
+        {
+            RetryWithoutDx(f, delivered == 0);
+            return;
+        }
+        if (n >= 0) n = delivered;
         double dt = Clock.MsF - t0;
         if (n < 0 && !av1) Diag.Rare("декодер сброс", "картинка: декодер H.264 сбился на кадре — сбрасываю и прошу опорный кадр");
         if (av1 && n >= 0)
@@ -6757,6 +6932,7 @@ sealed class VideoPipe : IVideoSink
             // Декодер сломался на этом кадре — сбросить и попросить ключевой кадр:
             // без него следующие кадры ссылаются на то, чего у декодера нет.
             Resets++;
+            ForgetStart();
             dec.Flush();
             waitKey = true;
             Action nk = NeedKey;
@@ -6857,6 +7033,7 @@ sealed class VideoPipe : IVideoSink
         }
         f.W = w; f.H = h; f.Nv12 = true; f.Tab = tab;
         Pres.Commit(f);
+        submittedNv12++;
     }
 
     /// Запасной путь: плитки jpeg складываем в свой холст и показываем целиком.
@@ -13646,7 +13823,7 @@ static class Program
 {
     // Номер версии живёт только здесь: СОБРАТЬ.bat берёт его отсюда для
     // ryadom-pc.json, а по json программа на ноутбуке узнаёт, что пора обновиться.
-    public const int Version = 44;
+    public const int Version = 45;
     internal static bool InHost;
 
     /// Куда класть записку о подмене (Upd) и журнал окна просмотра. null — к настройкам.
