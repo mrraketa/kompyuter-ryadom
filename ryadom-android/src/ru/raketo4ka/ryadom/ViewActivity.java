@@ -21,6 +21,7 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.View;
 import android.view.ViewConfiguration;
@@ -135,6 +136,9 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
     private VideoDec dec;
     private final Cursor idleCursor = new Cursor();
     private boolean started, surfaceReady;
+    private boolean surfaceVideo;
+    private int streamFps, surfaceFps, rateRevision;
+    private long rateKeys, nextRatePoll;
 
     private FrameLayout root;
     private Stage stage;
@@ -336,10 +340,14 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
                 else startVideo();
             }
 
-            @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int hh) { }
+            @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int hh) {
+                refreshSurfaceRate();
+            }
 
             @Override public void surfaceDestroyed(SurfaceHolder h) {
                 surfaceReady = false;
+                surfaceVideo = false;
+                surfaceFps = 0;
                 dec.setSurface(null);
             }
         });
@@ -391,6 +399,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
     @Override protected void onResume() {
         super.onResume();
         resumed = true;
+        refreshSurfaceRate();
         refreshInputRate();
         wifiLow(true);
         VideoLink vl = video;
@@ -410,6 +419,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         if (micOn) micOff();
         // Сенсорный геймпад: «убран» (B4 0), руль-наклон стоп, вибрация стоп.
         resumed = false;
+        refreshSurfaceRate();
         wifiLow(false);
         // Не на экране — кадры могут законно не идти: сторож картинки (П-9) молчит.
         VideoLink vl = video;
@@ -424,6 +434,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
     @Override protected void onStop() {
         super.onStop();
         started = false;
+        surfaceVideo = false;
         if (screens != null) screens.unregisterDisplayListener(screenRates);
         screens = null;
         ui.removeCallbacks(statTick);
@@ -648,6 +659,27 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         } else s.stop();
     }
 
+    // Только подсказка для активного видео. До 60 к/с оставляем обычный режим
+    // Android. В API 30 двухаргументный вызов допускает только бесшовный переход.
+    private void refreshSurfaceRate() {
+        if (Build.VERSION.SDK_INT < 30 || !surfaceReady) return;
+        int fps = resumed && surfaceVideo && streamFps > 60 && streamFps <= 240 ? streamFps : 0;
+        if (fps == surfaceFps) return;
+        try {
+            Surface surface = stage.sv.getHolder().getSurface();
+            if (surface == null || !surface.isValid()) return;
+            if (Build.VERSION.SDK_INT >= 31) {
+                surface.setFrameRate(fps, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                        Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
+            } else {
+                surface.setFrameRate(fps, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+            }
+            surfaceFps = fps;
+        } catch (RuntimeException | LinkageError ignored) {
+            // Отказ прошивки или уже закрытая поверхность не должны прерывать видео.
+        }
+    }
+
     private void startVideo() {
         Session s = session;
         if (s == null || video != null || !surfaceReady) return;
@@ -666,8 +698,15 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
                 if (g[0] != f.vx || g[1] != f.vy || g[2] != f.vw || g[3] != f.vh || g[4] != f.sw || g[5] != f.sh) {
                     final int[] n = { f.vx, f.vy, f.vw, f.vh, f.sw, f.sh };
                     geom = n;
-                    ui.post(() -> stage.setGeometry(n[0], n[1], n[2], n[3], n[4], n[5]));
-                    if (n[3] != g[3]) ui.post(ViewActivity.this::qRecheck);
+                    ui.post(() -> {
+                        if (s != session || video == null) return;
+                        stage.setGeometry(n[0], n[1], n[2], n[3], n[4], n[5]);
+                        if (!surfaceVideo && surfaceReady) {
+                            surfaceVideo = true;
+                            refreshSurfaceRate();
+                        }
+                        if (n[3] != g[3]) qRecheck();
+                    });
                 }
                 dec.feed(f);
             }
@@ -675,6 +714,11 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
             @Override public void onTiles(Frame.Tiles t) {
                 if (s != session) return;
                 stage.paintTiles(t, !showingTiles);
+                if (!showingTiles) ui.post(() -> {
+                    if (s != session) return;
+                    surfaceVideo = false;
+                    refreshSurfaceRate();
+                });
                 showingTiles = true;
             }
 
@@ -1301,8 +1345,13 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         }
         stats.setVisibility(statsOn?View.VISIBLE:View.GONE);
         moreStats.setText(statsOn?"Скрыть статистику":"Статистика");
-        ui.removeCallbacks(statTick);
-        if(statsOn){pollStat();ui.post(statTick);}
+        // Этот таймер также следит за сетью и восстановлением видео.
+        // При скрытии цифр он продолжает работать до остановки экрана.
+        if (statsOn && started) {
+            ui.removeCallbacks(statTick);
+            pollStat();
+            ui.post(statTick);
+        }
         if(more.getVisibility()==View.VISIBLE)closePanels();
     }
     private LinearLayout page(String name) {
@@ -1777,6 +1826,10 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
 
     private void resetProfile() {
         profileEpoch++;
+        streamFps = 0;
+        rateRevision = 0;
+        rateKeys = nextRatePoll = 0;
+        refreshSurfaceRate();
         profileUrl = null;
         homeKnown = false;
         lastStat = null;
@@ -1850,13 +1903,25 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
                 qPick = false;
                 // Разрешение — не выше того, что тянет декодер телефона (Т-4); набор не меняется.
                 int res = resForPc(q);
+                int fps = Math.min(q.fps, maxFps);
                 try {
-                    Api.quality(s, u, gen, token, q.kbps, Math.min(q.fps, maxFps), q.cq, res, q.adapt, pick);
+                    Api.quality(s, u, gen, token, q.kbps, fps, q.cq, res, q.adapt, pick);
                     if (!sameRoute(s, u, gen, epoch)) continue;
                     qSentRes = res;
+                    // Ползунок меняет набор на каждом шаге. Берём только отправленный
+                    // выбор после ответа ПК. Повтор ради разрешения сохраняет частоту
+                    // из /stat и не отменяет уже начатый запрос статистики.
+                    ui.post(() -> {
+                        if (!sameRoute(s, u, gen, epoch)) return;
+                        if (pick || rateRevision == 0) {
+                            rateRevision++;
+                            streamFps = fps;
+                            refreshSurfaceRate();
+                        }
+                    });
                     // В журнал — только когда выбор сменился: шлём его после каждого подключения.
                     String ql = "«" + q.name() + "» (" + (atHome ? "дома" : "в дороге") + ", " + q.save()
-                            + ", до " + Math.min(q.fps, maxFps) + " к/с, разрешение " + res + ")";
+                            + ", до " + fps + " к/с, разрешение " + res + ")";
                     if (!ql.equals(qLogged)) {
                         qLogged = ql;
                         Zhurnal.w("качество: " + ql);
@@ -3476,6 +3541,14 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
                     updChecked = true;
                     checkUpdate();
                 }
+                // Смена качества у другого зрителя даёт опорный кадр.
+                // Уточняем частоту один раз после смены, даже со скрытой статистикой.
+                if (Build.VERSION.SDK_INT >= 30 && resumed && surfaceVideo && v.keys != rateKeys
+                        && !statBusy && stable >= 1000 && Net.now() >= nextRatePoll) {
+                    rateKeys = v.keys;
+                    nextRatePoll = Net.now() + 5000;
+                    if (!statsOn && !activeSession.waitingLan()) pollStat();
+                }
                 if (hasProgress) v.checkProgress();
             }
             if (lastT > 0 && statsOn) {
@@ -3664,6 +3737,7 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
         statBusy = true;
         final Url u = s.url();
         final long epoch = profileEpoch, gen = s.networkGeneration();
+        final int revision = rateRevision;
         new Thread(() -> {
             try {
                 Map<String, Object> st = Api.stat(s, u, gen, false);
@@ -3671,6 +3745,15 @@ public final class ViewActivity extends Activity implements Stage.Host, Session.
                 if (lastStat == null) readdr(u, st);
                 lastStatAt = Net.now();
                 lastStat = st;
+                // Общим кодером может управлять ноутбук. fpsw — его настройка,
+                // секундные счётчики fps и sfps колеблются даже на ровном потоке.
+                long fps = Json.num(st, "fpsw", 0);
+                long limit = Json.num(st, "maxfps", maxFps);
+                if (fps >= 5 && fps <= 240 && limit >= 5) ui.post(() -> {
+                    if (revision != rateRevision || !sameRoute(s, u, gen, epoch)) return;
+                    streamFps = (int) Math.min(fps, limit);
+                    refreshSurfaceRate();
+                });
             } catch (IOException ignored) { }
             finally { statBusy = false; }
         }, "ryadom-stat").start();

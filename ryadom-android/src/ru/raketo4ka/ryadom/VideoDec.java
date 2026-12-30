@@ -124,14 +124,19 @@ final class VideoDec {
     // постоянный, нужна лишь разница) за последние ~150 кадров.
     private final int[] road = new int[150];
     private int roadN, roadPos, roadMode, offset;
+    private int timingGen;
+    private long drainUntilNs;
+    private long gapUntilNs, gapCooldownNs;
     private long lastRecvNs, protectUntil, shrinkAt;
+    private static final int HOME_BURST_MS = 15;
     private int floorMs;
     volatile boolean homeAuto;
 
     // После смены канала старый запас уже не описывает задержку новой сети.
     synchronized void resetTiming() {
         roadN = roadPos = smoothMs = 0;
-        lastRecvNs = protectUntil = shrinkAt = 0;
+        gapUntilNs = gapCooldownNs = 0;
+        drainUntilNs = lastRecvNs = protectUntil = shrinkAt = 0;
         floorMs = 0;
     }
     private final int[] sorted = new int[150];
@@ -278,30 +283,73 @@ final class VideoDec {
      */
     private synchronized long showAt(Frame f) {
         long now = System.nanoTime();
+        int g = gen;
+        boolean firstInput = timingGen != g;
+        timingGen = g;
         int m = smooth;
         if (f.ts < 0 || m == 2 || f.recvNs == 0) { resetTiming(); return now; }
         if (roadMode != m || f.recvNs < lastRecvNs || f.recvNs - lastRecvNs > 1_000_000_000L)
             resetTiming();
         roadMode = m;
+        long gapNs = f.recvNs - lastRecvNs;
         lastRecvNs = f.recvNs;
+        boolean home = m == 0 && homeAuto;
+        // Пока feed собирал MediaCodec и ждал первый вход, канал не читал
+        // следующие кадры. Исключаем из статистики только локальную паузу
+        // и короткую пачку сразу за ней, даже если первый выход уже готов.
+        if (firstInput || !home) {
+            drainUntilNs = home && now - f.recvNs >= HOME_BURST_MS * 1_000_000L
+                    ? now + 30_000_000L : 0;
+        }
         int d = (int) (f.recvNs / 1000000L - f.ts);
         // Сдвиг часов не влияет на разброс. Вычитание по модулю 2^32
         // оставляет рядом соседние значения даже при переходе через границу int.
         if (roadN == 0) offset = d;
         d -= offset;
-        addSample(d);
+        if (drainUntilNs != 0) {
+            if (f.recvNs <= drainUntilNs) {
+                // При смене кодека сохраняем прежнее расписание показа.
+                if (roadN == 0) smoothMs = 4;
+                int base = roadN == 0 ? 0 : sorted[0];
+                return Math.max(now, f.recvNs + (long) (base + smoothMs - d) * 1_000_000L);
+            }
+            drainUntilNs = 0;
+        }
+        // После одной долгой паузы TCP отдаёт старые кадры пачкой.
+        // Иначе одна такая пачка поднимает p95 до 150 мс на следующие
+        // 150 кадров, даже когда свежие уже приходят вовремя.
+        int sample = d;
+        if (!home || firstInput) {
+            gapUntilNs = gapCooldownNs = 0;
+        } else if (roadN >= 30) {
+            int late = d - sorted[0];
+            if (gapNs >= 120_000_000L) {
+                gapUntilNs = 0;
+                if (late >= 100 && smoothMs <= 40 && f.recvNs >= gapCooldownNs) {
+                    gapUntilNs = f.recvNs + 350_000_000L;
+                    gapCooldownNs = f.recvNs + 6_000_000_000L;
+                }
+            }
+            // Защита для повторной паузы и постоянно медленной сети остаётся.
+            if (late <= 36) gapUntilNs = 0;
+            else if (f.recvNs < gapUntilNs) sample = sorted[0] + 36;
+        }
+        addSample(sample);
         int base = sorted[0], p95 = sorted[Math.min(roadN - 1, roadN * 95 / 100)];
         int lo = m == 1 ? 40 : 0, hi = m == 1 ? 300 : 150;
         // Авто в домашней сети: редкие задержки теряются в p95. После первой
         // задержки сохраняем небольшой запас, затем убираем его без резкого скачка.
-        if (m == 0 && homeAuto) {
+        if (home) {
             long ms = f.recvNs / 1_000_000L;
-            if (d - base >= 15) {
+            if (d - base >= HOME_BURST_MS) {
                 floorMs = Math.max(floorMs, Math.min(40, d - base + 4));
                 protectUntil = ms + 6000;
             } else if (ms >= protectUntil && ms >= shrinkAt && floorMs > 0) {
                 floorMs--;
-                shrinkAt = ms + 100;
+                // Пока запас покрывает хотя бы минимальный всплеск, сохраняем
+                // прежний темп. Ниже порога быстрее убираем остаток по 1 мс
+                // за шаг. Текущий p95 по-прежнему ограничивает снижение снизу.
+                shrinkAt = ms + (floorMs < HOME_BURST_MS ? 25 : 100);
             }
             lo = floorMs;
         } else floorMs = 0;

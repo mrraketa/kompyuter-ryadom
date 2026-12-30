@@ -12834,14 +12834,15 @@ static class Enc
     // Один кодер для всех. Старые клиенты сами рисуют курсор и не присылают параметр.
     public const int Clean = 1, Native = 2;
     static readonly Dictionary<object,int> cursorRequests = new Dictionary<object,int>();
+    static readonly Dictionary<object,int> viewerAcks = new Dictionary<object,int>();
     static volatile int requestedCursor, currentCursor;
     public static bool CursorSeparate { get { return currentCursor == Clean; } }
     public static void Who(object k, string v, int cursor = 0)
     {
         lock (who)
         {
-            if (v == null) { who.Remove(k); cursorRequests.Remove(k); }
-            else { who[k] = v; cursorRequests[k] = cursor; }
+            if (v == null) { who.Remove(k); cursorRequests.Remove(k); viewerAcks.Remove(k); }
+            else { who[k] = v; cursorRequests[k] = cursor; viewerAcks[k] = Tk.Now - 1000; }
             bool native = cursorRequests.ContainsValue(Native);
             requestedCursor = cursorRequests.ContainsValue(Clean) || (native && cursorRequests.ContainsValue(0))
                 ? Clean : native ? Native : 0;
@@ -13070,7 +13071,25 @@ static class Enc
             " -video_size " + (w & ~1) + "x" + (h & ~1) + " -i desktop";
     }
 
+    // На свободном канале оставляем исходный CQ и бюджет одного кадра.
+    // При заторе ограничиваем всплески до восстановления, сохраняя разрешение.
+    internal static string NvRate(int mr, int cq, bool av1, int fr, bool bounded)
+    {
+        // VBV задаёт распределение бит, не очередь готовых кадров. При 60 Гц
+        // тройной бюджет бережёт детали на смене сцены. На малой частоте меньше.
+        int frames = bounded ? (fr >= 50 ? 3 : fr >= 30 ? 2 : 1) : 1;
+        int buf = Math.Max(16, mr * frames / Math.Max(1, fr));
+        string rc = bounded ? "-rc cbr -multipass qres -b:v " + mr + "k" :
+            "-rc vbr -cq " + (av1 ? (cq * 5 + 2) / 4 : cq) + " -b:v 0";
+        return rc + " -maxrate " + mr + "k -bufsize " + buf + "k -delay 0";
+    }
+
     static string Args(int idx, string grab, int mr, int cq, bool av1, int fr, string sc)
+    {
+        return CaptureArgs(idx, grab, mr, cq, av1, fr, sc, false);
+    }
+
+    static string CaptureArgs(int idx, string grab, int mr, int cq, bool av1, int fr, string sc, bool bounded)
     {
         // Уменьшение кадра (sc = «Ш:В»). На видеокарте не вышло: scale_d3d11 у
         // ffmpeg 9 не создаёт текстуру под кадр ddagrab, через CUDA он не
@@ -13120,7 +13139,7 @@ static class Enc
         if (av1)
             return input +
                 "-c:v av1_nvenc -preset p1 -tune ull" + zl + " " +
-                "-rc vbr -cq " + ((cq * 5 + 2) / 4) + " -b:v 0 -maxrate " + mr + "k -bufsize " + buf + "k -delay 0" +
+                NvRate(mr, cq, true, fr, bounded) +
                 " -g 999999 -bf 0 -flush_packets 1 -f ivf -";
         string tail = " -g 999999 -bf 0 -f h264 -";
         switch (encKind[idx])
@@ -13128,7 +13147,7 @@ static class Enc
             case "nvenc":
                 return input +
                     "-c:v h264_nvenc -preset p1 -tune ull -profile:v high" + zl + " " +
-                    "-rc vbr -cq " + cq + " -b:v 0 -maxrate " + mr + "k -bufsize " + buf + "k -delay 0" + tail;
+                    NvRate(mr, cq, false, fr, bounded) + tail;
             // Бережность сжатия (cq) раньше понимала только NVIDIA — у остальных
             // «Максимум» и «Экономно» отличались лишь потолком потока, то есть
             // подпись обещала чёткость, которой не было. У каждого способа это
@@ -13186,7 +13205,7 @@ static class Enc
             lock (lk)
             {
                 if (want) return;
-                Kbps = kbps; want = true;
+                Kbps = Adapt ? Math.Min(kbps, KbpsWanted) : KbpsWanted; want = true;
                 currentCursor = requestedCursor;
                 Seq = 0; FirstKey = -1; lastKey = -1; Gen++;
                 my = ++runGen;
@@ -13340,18 +13359,68 @@ static class Enc
     // только на круг подтверждения, а очередь у нас не видела: с 6 до 2 Мбит/с —
     // три перезапуска и полминуты растущего отставания. Теперь шаг один, по замеру.
     static readonly object tuneLk = new object();
-    static int lastTune, lastBad, lastUp, ceilKbps, ceilAt = Tk.Now - 600000;
-    static int probeWait = 30000;
+    static int lastTune, lastUp;
+    static volatile int lastBad;
+    const int QuietMs = 15000;
+    static int probeWait = QuietMs;
+    static bool probeOpen;
+    static volatile bool boundedWanted, boundedUnsupported;
+    public static volatile bool BoundedActive;
+    static int demandAt, demandLast;
+    // Первая неудачная проба откладывает следующую на минуту, далее до пяти.
+    internal static int ProbeBackoff(int wait)
+    {
+        return Math.Min(300000, Math.Max(60000, wait * 2));
+    }
+
+    internal static int ProbeTarget(int k, int wanted, int quiet, int wait, bool busy)
+    {
+        if (!busy || k >= wanted || quiet < wait) return k;
+        // Завершить рост сразу, если до цели осталось не больше 10%.
+        int next = Math.Min(wanted, k * 3 / 2);
+        return wanted - next <= next / 10 ? wanted : next;
+    }
+
+    internal static int ReducedRate(int k, int have, int sent, int wanted)
+    {
+        bool shortage = have > 0 && sent > 0 && have < sent * 9 / 10;
+        int target = shortage ? have * 8 / 10 : k;
+        return Math.Min(wanted, Math.Max(Math.Max(Floor, k / 4), Math.Min(target, k * 85 / 100)));
+    }
+
     public static void Bad() { lastBad = Tk.Now; }
     // Ниже не опускаемся: квадраты, но без отставания на секунды там, где канал
     // и правда такой узкий. На мобильном интернете поток падал сюда зря —
     // разброс дороги принимался за затор (исправлено 20.10.2026, см. Congest).
     const int Floor = 500;
 
+    public static void ApplyProfile(int kbps, int fps, int cq, int res, bool adapt)
+    {
+        // Ручная настройка и смена скорости по ACK не должны обгонять друг друга.
+        lock (tuneLk)
+        {
+            bool changed = kbps != KbpsWanted || fps != Fps || cq != Cq || res != Res ||
+                (!adapt && (Kbps != kbps || (Adapt && (BoundedActive || boundedWanted))));
+            if (kbps != KbpsWanted || !adapt) Kbps = kbps;
+            KbpsWanted = kbps; Fps = fps; Cq = cq; Res = res; Adapt = adapt;
+            if (changed)
+            {
+                ResetTune();
+                if (Clients > 0) Restart(Kbps);
+            }
+        }
+    }
+
     // Новый сеанс — новая дорога: забываем потолок и паузу между пробами.
     public static void ResetTune()
     {
-        lock (tuneLk) { probeWait = 30000; ceilAt = Tk.Now - 600000; lastBad = lastTune = lastUp = Tk.Now - 600000; }
+        lock (tuneLk)
+        {
+            probeWait = QuietMs;
+            probeOpen = boundedWanted = boundedUnsupported = false;
+            demandAt = demandLast = 0;
+            lastBad = lastTune = lastUp = Tk.Now - 600000;
+        }
     }
 
     public static void Congest(int have)
@@ -13361,26 +13430,19 @@ static class Enc
             int now = Tk.Now;
             if (Clients <= 0 || now - LastRestart < 2000 || !Adapt) return;
             int k = Kbps;
-            // Канал пропустил почти всё, что выдал кодер, — значит, это не мы его
-            // забили, а дорога дёрнулась: шаг вниз обычный, потолок — прежний. Замер
-            // в этом случае — просто наш поток, и потолок по нему ронял картинку
-            // в 500 кбит/с на всё время мобильного интернета (запись 20.10.2026).
-            int outK = OutKbps;
-            bool shortLink = have > 0 && outK > 0 && have < outK * 9 / 10;
-            int target = shortLink ? have * 8 / 10 : k;
-            // Не больше 85 % прежнего — иначе перезапуск только сбросит очередь,
-            // а она тут же наберётся снова; не меньше четверти — один неудачный замер
-            // (телефон на секунду замолчал) не должен ронять картинку в кашу.
-            target = Math.Min(target, k * 85 / 100);
-            target = Math.Max(target, Math.Max(Floor, k / 4));
-            // Затор сразу после шага вверх — проба не удалась: следующую ждём
-            // вдвое дольше (30 с, минута, две, до пяти минут).
-            if (now - lastUp < 30000) probeWait = Math.Min(300000, probeWait * 2);
-            // Потолок на три минуты — сколько канал пропустил по замеру, а не
-            // битрейт, на котором захлебнулись: тот заведомо выше, и пробы к
-            // нему проваливались бы одна за другой.
-            ceilKbps = shortLink ? Math.Max(have, target + target / 10) : k;
-            ceilAt = now; lastTune = now; lastBad = now;
+            int target = ReducedRate(k, have, OutKbps, KbpsWanted);
+            // Сбой после попытки роста означает, что канал ещё не готов.
+            // Считаем не более одного раза на попытку, даже при нескольких шагах вниз.
+            if (probeOpen)
+            {
+                probeWait = unchecked((uint)(now - lastUp)) < 30000 ? ProbeBackoff(probeWait) : QuietMs;
+                probeOpen = false;
+            }
+            lastTune = lastBad = now;
+            demandAt = demandLast = 0;
+            // На нижней границе ещё можно убрать накопившуюся очередь.
+            if (target >= k) { Restart(k); return; }
+            boundedWanted = true;
             Restart(target);
         }
     }
@@ -13396,30 +13458,38 @@ static class Enc
     }
     public static int OutKbps { get { return (int)(outPrev * 8 / 1000); } }
 
-    // Дорога спокойна — поднимаемся к выбранному потолку в полтора раза.
-    // Раньше не возвращались вовсе: одна заминка на мобильном интернете
-    // навсегда оставляла качество опущенным, до следующего подключения.
-    // Но каждый шаг — перезапуск и секунда мыла, поэтому шагаем, только когда
-    // есть смысл и надежда:
-    //  • кодер упирается в потолок (выдаёт больше 70 % его). На спокойном
-    //    экране поток в десятки раз ниже потолка, и поднимать его — только
-    //    портить картинку перезапуском ради ничего;
-    //  • гистерезис: три минуты после затора не лезем выше 90 % того, что
-    //    канал тогда пропустил, шаг меньше 10 % не делаем, а после неудачной
-    //    пробы ждём следующую вдвое дольше. Прежде качели «вверх — затор —
-    //    вниз» перезапускали кодер каждые полминуты.
-    public static void Calm()
+    // Восстанавливаем только при устойчивой выдаче. Одного тяжёлого ключевого
+    // кадра после паузы мало. После неудачной пробы задержка растёт, даже
+    // если между переполнениями пришло несколько благополучных подтверждений.
+    public static void Calm(object viewer)
     {
         if (Clients <= 0 || Kbps >= KbpsWanted || !Adapt) return;
         lock (tuneLk)
         {
+            if (Clients <= 0 || Kbps >= KbpsWanted || !Adapt) return;
             int now = Tk.Now;
-            if (now - lastTune < probeWait || now - lastBad < 30000 || now - LastRestart < 30000) return;
-            if (OutKbps < Kbps * 7 / 10) return;
-            int up = Math.Min(KbpsWanted, Kbps * 3 / 2 + 200);
-            if (now - ceilAt < 180000) up = Math.Min(up, ceilKbps * 9 / 10);
-            if (up <= Kbps + Kbps / 10) return;
-            lastTune = now; lastUp = now;
+            if (Clients > 1)
+            {
+                lock (who)
+                {
+                    if (!viewerAcks.ContainsKey(viewer)) return;
+                    viewerAcks[viewer] = now;
+                    if (viewerAcks.Count < Clients) { lastBad = now; return; }
+                    foreach (int at in viewerAcks.Values)
+                        if (unchecked((uint)(now - at)) > 400) { lastBad = now; return; }
+                }
+            }
+            if (OutKbps < Kbps * 7 / 10) { demandAt = 0; return; }
+            if (demandAt == 0 || now - demandLast > 1500) demandAt = now;
+            demandLast = now;
+            int quiet = Math.Min(now - lastTune, Math.Min(now - lastBad, now - LastRestart));
+            int up = ProbeTarget(Kbps, KbpsWanted, quiet, probeWait, now - demandAt >= 1500);
+            if (up <= Kbps) return;
+            if (probeOpen && unchecked((uint)(now - lastUp)) >= 30000) probeWait = QuietMs;
+            probeOpen = true;
+            lastTune = lastUp = now;
+            demandAt = demandLast = 0;
+            boundedWanted = up < KbpsWanted;
             Restart(up);
         }
     }
@@ -13504,6 +13574,7 @@ static class Enc
 
     static void LoopBody(string exe, int my)
     {
+        int retryStart = 0;
         while (Mine(my))
         {
             if (Svc.LocalPause) { Thread.Sleep(100); continue; }
@@ -13514,10 +13585,28 @@ static class Enc
             // и в итоге упирался в самый медленный способ, в процессор.
             int ep = stopEpoch;
             bool got = false;
-            bool gfx = false;
-            try { got = One(exe, my, ref gfx); }
+            bool gfx = false, bounded = false;
+            int attemptAt = Tk.Now;
+            int budgetStart = retryStart;
+            retryStart = 0;
+            try { got = One(exe, my, ref gfx, ref bounded, budgetStart); }
             catch (Exception ex) { LastWhy = "ffmpeg не запустился: " + ex.GetType().Name + ": " + Jr.OneLine(ex.Message); }
             bool deliberate = stopEpoch != ep || Svc.LocalPause;
+            if (bounded && !deliberate && Mine(my))
+            {
+                // Даже выдав первый кадр, драйвер может упасть на втором.
+                // Возвращаем обычный режим до конца сеанса без перебора видеокарт.
+                boundedUnsupported = true;
+                BoundedActive = false;
+                Jr.Rare("кодер:qres", 60000, "видео: ровный поток прервался, возвращаю обычное сжатие");
+                if (got) continue;
+                // На обе попытки захвата один срок. При зависании WGC сразу идём к GDI.
+                if (!gfx || unchecked((uint)(Tk.Now - attemptAt)) < 1000)
+                {
+                    retryStart = attemptAt;
+                    continue;
+                }
+            }
             if (gfx && !deliberate && Mine(my))
             {
                 // Старые Windows, сборки ffmpeg без gfxcapture и неподдерживаемый рабочий стол.
@@ -13619,7 +13708,7 @@ static class Enc
         if (sw == w && sh == h) return src;
         return src + ":crop_left=" + x + ":crop_top=" + y + ":crop_right=" + (sw-w-x) + ":crop_bottom=" + (sh-h-y);
     }
-    static bool One(string exe, int my, ref bool gfx)
+    static bool One(string exe, int my, ref bool gfx, ref bool bounded, int budgetStart)
     {
         int mr = Math.Max(Floor, Math.Min(100000, Kbps));
         int fr = Math.Max(5, Math.Min(MaxFps, Fps));
@@ -13675,7 +13764,9 @@ static class Enc
             OutW = (int)((long)sw0 * OutH / sh0) & ~1;
             dn = OutW + ":" + OutH;
         }
-        string args = "-hide_banner -loglevel error " + Args(idx, grab, mr, cq, av1, fr, dn);
+        bounded = boundedWanted && Adapt && !boundedUnsupported && encKind[idx] == "nvenc" && mr < KbpsWanted;
+        if (Mine(my)) BoundedActive = bounded;
+        string args = "-hide_banner -loglevel error " + CaptureArgs(idx, grab, mr, cq, av1, fr, dn, bounded);
         LastArgs = args;
         LastWhy = "";
         // Последние строки stderr ffmpeg (П-16): почему способ не дал кадра.
@@ -13719,9 +13810,11 @@ static class Enc
         // Оставляем время на H.264, даже когда AV1 завис без ошибки.
         // Поиск H.264 на неизвестном железе сохраняет прежний срок.
         bool[] any = new bool[1], wdKill = new bool[1];
-        if (!EncLocked || av1 || cursor == Clean)
+        if (!EncLocked || av1 || cursor == Clean || bounded || budgetStart != 0)
         {
-            int ticks = gfx ? 24 : av1 ? 20 : 50;
+            int ticks = bounded ? 15 : gfx ? 24 : av1 ? 20 : 50;
+            if (budgetStart != 0)
+                ticks = Math.Max(1, ticks - (Math.Max(0, Tk.Now - budgetStart) + 99) / 100);
             string cleanSource = gfx ? (Svc.Agent ? "WGC пользователя" : "WGC") : "GDI";
             Thread wd = new Thread(delegate()
             {
@@ -14136,14 +14229,8 @@ static class Qual
 
     static void Apply(Set s)
     {
-        bool ch = false;
-        if (s.Kbps != Enc.KbpsWanted || (!s.Adapt && Enc.Kbps != s.Kbps)) { Enc.KbpsWanted = s.Kbps; Enc.Kbps = s.Kbps; ch = true; }
-        if (s.Fps != Enc.Fps) { Enc.Fps = s.Fps; ch = true; }
-        if (s.Cq != Enc.Cq) { Enc.Cq = s.Cq; ch = true; }
-        if (s.Res != Enc.Res) { Enc.Res = s.Res; ch = true; }
-        if (s.Adapt != Enc.Adapt) { Enc.Adapt = s.Adapt; }
+        Enc.ApplyProfile(s.Kbps, s.Fps, s.Cq, s.Res, s.Adapt);
         Grab.Fps = Math.Max(5, Math.Min(60, s.Fps));
-        if (ch && Enc.Clients > 0) Enc.Restart(Enc.Kbps);
     }
 }
 
@@ -18836,6 +18923,7 @@ static class Srv
                     ",\"age\":" + (Enc.Clients > 0 ? Enc.AgeMs : 0) + ",\"agemax\":" + (Enc.Clients > 0 ? Enc.AgeMax : 0) +
                     ",\"win\":" + Win + ",\"road\":" + Grab.Road() + ",\"hold\":" + Enc.HoldMs +
                     ",\"early\":" + Enc.EarlyN + ",\"earlybad\":" + Enc.EarlyBad +
+                    ",\"bounded\":" + (Enc.Clients > 0 && Enc.BoundedActive ? 1 : 0) +
                     ",\"out\":" + Enc.OutKbps +
                     ",\"floor\":" + Grab.FloorMs +
                     ",\"enc\":\"" + Enc.EncNow + "\"" +
@@ -19301,6 +19389,7 @@ f.addEventListener('input',chk);chk();
         // Сколько канал реально пропускает, кбит/с: два последних замера по
         // полсекунды (см. разбор подтверждения).
         public int bwCur, bwPrev, bwAt;
+        public long badAcked;
         public int rtt;                 // круг кадра этого зрителя, мс, сглаженный
         // Самый короткий круг кадра за 5–10 с — чистая дорога ИМЕННО до этого
         // зрителя. Пинг общий на всех (Grab.Road), и когда смотрят двое — один
@@ -19700,7 +19789,7 @@ f.addEventListener('input',chk);chk();
                 // сдвигалось: круг кадра при 150 мс показывал 20, окно врало.
                 if (Enc.Gen != myGen)
                 {
-                    myGen = Enc.Gen; next = -1; waitAt = 0;
+                    myGen = Enc.Gen; next = -1; waitAt = 0; se.badSince = 0;
                     lock (se.wlk) se.stale = se.fl.Count;
                 }
 
@@ -19806,7 +19895,10 @@ f.addEventListener('input',chk);chk();
                     int win = fps * (Math.Max(road, rtt) + 300) / 1000 + 4;
                     if (win > 120) win = 120;
                     se.win = win; Win = win;
-                    long cap = Math.Max(65536L, (long)Enc.Kbps * (road + 250) / 8);
+                    // Укороченное окно только при подтверждённом заторе и
+                    // ровном кодировании. Для высокого RTT сохраняем запас BDP.
+                    int reserve = Enc.BoundedActive && road < 80 ? Math.Min(250, 115 + allow) : 250;
+                    long cap = Math.Max(65536L, (long)Enc.Kbps * (road + reserve) / 8);
                     // Пустой полёт — кадр уходит всегда, каким бы тяжёлым он ни был:
                     // опорный кадр больше любого потолка, и иначе он не ушёл бы никогда.
                     int fresh = se.inFlight - se.stale;
@@ -19822,14 +19914,22 @@ f.addEventListener('input',chk);chk();
                 int age = now - u.At;
                 int netQ = Math.Max(0, rtt - road);
                 int ex = age + netQ;
-                int lim = 150 + road / 3 + allow;
+                // В быстрой сети замечаем устойчивый рост раньше. Удалённые
+                // подключения и зрители с большим разбросом оставляют прежний порог.
+                bool quick = (byBytes || age >= 30) && road <= 30 && allow <= 35 && fps >= 30 && Enc.Clients == 1 && Enc.Adapt;
+                int baseLimit = (quick ? 105 : 150) + road / 3;
+                int lim = baseLimit + allow;
                 // Подтверждения стоят (телефон замолчал: тоннель, свёрнутая страница)
                 // или только что пошли после паузы — тогда отставание законное.
                 bool stalled = ackGap > 400 || (se.gapGrace && now - se.gapEndAt < 1500);
-                if (ex > lim - (150 + road / 3) / 2 && !stalled) Enc.Bad();
+                if (ex > lim - baseLimit / 2 || stalled) Enc.Bad();
                 if (ex > lim)
                 {
-                    if (se.badSince == 0) se.badSince = now | 1;
+                    if (se.badSince == 0 || stalled)
+                    {
+                        se.badSince = now | 1;
+                        lock (se.wlk) se.badAcked = se.acked;
+                    }
                     // Опорный кадр ещё летит (или только что долетел) — отставание
                     // за ним законное, он тяжёлый; перезапуск дал бы новый такой же.
                     bool grace = now - keySentAt < 1000 || se.ackN < se.keyN || now - se.keyAckAt < 500;
@@ -19840,12 +19940,20 @@ f.addEventListener('input',chk);chk();
                     // сети. Без этого условия пачка кадров после заминки ffmpeg на
                     // пустом канале (круг 300 мс, 60 кадров) читалась как затор, и
                     // битрейт за пять секунд падал с 6 до 0,5 Мбит/с.
-                    bool link = byBytes || netQ > lim - (150 + road / 3) / 2;
-                    if (!grace && !stalled && link && now - se.badSince >= 200)
+                    bool link = byBytes || netQ > lim - baseLimit / 2;
+                    if (!grace && !stalled && link && now - se.badSince >= (quick ? 155 : 200))
                     {
-                        se.badSince = 0;
                         int bw;
-                        lock (se.wlk) bw = se.bwPrev > 0 ? (se.bwCur + se.bwPrev) / 2 : se.bwCur;
+                        lock (se.wlk)
+                        {
+                            bw = se.bwPrev > 0 ? (se.bwCur + se.bwPrev) / 2 : se.bwCur;
+                            // Сразу после статики прошлые полсекунды ещё почти пусты.
+                            // Берём также подтверждения за всё время устойчивой очереди.
+                            int span = now - se.badSince;
+                            if (span >= 150 && span <= 600)
+                                bw = Math.Max(bw, (int)Math.Min(1000000L, (se.acked - se.badAcked) * 8 / span));
+                        }
+                        se.badSince = 0;
                         Enc.Congest(bw);
                         continue;
                     }
@@ -20298,7 +20406,7 @@ f.addEventListener('input',chk);chk();
                             int fl = Grab.Base(); if (fl < 1) fl = 1;
                             int cap = 4;
 
-                            if (se.h264) { Enc.Calm(); continue; }
+                            if (se.h264) { Enc.Calm(se); continue; }
 
                             lock (se.wlk)
                             {
@@ -34537,7 +34645,7 @@ static class Upd
 
     // Номер этой версии. Поднимать при каждой выкладке: tools\podpisat.ps1 берёт
     // его отсюда и номер не больше прошлого подписанного не подписывает.
-    public const int Version = 84;
+    public const int Version = 86;
 
     static bool Verify(byte[] data, byte[] sg, string pub)
     {

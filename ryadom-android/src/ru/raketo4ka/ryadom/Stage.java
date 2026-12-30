@@ -141,6 +141,15 @@ final class Stage extends FrameLayout {
     /** Заголовок кадра: где кусок лежит на экране и каков экран. Вызывать в потоке окна. */
     void setGeometry(int vx, int vy, int vw, int vh, int sw, int sh) {
         boolean scr = sw > 0 && (sw != scrW || sh != scrH || tiles);
+        // Первый doFit уже должен видеть новый участок, иначе он раскладывает
+        // прежнюю картинку и дважды сообщает о смене масштаба.
+        boolean crop = vw > 0 && (vx != cropX || vy != cropY || vw != cropW || vh != cropH);
+        if (crop) {
+            cropX = vx;
+            cropY = vy;
+            cropW = vw;
+            cropH = vh;
+        }
         if (scr) {
             float k = fit > 0 && fitted ? zoom / fit : 1;
             float cx = scrW > 0 ? (vpW / 2f - ox) / zoom / scrW : 0.5f;
@@ -149,25 +158,19 @@ final class Stage extends FrameLayout {
             scrW = sw;
             scrH = sh;
             tiles = false;
-            calcFit();
             if (!fitted) {
-                doFit();
+                if (vpW > 0) doFit();
+                else layoutSurface();
                 fitted = true;
             } else {
+                calcFit();
                 zoom = Math.max(fit, fit * k);
                 ox = vpW / 2f - cx * scrW * zoom;
                 oy = vpH / 2f - cy * scrH * zoom;
                 clampView();
+                apply();
             }
-        }
-        if (vw > 0 && (vx != cropX || vy != cropY || vw != cropW || vh != cropH || scr)) {
-            cropX = vx;
-            cropY = vy;
-            cropW = vw;
-            cropH = vh;
-            requestLayout();
-        }
-        if (scr) apply();
+        } else if (crop) layoutSurface();
     }
 
     boolean isTiles() { return tiles; }
@@ -314,15 +317,16 @@ final class Stage extends FrameLayout {
         oy = vh <= vpH ? (vpH - vh) / 2 : Math.min(0, Math.max(vpH - vh, oy));
     }
 
-    private int lastW = -1, lastH = -1;
+    private void layoutSurface() {
+        // Размер мог измениться от заголовка кадра между двумя жестами.
+        // Если сдвинулся только участок, повторное измерение не требуется.
+        int w = Math.max(1, Math.round(cropW * zoom)), h = Math.max(1, Math.round(cropH * zoom));
+        if (w != sv.getMeasuredWidth() || h != sv.getMeasuredHeight()) requestLayout();
+        else placeSurface();
+    }
 
     private void apply() {
-        int w = Math.round(cropW * zoom), h = Math.round(cropH * zoom);
-        if (w != lastW || h != lastH) {
-            lastW = w;
-            lastH = h;
-            requestLayout();
-        } else placeSurface();
+        layoutSurface();
         invalidate();
         reportView();
         host.onZoomChanged();

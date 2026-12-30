@@ -2175,7 +2175,8 @@ sealed class Ws
 abstract class Link
 {
     public const int RetryMs = 2000;
-    const int PingMs = 3000, DeadMs = 10000;
+    protected const int PingMs = 3000;
+    const int DeadMs = 10000;
 
     protected readonly Session Ses;
     readonly string name;
@@ -2474,6 +2475,7 @@ sealed class Session
     readonly List<Link> links = new List<Link>();
     Thread timer;
     volatile bool stopped, lastUp;
+    internal volatile int UpGeneration; // различаем восстановления связи даже между тиками
     int fails;
 
     public Session(List<Url> u, string token)
@@ -2553,6 +2555,7 @@ sealed class Session
                 if (!l.IsUp) up = false;
             }
             if (up == lastUp) return;
+            if (up) ++UpGeneration;
             lastUp = up;
             ISessionListener li = Listener;
             if (li != null) li.OnLinkState(up);
@@ -2819,8 +2822,9 @@ sealed class VideoLink : Link
 
     // Сторож картинки (П-9). Бывает, что на компьютере отправка кадров умерла, а
     // канал живёт и отвечает на ping: картинка замерла навсегда, ввод работает,
-    // плашки нет. Если 20 с не пришло ни одного кадра — тихо переоткрываем один
-    // видеоканал. Неподвижный экран при H.264/AV1 сюда не попадает: ffmpeg (ddagrab)
+    // плашки нет. Обычно через 20 с без кадров тихо переоткрываем один видеоканал.
+    // Раньше — только при подтверждённом росте vseq того же кодера, как на Android.
+    // Неподвижный экран при H.264/AV1 сюда не попадает: ffmpeg (ddagrab)
     // повторяет кадр с частотой съёмки. Свёрнутое окно тоже: кадры принимаются и
     // раскодируются всегда. Плитки jpeg — другое дело: на неподвижном экране ПК
     // (всех версий) шлёт их «раз в 10 с» по счёту Sleep(2), а без таймера кодера
@@ -2831,6 +2835,7 @@ sealed class VideoLink : Link
     const int StallMs = 20000, StallMaxMs = 120000;
     long frameAt;           // последний кадр, а до первого — открытие канала; 0 — сторож спит
     int openFrames;         // кадров с открытия канала
+    volatile int codedRun;  // для ранней проверки нужны 30 кадров кодера подряд
     int stallLimit = StallMs;
     // Последними приходили плитки 0xA1 (а не H.264/AV1). Переживает переоткрытие:
     // ПК без кодера после него снова уйдёт на плитки; сбрасывает его кадр кодера.
@@ -2840,7 +2845,7 @@ sealed class VideoLink : Link
 
     protected override void OnOpen(Ws w)
     {
-        openFrames = 0;
+        openFrames = codedRun = 0;
         Interlocked.Exchange(ref frameAt, Clock.Ms);
         Timing.Reset();
         sink.OnVideoOpen();
@@ -2850,13 +2855,106 @@ sealed class VideoLink : Link
 
     protected override void OnFinished() { sink.OnVideoFinished(); }
 
+    // Таймер общий для всех каналов. Он только ставит один запрос в очередь
+    // и забирает готовый ответ на следующем тике. Рабочий поток канал не закрывает.
+    sealed class ProgressProbe
+    {
+        public Ws Channel;
+        public int Generation;
+        public long FrameAt, At, Seq, Gen;
+        public bool Legacy;
+        public volatile bool Done;
+
+        static long Number(Dictionary<string, object> st, string key)
+        {
+            object value;
+            if (!st.TryGetValue(key, out value)) return -1;
+            return value is int ? (int)value : value is long ? (long)value : -1;
+        }
+
+        public void Read(Url via, string token, long start)
+        {
+            try
+            {
+                Resp r = Http.Get(via, "/stat?brief=1", token, 1500, 16384);
+                if (r.Code != 200) return;
+                Dictionary<string, object> st = Js.Obj(r.Text());
+                At = Clock.Ms;
+                if (st == null || At - start > 1500) return;
+                Legacy = !st.ContainsKey("vseq");
+                Gen = Number(st, "gen");
+                if (Gen >= 0 && Number(st, "ec") > 0) Seq = Number(st, "vseq");
+            }
+            catch { } // Ошибка диагностики не повод прерывать видео.
+            finally { Done = true; }
+        }
+    }
+
+    ProgressProbe pendingProbe, previousProbe;
+    Url legacyAddress;
+    long nextProbe;
+
+    bool SameStream(Ws w, Url via, long at, int generation)
+    {
+        return w != null && w == W && via != null && via == LiveAddress && via == Ses.Url
+            && Ses.IsUp && generation == Ses.UpGeneration && !tileMode && codedRun >= 30
+            && Interlocked.Read(ref frameAt) == at;
+    }
+
+    bool EncoderMoving(long now, long at, Ws w, Url via, int generation)
+    {
+        if (!SameStream(w, via, at, generation) || via == legacyAddress) { previousProbe = null; return false; }
+        ProgressProbe p = pendingProbe;
+        if (p != null)
+        {
+            if (!p.Done) return false;
+            pendingProbe = null;
+            ProgressProbe prev = previousProbe;
+            previousProbe = null;
+            if (p.Channel == w && p.FrameAt == at && p.Generation == generation && now - p.At <= 1500)
+            {
+                if (p.Legacy) { legacyAddress = via; return false; }
+                if (p.Seq > 0)
+                {
+                    previousProbe = p;
+                    long heard = Interlocked.Read(ref w.LastHeard);
+                    if (prev != null && prev.Channel == w && prev.FrameAt == at
+                        && prev.Generation == generation && prev.Gen == p.Gen
+                        && p.Seq > prev.Seq && p.At - prev.At >= 600 && p.At - prev.At < 3500
+                        && now - at >= 3000 && heard > at && now - heard < PingMs + 1000)
+                        return true;
+                }
+            }
+        }
+        if (now < nextProbe) return false;
+        nextProbe = now + 850;
+        ProgressProbe probe = new ProgressProbe { Channel = w, FrameAt = at, Generation = generation };
+        if (ThreadPool.QueueUserWorkItem(delegate
+        {
+            if (SameStream(w, via, at, generation) && Clock.Ms - now <= 1500) probe.Read(via, Ses.Token, now);
+            else probe.Done = true;
+        })) pendingProbe = probe;
+        return false;
+    }
+
     protected override string Stalled(long now)
     {
         long at = Interlocked.Read(ref frameAt);
         bool tiles = tileMode;
         int limit = tiles ? Math.Max(stallLimit, StallMaxMs) : stallLimit;
-        if (at == 0 || now - at < limit) return null;
-        Interlocked.Exchange(ref frameAt, 0);
+        if (at == 0 || now - at < 2200) return null;
+        Ws w = W;
+        bool early = now - at < limit;
+        if (early)
+        {
+            Url via = LiveAddress;
+            int generation = Ses.UpGeneration;
+            if (tiles || !EncoderMoving(now, at, w, via, generation) || !SameStream(w, via, at, generation)) return null;
+        }
+        // Кадр мог прийти между чтением времени и решением сторожа.
+        if (w == null || w != W || Interlocked.CompareExchange(ref frameAt, 0, at) != at) return null;
+        if (early) nextProbe = now + 60000;
+        previousProbe = null;
         // Кадры шли и встали — это и есть умершая отправка, порог остаётся 20 с.
         // Не пошли и после прошлого переоткрытия — картинке на компьютере, видно,
         // взяться неоткуда (экран блокировки без службы, старая программа на
@@ -2864,6 +2962,7 @@ sealed class VideoLink : Link
         // перезапускать там кодер каждые 20 с впустую.
         bool flowed = openFrames >= 30;
         string why = "нет кадров " + (now - at) / 1000 + " с при живом канале";
+        if (early) why += ", счётчик кадров на ПК растёт";
         stallLimit = flowed ? StallMs : Math.Min(StallMaxMs, stallLimit * 2);
         Stalls++;
         Diag.Log("картинка: " + why + " (кадров с открытия " + openFrames + (tiles ? ", плитки jpeg" : "")
@@ -2908,6 +3007,8 @@ sealed class VideoLink : Link
     void FrameCame(bool tile)
     {
         Interlocked.Exchange(ref frameAt, Clock.Ms);
+        if (tile) codedRun = 0;
+        else if (codedRun < 30) ++codedRun;
         if (tile != tileMode)
         {
             tileMode = tile;
@@ -6682,20 +6783,38 @@ sealed class VideoPipe : IVideoSink
     {
         VideoDec d = dec;
         int w = d.VisW, h = d.VisH, stride = d.Stride;
-        if (w <= 0 || h <= 0 || stride < w) return;
+        if (p == IntPtr.Zero || w <= 0 || h <= 0 || stride < w
+            || d.VisX < 0 || d.VisX > stride - w || d.VisY < 0) return;
         int ph = d.PlaneH(len);
+        if (ph < h || d.VisY > ph - h) return;
         OutW = w; OutH = h; OutStride = stride; OutPlaneH = ph; OutCodedH = d.H;
+        // Хватает ли данных до последней строки цвета — иначе это был бы мусор снизу.
+        long need = (long)stride * (ph + ((long)d.VisY + h + 1) / 2);
+        if (need > len) return;
         int cw = (w + 1) & ~1;
         int ch = (h + 1) / 2;
-        // Хватает ли данных до последней строки цвета — иначе это был бы мусор снизу.
-        long need = (long)stride * ph + (long)stride * ((d.VisY + h + 1) / 2);
-        if (need > len) return;
-        Presenter.Frm f = Pres.Take(Yuv.Size(w, h));
-        for (int y = 0; y < h; y++)
-            Marshal.Copy(p + (d.VisY + y) * stride + d.VisX, f.Data, y * w, w);
-        IntPtr uv = p + stride * ph;
-        for (int y = 0; y < ch; y++)
-            Marshal.Copy(uv + (d.VisY / 2 + y) * stride + (d.VisX & ~1), f.Data, w * h + y * cw, Math.Min(cw, stride - (d.VisX & ~1)));
+        if ((long)w * h + (long)cw * ch > int.MaxValue) return;
+        int size = Yuv.Size(w, h);
+        Presenter.Frm f = Pres.Take(size);
+        if (d.VisX == 0 && d.VisY == 0 && stride == w && cw == w && (h & 1) == 0)
+        {
+            // Для плотно упакованного NV12 достаточно одной копии. При выравнивании
+            // высоты (например, 1080 → 1088) пропускаем лишние строки между Y и UV.
+            if (ph == h) Marshal.Copy(p, f.Data, 0, size);
+            else
+            {
+                Marshal.Copy(p, f.Data, 0, w * h);
+                Marshal.Copy(p + stride * ph, f.Data, w * h, cw * ch);
+            }
+        }
+        else
+        {
+            for (int y = 0; y < h; y++)
+                Marshal.Copy(p + (d.VisY + y) * stride + d.VisX, f.Data, y * w, w);
+            IntPtr uv = p + stride * ph;
+            for (int y = 0; y < ch; y++)
+                Marshal.Copy(uv + (d.VisY / 2 + y) * stride + (d.VisX & ~1), f.Data, w * h + y * cw, Math.Min(cw, stride - (d.VisX & ~1)));
+        }
         f.W = w; f.H = h; f.Nv12 = true; f.Tab = tab;
         Pres.Commit(f);
     }
@@ -13487,7 +13606,7 @@ static class Program
 {
     // Номер версии живёт только здесь: СОБРАТЬ.bat берёт его отсюда для
     // ryadom-pc.json, а по json программа на ноутбуке узнаёт, что пора обновиться.
-    public const int Version = 42;
+    public const int Version = 43;
     internal static bool InHost;
 
     /// Куда класть записку о подмене (Upd) и журнал окна просмотра. null — к настройкам.
