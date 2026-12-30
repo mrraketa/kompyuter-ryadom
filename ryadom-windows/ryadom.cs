@@ -12027,20 +12027,36 @@ sealed class ViewUi : Grid, IFrameTarget
 
     // ---------- вывод через Direct3D (поток показа) ----------
 
-    /// Кадр — в подложку через Direct3D. Ложь — этим путём не вышло, показать по-старому.
-    bool GpuShow(Presenter.Frm f)
+    // Запуск и отрисовка всегда выполняются на одном потоке Presenter.
+    // Если ранняя попытка не удалась, оставляем обычную попытку при первом кадре.
+    bool gpuPrepared;
+    bool PrepareGpu(bool early)
     {
-        if (gpuOff || !GpuAllowed) return false;
+        if (Closed || gpuOff || !GpuAllowed) return false;
         if (gpu == null)
         {
             IntPtr l = LayerHwnd, v = ViewHwnd;
             if (l == IntPtr.Zero || v == IntPtr.Zero) return false;
             string err;
+            if (early && gpuPrepared) return false;
+            gpuPrepared = true;
             gpu = Gpu.Create(l, v, out err);
-            if (gpu == null) { GpuFail("не запустился: " + err); return false; }
+            if (gpu == null)
+            {
+                if (!early) GpuFail("не запустился: " + err);
+                return false;
+            }
+            if (Closed) { gpu.Dispose(); gpu = null; return false; }
             OutInfo = gpu.Info;
             Diag.Log("вывод: " + gpu.Info);
         }
+        return true;
+    }
+
+    /// Подложка становится видимой только после первого настоящего кадра.
+    bool GpuShow(Presenter.Frm f)
+    {
+        if (!PrepareGpu(false)) return false;
         double t0 = Clock.MsF;
         string e;
         if (!gpu.Draw(f, dimmed ? 0.55f : 0, out e)) { GpuFail(e); return false; }
@@ -12063,8 +12079,10 @@ sealed class ViewUi : Grid, IFrameTarget
 
     public void Idle()
     {
+        if (Closed || gpuOff) return;
         Gpu g = gpu;
-        if (g == null || gpuOff || Closed) return;
+        if (g == null) { PrepareGpu(true); return; }
+        if (!gpuShown) return;
         string err;
         if (!g.Draw(null, dimmed ? 0.55f : 0, out err)) GpuFail("перерисовка: " + err);
     }
@@ -12369,6 +12387,9 @@ sealed class ViewWin : Window, ISessionListener
         pipe.Pres.Target = ui;
         ui.Pipe = pipe;
         pipe.Pres.Start();
+        // Создание D3D и компиляция шейдеров идут параллельно подключению.
+        // Сигнал потоку показа не блокирует окно или приём видео.
+        pipe.Pres.Poke();
         inp = new InputLink(ses);
         pacer = new Pacer(pipe);
         vid = new VideoLink(ses, pacer);
@@ -13823,7 +13844,7 @@ static class Program
 {
     // Номер версии живёт только здесь: СОБРАТЬ.bat берёт его отсюда для
     // ryadom-pc.json, а по json программа на ноутбуке узнаёт, что пора обновиться.
-    public const int Version = 45;
+    public const int Version = 46;
     internal static bool InHost;
 
     /// Куда класть записку о подмене (Upd) и журнал окна просмотра. null — к настройкам.

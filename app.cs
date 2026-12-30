@@ -34984,7 +34984,7 @@ static class Upd
 
     // Номер этой версии. Поднимать при каждой выкладке: tools\podpisat.ps1 берёт
     // его отсюда и номер не больше прошлого подписанного не подписывает.
-    public const int Version = 89;
+    public const int Version = 90;
 
     static bool Verify(byte[] data, byte[] sg, string pub)
     {
